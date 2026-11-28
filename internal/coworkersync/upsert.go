@@ -1,9 +1,7 @@
 package coworkersync
 
 import (
-	"context"
 	"fmt"
-	"time"
 
 	"cpa-usage-keeper/internal/entities"
 	"gorm.io/gorm"
@@ -39,60 +37,6 @@ var sourceMutableColumns = []string{
 	"input_tokens", "output_tokens",
 	"reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens",
 	"total_tokens", "timestamp", "source", "source_table", "event_key",
-}
-
-// UpsertEvents writes one source batch idempotently keyed by source_event_id.
-// request_id and event_key never deduplicate: distinct source ids are always
-// distinct events even when 108+ rows share a request_id. Cursor advancement
-// happens in the SAME transaction; notification happens only AFTER commit.
-// (ref: DL-003, DL-009)
-func UpsertEvents(
-	ctx context.Context,
-	db *gorm.DB,
-	cost CostCalculator,
-	committer UsageEventsCommitter,
-	sourceTable string,
-	batch []SourceEvent,
-) error {
-	if len(batch) == 0 {
-		return nil
-	}
-	if db == nil {
-		return fmt.Errorf("coworker database is not configured")
-	}
-
-	var committed []entities.UsageEvent
-	var maxSourceID int64
-	for _, source := range batch {
-		if source.ID > maxSourceID {
-			maxSourceID = source.ID
-		}
-	}
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		inserted, err := UpsertEventsTx(tx, cost, sourceTable, batch)
-		if err != nil {
-			return err
-		}
-		committed = inserted
-		// Cursor moves only inside this transaction, after every row staged;
-		// a failure anywhere rolls cursor and events back together.
-		if err := advanceCursorTx(tx, sourceTable, maxSourceID, time.Now()); err != nil {
-			return fmt.Errorf("advance %s cursor: %w", sourceTable, err)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	// Post-commit only: rollups and quota history must observe durable rows,
-	// and a pre-commit signal could aggregate data that then rolls back.
-	// The notified entities carry their auto-increment ids populated by the
-	// insert, because the aggregation runner watermarks strictly by row id.
-	if committer != nil {
-		committer.NotifyUsageEventsCommitted(committed)
-	}
-	return nil
 }
 
 // mapSourceEvent copies every structured field verbatim; source_table is kept
