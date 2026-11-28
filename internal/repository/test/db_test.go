@@ -991,3 +991,43 @@ func captureRepositoryLogs(t *testing.T) *bytes.Buffer {
 	})
 	return &logs
 }
+
+// Mirror instances (coworker) must not archive locally: their event lanes
+// follow the source database's lifecycle, so a local archive would put the
+// same source_event_id in two physical tables and duplicate rows on replay.
+func TestCleanupStorageSkipsArchivalInMirrorMode(t *testing.T) {
+	previousLocal := time.Local
+	location, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("load location: %v", err)
+	}
+	time.Local = location
+	t.Cleanup(func() { time.Local = previousLocal })
+	db := openTestDatabase(t)
+	now := time.Date(2026, 6, 16, 15, 0, 0, 0, time.Local)
+	cutoff := time.Date(2026, 3, 18, 0, 0, 0, 0, time.Local)
+
+	if _, _, err := repository.InsertUsageEvents(db, priceOverviewFixtureEvents(t, db, []entities.UsageEvent{
+		{EventKey: "old-mirrored", Model: "claude-sonnet", Timestamp: cutoff.Add(-time.Hour), TotalTokens: 1},
+	})); err != nil {
+		t.Fatalf("InsertUsageEvents returned error: %v", err)
+	}
+
+	result, err := repository.CleanupStorage(db, now, 0, true)
+	if err != nil {
+		t.Fatalf("CleanupStorage mirror mode returned error: %v", err)
+	}
+	if result.UsageEventsArchived != 0 {
+		t.Fatalf("mirror mode must not archive locally, got %+v", result)
+	}
+	if result.UsageEventsArchiveStatus != "skipped_mirror_mode" {
+		t.Fatalf("expected skipped_mirror_mode status, got %q", result.UsageEventsArchiveStatus)
+	}
+	var hotCount int64
+	if err := db.Model(&entities.UsageEvent{}).Where("event_key = ?", "old-mirrored").Count(&hotCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if hotCount != 1 {
+		t.Fatalf("old mirrored event must stay in the hot table, got %d rows", hotCount)
+	}
+}

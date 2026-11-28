@@ -86,8 +86,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	// 任何会插入新行的启动路径（reconcile 与首次回填）都必须先有完整计价快照：
 	// 插入时计价不可变，无快照插入会把行永久标成 cost_available=false。
 	// steady-state 轮次不受此门禁限制——运行期快照过期由 cost engine 诚实降级。
+	// 瞬时失败必须重试而不是退出调度器：credit-manager 恢复后无人重启进程，
+	// 一次性失败会把 sync 永久停在启动前。
 	if (needsReconcile || needsBackfill) && s.warmupPricing != nil {
-		if err := s.warmupPricing(ctx); err != nil {
+		if err := warmUpPricingWithRetry(ctx, s.warmupPricing); err != nil {
 			return fmt.Errorf("warm up pricing before startup data transfer: %w", err)
 		}
 	}
@@ -164,61 +166,120 @@ func (s *Scheduler) syncTable(ctx context.Context, table string) error {
 	if err != nil {
 		return err
 	}
-	// 本轮 id 下界在读取前冻结：时间戳与插入序存在倒置（快照证明最多 10m56s），
-	// 若按下页推进下界，时间戳更靠后但 id 更小的行会在 id 与重放窗口两个谓词上
-	// 同时出局，而该轮游标已越过它——永久性跳过。逐页推进游标同样禁止：
+	// 本轮 id 下界在读取前冻结：时间戳与插入序存在倒置，若按时间序翻页推进下界，
+	// 时间戳更靠后但 id 更小的行会在两个谓词上同时出局；逐页推进游标同样禁止，
 	// 崩溃只留半轮却已推进的游标会让重叠窗口外的未读行永远无法重放。
 	var roundFloor int64
 	if found {
 		roundFloor = cursor.LastProcessedID
 	}
-	overlapSince := time.Now().Add(-s.readOverlap)
-	// Keyset 游标保证循环终止：重放窗口里已处理的行不会反复占满首页，
-	// 每一页都严格推进 (timestamp,id)，行集有限所以循环必然结束。
-	var keysetTimestamp string
-	var keysetID int64
-	maxSeenID := roundFloor
-	for {
-		batch, err := s.source.ReadEventsAfter(ctx, table, roundFloor, overlapSince, keysetTimestamp, keysetID, s.pageSize)
-		if err != nil {
-			return err
-		}
-		if len(batch) == 0 {
-			break
-		}
-		var committed []entities.UsageEvent
-		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			// 游标绝不随页推进：整轮只有全部页面成功后的一次检查点写入。
-			inserted, err := UpsertEventsTx(tx, s.cost, table, batch)
-			if err != nil {
-				return err
-			}
-			committed = inserted
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if s.committer != nil && len(committed) > 0 {
-			s.committer.NotifyUsageEventsCommitted(committed)
-		}
-		last := batch[len(batch)-1]
-		keysetTimestamp, keysetID = last.timestampRaw, last.ID
-		for _, event := range batch {
-			if event.ID > maxSeenID {
-				maxSeenID = event.ID
-			}
-		}
-		if len(batch) < s.pageSize {
-			break
-		}
+
+	// 规格要求两个彼此独立的扫描，而不是一个混合谓词：
+	//   1) id 兜底：严格按 id 升序，id 单调于插入序，不存在任何"排在 keyset 后面"
+	//      的源行，因此结构上无损——即便时间戳倒置远超重放窗口也不会漏。
+	//   2) 时间重放：只覆盖重放窗口，按 (timestamp,id) 翻页，负责补齐晚到但 id
+	//      较小的行与地址移动行；它是冗余回放，不是唯一保险。
+	// 结果按 canonical source_event_id 去重收敛，写列冲突语义不变。
+	maxSeenID, err := s.syncLaneByID(ctx, table, roundFloor)
+	if err != nil {
+		return err
 	}
+	if err := s.replayLaneWindow(ctx, table, time.Now().Add(-s.readOverlap), roundFloor, maxSeenID); err != nil {
+		return err
+	}
+
 	// 整轮验证完成才发布检查点：崩溃则下轮从冻结下界完整重放，upsert 幂等
 	// 保证重放收敛。零行有效轮次同样写入——last_success_at 是新鲜度读模型，
 	// 空转也得刷新，否则空闲 lane 会被误报过期。
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return advanceCursorTx(tx, table, maxSeenID, time.Now())
 	})
+}
+
+// syncLaneByID drains the lossless id-ordered backstop for one lane and returns
+// the highest source id observed.
+func (s *Scheduler) syncLaneByID(ctx context.Context, table string, afterID int64) (int64, error) {
+	maxSeenID := afterID
+	for {
+		batch, err := s.source.ReadEventsByIDAfter(ctx, table, afterID, s.pageSize)
+		if err != nil {
+			return 0, err
+		}
+		if len(batch) == 0 {
+			return maxSeenID, nil
+		}
+		if err := s.upsertBatch(ctx, table, batch); err != nil {
+			return 0, err
+		}
+		for _, event := range batch {
+			if event.ID > afterID {
+				afterID = event.ID
+			}
+			if event.ID > maxSeenID {
+				maxSeenID = event.ID
+			}
+		}
+		if len(batch) < s.pageSize {
+			return maxSeenID, nil
+		}
+	}
+}
+
+// replayLaneWindow re-reads the overlap window by (timestamp,id) until the
+// keyset passes the round's high-water mark, then stops: rows above that mark
+// arrived during this round and belong to the next id scan. The redundant
+// re-read is what makes late arrivals visible without ever advancing the floor.
+func (s *Scheduler) replayLaneWindow(ctx context.Context, table string, since time.Time, roundFloor, highWaterID int64) error {
+	var keysetTimestamp string
+	var keysetID int64
+	for {
+		batch, err := s.source.ReadEventsAfter(ctx, table, math.MaxInt64, since, keysetTimestamp, keysetID, s.pageSize)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		// id 兜底扫描已经覆盖的行不必重写：窗口回放只补晚到/移动的行。
+		fresh := make([]SourceEvent, 0, len(batch))
+		for _, event := range batch {
+			if event.ID > highWaterID {
+				continue
+			}
+			fresh = append(fresh, event)
+		}
+		if len(fresh) > 0 {
+			if err := s.upsertBatch(ctx, table, fresh); err != nil {
+				return err
+			}
+		}
+		last := batch[len(batch)-1]
+		keysetTimestamp, keysetID = last.timestampRaw, last.ID
+		if len(batch) < s.pageSize {
+			return nil
+		}
+	}
+}
+
+// upsertBatch writes one source batch in its own transaction, deliberately
+// without touching the lane cursor; notification is post-commit only.
+func (s *Scheduler) upsertBatch(ctx context.Context, table string, batch []SourceEvent) error {
+	var committed []entities.UsageEvent
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		inserted, err := UpsertEventsTx(tx, s.cost, table, batch)
+		if err != nil {
+			return err
+		}
+		committed = inserted
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if s.committer != nil && len(committed) > 0 {
+		s.committer.NotifyUsageEventsCommitted(committed)
+	}
+	return nil
 }
 
 // refreshIdentities replaces the small identity mapping completely each run;
@@ -613,6 +674,29 @@ func (s *Scheduler) markRepairCompleted(lookback time.Duration) error {
 			repair_until_id = excluded.repair_until_id,
 			updated_at = excluded.updated_at`,
 		repairStateTable, now, AdapterVersion, int64(lookback), now).Error
+}
+
+
+// warmUpPricingWithRetry keeps retrying a transient warmup failure with capped
+// backoff until it succeeds or the context ends. A credit-manager restart or
+// deploy-order inversion must never permanently kill the sync scheduler.
+func warmUpPricingWithRetry(ctx context.Context, warmup func(context.Context) error) error {
+	delay := time.Second
+	for {
+		err := warmup(ctx)
+		if err == nil {
+			return nil
+		}
+		logrus.WithError(err).Warn("coworker pricing warmup failed; retrying")
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		if delay < 30*time.Second {
+			delay *= 2
+		}
+	}
 }
 
 // LastError surfaces the most recent sync failure for status APIs.

@@ -151,16 +151,31 @@ LOG_RETENTION_DAYS=7
 Set-Content -LiteralPath $envPath -Value $envContent -Encoding UTF8 -NoNewline
 
 # Only the service account and administrators may read the env file or data.
+$serviceIdentity = "NT SERVICE\$($script:CoworkerServiceName)"
 foreach ($protectedPath in @($envPath, $script:CoworkerConfigRoot)) {
     $acl = Get-Acl -LiteralPath $protectedPath
     $acl.SetAccessRuleProtection($true, $false)
     $acl.Access | ForEach-Object { $acl.RemoveAccessRule($_) | Out-Null }
-    foreach ($identity in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+    foreach ($identity in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators', $serviceIdentity)) {
         $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
             $identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
         $acl.AddAccessRule($rule)
     }
     Set-Acl -LiteralPath $protectedPath -AclObject $acl
+}
+
+Write-Step 'Granting service account read access to incumbent database sidecars'
+# 只读授权：给服务虚拟账户读取 incumbent app.db 及其 WAL/SHM 伴生文件的权限，
+# 这是 coworker 唯一需要的 incumbent 访问，绝不授予写权限。授权是 additive 的，
+# 不修改既有 ACL 项、不触碰文件内容。
+foreach ($sidecar in @($MainSqlitePath, "$MainSqlitePath-wal", "$MainSqlitePath-shm")) {
+    if (Test-Path -LiteralPath $sidecar) {
+        $sidecarAcl = Get-Acl -LiteralPath $sidecar
+        $readRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $serviceIdentity, 'Read', 'None', 'None', 'Allow')
+        $sidecarAcl.AddAccessRule($readRule)
+        Set-Acl -LiteralPath $sidecar -AclObject $sidecarAcl
+    }
 }
 
 Write-Step 'Deploying WinSW wrapper and scripts'
@@ -174,6 +189,12 @@ Write-Step 'Registering service'
 
 Write-Step 'Running deployment gates'
 & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1')
+if ($LASTEXITCODE -ne 0) {
+    # 安装到此必须 fail closed：半装好的服务比没有服务更危险，
+    # 因为一切都会"看起来成功"。服务已存在但保持停止/异常状态时，
+    # 运维必须看到非零退出而不是绿色完成信息。
+    throw "Deployment gates failed with exit code $LASTEXITCODE — installation is NOT healthy; inspect output above before retrying."
+}
 
 Write-Host ''
 Write-Host 'Coworker keeper installed and verified.' -ForegroundColor Green

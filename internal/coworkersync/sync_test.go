@@ -934,3 +934,67 @@ func TestLegacySourceSchemaSyncsWithAbsentExtendedFields(t *testing.T) {
 		t.Fatalf("core field lost: model = %q", event.Model)
 	}
 }
+
+// Extreme inversion: rows carrying timestamps far outside the overlap window
+// with HIGH ids must still sync, because the id backstop scan is ordered by id
+// and cannot skip them — the architect's live-scan skip scenario. With the old
+// merged single-scan design these rows were permanent losses.
+func TestExtremeInvertedTimestampsNeverEscapeBackstop(t *testing.T) {
+	sourcePath, sourceDB := createSourceDB(t, false)
+	now := time.Now()
+	for id := int64(1); id <= 3; id++ {
+		insertSourceEvent(t, sourceDB, "usage_events", id, now.Add(-time.Duration(id)*time.Minute), "claude-3-5-sonnet", fmt.Sprintf("req-%d", id))
+	}
+
+	db := openTestCoworkerDB(t)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 1)
+	ctx := context.Background()
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+
+	// id=4 carries a 30-day-old timestamp — far outside any overlap window,
+	// simulating a severely delayed ingestion or batch replay. id=5 is fresh.
+	insertSourceEvent(t, sourceDB, "usage_events", 4, now.Add(-30*24*time.Hour), "claude-3-5-sonnet", "req-ancient")
+	insertSourceEvent(t, sourceDB, "usage_events", 5, now, "claude-3-5-sonnet", "req-fresh")
+
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("inversion sync: %v", err)
+	}
+	if got := countCoworkerEvents(t, db); got != 5 {
+		t.Fatalf("event count = %d, want 5 — id-ordered backstop is structurally lossless", got)
+	}
+	event := loadCoworkerEvent(t, db, 4)
+	if event.RequestID != "req-ancient" {
+		t.Fatalf("ancient-timestamp row missing or wrong: %q", event.RequestID)
+	}
+}
+
+// A transient warmup failure must not kill the scheduler: the retry helper
+// returns only on success or context cancellation.
+func TestWarmupPricingRetriesUntilSuccess(t *testing.T) {
+	attempts := 0
+	err := warmUpPricingWithRetry(context.Background(), func(context.Context) error {
+		attempts++
+		if attempts < 3 {
+			return errors.New("credit-manager briefly unavailable")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected warmup to succeed after retries, got %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+}
+
+func TestWarmupPricingRetryStopsOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := warmUpPricingWithRetry(ctx, func(context.Context) error {
+		return errors.New("still unavailable")
+	}); err == nil {
+		t.Fatal("expected cancellation to end the retry loop with an error")
+	}
+}

@@ -17,7 +17,7 @@ var ErrUnknownSourceSchema = fmt.Errorf("unknown source schema")
 
 // AdapterVersion identifies the schema/adaptor generation. Bumping it forces
 // an affected-table reconcile at next startup before incremental sync resumes.
-const AdapterVersion = "2026-11-27.main-bfd7d3a"
+const AdapterVersion = "2026-11-29.hardened-two-scan"
 
 // SourceReader is the only component in the installation holding a connection
 // to Main SQLite. Web request paths never touch it; they read Coworker SQLite.
@@ -273,7 +273,37 @@ func (r *SourceReader) ReadEventsAfter(ctx context.Context, table string, afterI
 	if err != nil {
 		return nil, fmt.Errorf("read %s events: %w", table, err)
 	}
+	return scanEventRows(rows, table)
+}
+
+// ReadEventsByIDAfter pages the id backstop strictly by row id. This scan is
+// lossless by construction: ids are monotonic in insertion order, so no row
+// present in the source can sort behind the keyset — unlike the timestamp
+// ordering, which inversion can defeat. It carries no overlap predicate; the
+// overlap replay is a separate redundant scan in the scheduler.
+func (r *SourceReader) ReadEventsByIDAfter(ctx context.Context, table string, afterID int64, pageSize int) ([]SourceEvent, error) {
+	if pageSize <= 0 {
+		return nil, fmt.Errorf("page size must be positive")
+	}
+	selectList, err := r.selectListForTable(ctx, table)
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf(`SELECT %s
+		FROM %s
+		WHERE id > ?
+		ORDER BY id ASC
+		LIMIT ?`, selectList, table)
+	rows, err := r.db.QueryContext(ctx, query, afterID, pageSize)
+	if err != nil {
+		return nil, fmt.Errorf("read %s events by id: %w", table, err)
+	}
 	defer rows.Close()
+	return scanEventRows(rows, table)
+}
+
+func scanEventRows(rows *sql.Rows, table string) ([]SourceEvent, error) {
+defer rows.Close()
 	var out []SourceEvent
 	for rows.Next() {
 		var event SourceEvent

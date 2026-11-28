@@ -91,9 +91,10 @@ type PersonalQuota struct {
 	// UsageSummary 与 ModelTokenUsage 是 keys 自身用量的事实区：spec 要求
 	// 个人额度视图覆盖周期消耗与分模型 token 用量，它们来自同一 key 的
 	// lookup/data 自服务响应，绝不携带任何池或他人信息。
-	UsageSummary     *PersonalUsageSummary      `json:"usage_summary,omitempty"`
-	ModelTokenUsage  []PersonalModelTokenUsage  `json:"model_token_usage,omitempty"`
-	FetchedAt        time.Time                  `json:"fetched_at"`
+	UsageSummary    *PersonalUsageSummary     `json:"usage_summary,omitempty"`
+	ModelTokenUsage []PersonalModelTokenUsage `json:"model_token_usage,omitempty"`
+	Overview        *PersonalOverview         `json:"overview,omitempty"`
+	FetchedAt       time.Time                 `json:"fetched_at"`
 }
 
 // PersonalUsageSummary mirrors lookupUsageSummaryView exactly: the caller-key
@@ -124,6 +125,19 @@ type PersonalModelTokenUsage struct {
 	MonthlyUsed int64  `json:"monthly_used"`
 }
 
+// PersonalOverview mirrors lookupOverviewView exactly: lifetime totals plus
+// per-period spend and currently active reservations for the caller key.
+type PersonalOverview struct {
+	RequestCount       int64 `json:"request_count"`
+	CostMicroUSD       int64 `json:"cost_micro_usd"`
+	InputTokens        int64 `json:"input_tokens"`
+	OutputTokens       int64 `json:"output_tokens"`
+	ActiveReservations int64 `json:"active_reservations"`
+	DailyMicroUSD      int64 `json:"daily_micro_usd"`
+	WeeklyMicroUSD     int64 `json:"weekly_micro_usd"`
+	MonthlyMicroUSD    int64 `json:"monthly_micro_usd"`
+}
+
 // personalQuotaAllowlist mirrors exactly the lookup/data key section the spec
 // permits; unknown fields fail the decode rather than leaking forward. The
 // upstream key section only exists on the full lookup response, so the
@@ -149,7 +163,7 @@ type personalQuotaAllowlist struct {
 		UnmatchedModelsMode   string     `json:"unmatched_models_mode"`
 		ExpiresAt             *time.Time `json:"expires_at"`
 	} `json:"key"`
-	Overview    json.RawMessage `json:"overview"`
+	Overview *PersonalOverview `json:"overview"`
 	// ModelTokenUsage 与 UsageSummary 必须按真实契约解码而不是 RawMessage：
 	// RawMessage 只验证"是合法 JSON"，字段拼错也不会失败，契约漂移就会静默
 	// 变成空视图。它们是 owner 自身的用量事实，允许越过边界。
@@ -193,6 +207,7 @@ func (c *Client) FetchPersonalQuota(ctx context.Context, userKey string) (*Perso
 		ExpiresAt:             decoded.Key.ExpiresAt,
 		UsageSummary:          decoded.UsageSummary,
 		ModelTokenUsage:       decoded.ModelTokenUsage,
+		Overview:              decoded.Overview,
 		FetchedAt:             time.Now().UTC(),
 	}, nil
 }

@@ -75,6 +75,7 @@ type SyncService struct {
 	recentUsage           RecentUsageEventAppender
 	pricingCatalog        *pricing.Catalog
 	usageRawRetentionDays int
+	mirrorUsageEvents     bool
 	// usageAggregation 只接收提交后通知，不允许热路径同步调用聚合仓储函数。
 	usageAggregation UsageAggregationNotifier
 	usageEventsLive  *UsageEventsNotifier
@@ -105,6 +106,9 @@ type SyncServiceOptions struct {
 	// PricingCatalog 与价格保存服务共享，消费批次只从中固定一次只读快照。
 	PricingCatalog        *pricing.Catalog
 	UsageRawRetentionDays int
+	// MirrorUsageEvents 为 coworker 镜像实例打开：本地不再独立归档 usage_events，
+	// 事件冷热 lane 完全跟随源库生命周期，避免同一 source_event_id 双行。
+	MirrorUsageEvents bool
 	// UsageAggregationNotifier 注入 App 唯一的单 writer runner。
 	UsageAggregationNotifier UsageAggregationNotifier
 	UsageEventsLive          *UsageEventsNotifier
@@ -134,6 +138,7 @@ func NewSyncServiceWithOptions(db *gorm.DB, opts SyncServiceOptions) *SyncServic
 		recentUsage:           opts.RecentUsageEvents,
 		pricingCatalog:        opts.PricingCatalog,
 		usageRawRetentionDays: opts.UsageRawRetentionDays,
+		mirrorUsageEvents:     opts.MirrorUsageEvents,
 		// 构造时只保存 notifier 接口，不启动额外 goroutine。
 		usageAggregation: opts.UsageAggregationNotifier,
 		usageEventsLive:  opts.UsageEventsLive,
@@ -269,7 +274,7 @@ func (s *SyncService) CleanupStorage(ctx context.Context) error {
 		return err
 	}
 	defer leave()
-	result, err := repository.CleanupStorage(s.db.WithContext(ctx), s.now(), s.usageRawRetentionDays)
+	result, err := repository.CleanupStorage(s.db.WithContext(ctx), s.now(), s.usageRawRetentionDays, s.mirrorUsageEvents)
 	entry := logrus.WithFields(logrus.Fields{
 		"redis_processed_deleted":      result.RedisInbox.ProcessedDeleted,
 		"redis_failed_deleted":         result.RedisInbox.FailedDeleted,

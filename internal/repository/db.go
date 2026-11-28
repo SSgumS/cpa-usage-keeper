@@ -383,24 +383,32 @@ func InsertUsageEvents(db *gorm.DB, events []entities.UsageEvent) (int, int, err
 const usageEventsRetentionDays = 90
 
 // CleanupStorage 是每日维护任务的统一仓储入口：先清 inbox、归档 raw events，再清限期统计并条件式整理空闲页。
-func CleanupStorage(db *gorm.DB, now time.Time, rawRetentionDays int) (dto.StorageCleanupResult, error) {
+// CleanupStorage 是每日维护入口。mirrorOnly 为 true 时跳过本地归档与冷表清理：
+// coworker 实例的每条事件都由源库同步而来，源的归档生命周期已经决定哪些行离开
+// 热表；本地再独立归档会让"源仍热、本地已冷"的同一 source_event_id 出现在两张
+// 物理表里，重放 upsert 命中热表插入第二行，聚合按新行 id 重复计数。保留统计清理
+// 与 VACUUM 等无害步骤。
+func CleanupStorage(db *gorm.DB, now time.Time, rawRetentionDays int, mirrorOnly ...bool) (dto.StorageCleanupResult, error) {
 	redisResult, err := CleanupRedisUsageInbox(db, now)
 	if err != nil {
 		return dto.StorageCleanupResult{RedisInbox: redisResult}, err
 	}
-	usageEventsArchive, err := ArchiveExpiredUsageEvents(databaseContext(db), db, now)
-	result := dto.StorageCleanupResult{
-		RedisInbox:               redisResult,
-		UsageEventsArchived:      usageEventsArchive.Archived,
-		UsageEventsArchiveStatus: usageEventsArchive.Status,
-	}
-	if err != nil {
-		return result, err
-	}
-	// 仅在归档步骤成功后清理冷表，热表及聚合水位保护保持原样。
-	result.UsageEventsArchiveDeleted, err = cleanupUsageEventArchive(db, now, rawRetentionDays)
-	if err != nil {
-		return result, err
+	mirror := len(mirrorOnly) > 0 && mirrorOnly[0]
+	result := dto.StorageCleanupResult{RedisInbox: redisResult}
+	if !mirror {
+		usageEventsArchive, err := ArchiveExpiredUsageEvents(databaseContext(db), db, now)
+		result.UsageEventsArchived = usageEventsArchive.Archived
+		result.UsageEventsArchiveStatus = usageEventsArchive.Status
+		if err != nil {
+			return result, err
+		}
+		// 仅在归档步骤成功后清理冷表，热表及聚合水位保护保持原样。
+		result.UsageEventsArchiveDeleted, err = cleanupUsageEventArchive(db, now, rawRetentionDays)
+		if err != nil {
+			return result, err
+		}
+	} else {
+		result.UsageEventsArchiveStatus = "skipped_mirror_mode"
 	}
 	// Activity 的 short/medium/long 分别按自身 retention 清理，daily 永久保留。
 	if err := CleanupUsageActivityStats(db, now); err != nil {

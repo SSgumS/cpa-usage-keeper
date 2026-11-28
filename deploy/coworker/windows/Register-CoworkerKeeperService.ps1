@@ -43,6 +43,9 @@ $xml = @"
     <keepFiles>8</keepFiles>
   </log>
   <startmode>Automatic</startmode>
+  <serviceaccount>
+    <username>NT SERVICE\$($script:CoworkerServiceName)</username>
+  </serviceaccount>
   <onfailure action="restart" delay="10 sec"/>
   <onfailure action="restart" delay="30 sec"/>
   <onfailure action="none" />
@@ -63,11 +66,15 @@ if ($LASTEXITCODE -ne 0) {
     throw "winsw install failed with exit code $LASTEXITCODE"
 }
 
-Write-Step 'Scoping firewall rule to private LAN profiles'
+Write-Step 'Scoping firewall rule to the declared LAN segment'
+if ([string]::IsNullOrWhiteSpace($script:CoworkerAllowedRemoteAddress)) {
+    throw 'CoworkerAllowedRemoteAddress is not set in CoworkerKeeper.Common.ps1 — declare the LAN segment (e.g. 192.168.1.0/24) before registering an inbound rule. An unscoped rule is refused by design.'
+}
 $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
 Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 New-NetFirewallRule -Name $ruleName -DisplayName 'CPA Usage Keeper Coworker' `
     -Direction Inbound -Protocol TCP -LocalPort $script:CoworkerPort `
+    -RemoteAddress $script:CoworkerAllowedRemoteAddress `
     -Action Allow -Profile Private | Out-Null
 
 Write-Step 'Starting service'

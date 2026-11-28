@@ -17,6 +17,10 @@ $script:WinSWFileName = 'WinSW-x64.exe'
 $script:WinSWSha256 = '4ebd9dc3e817f80b2bd8c18f5bfe0d550241c1d08b57bd9694777a6e56a7b24f'
 $script:WinSWDownloadUrl = "https://github.com/winsw/winsw/releases/download/$($script:WinSWVersion)/WinSW-x64.exe"
 
+# LAN 段必须由部署负责人明确提供；空值表示尚未确认，脚本拒绝注册不设边界的入站规则。
+# 例：'192.168.1.0/24'。不要把规则放宽到任意地址——``*`` 不是默认值。
+$script:CoworkerAllowedRemoteAddress = ''
+
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
