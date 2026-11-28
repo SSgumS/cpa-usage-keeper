@@ -20,6 +20,13 @@ import (
 // 本地定价路由全部返回 404，写代理路由已注册（上游不可达时返回 5xx 而非 404）。
 func TestPricingRuntimeHTTPExposesWriteProxyContract(t *testing.T) {
 	cfg := pricingRuntimeConfig(t)
+	cfg.MainSQLitePath = createCoworkerSourceFixture(t)
+	cfg.CreditManagerBaseURL = "https://cpa.example.com"
+	cfg.CreditManagerAdminKey = "secret"
+	cfg.SyncInterval = time.Minute
+	cfg.SyncReadOverlap = 30 * time.Minute
+	cfg.SyncStaleAfter = 15 * time.Minute
+	cfg.PricingStaleAfter = 180 * time.Second
 	_, baseURL, _ := startPricingRuntime(t, cfg)
 	waitPricingRuntimePhase(t, baseURL, "ready")
 	if status, body := pricingRuntimeRequest(t, http.MethodGet, baseURL+"/readyz", nil); status != http.StatusOK {

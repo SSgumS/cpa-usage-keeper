@@ -1,6 +1,7 @@
 package test
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,67 @@ func TestCoworkerConfigRequiresUpstreamValues(t *testing.T) {
 		_, err := LoadFromEnv()
 		if err == nil || err.Error() != "MAIN_SQLITE_PATH must differ from the coworker SQLite path" {
 			t.Fatalf("expected main/coworker path separation error, got %v", err)
+		}
+	})
+
+	t.Run("auth disabled is rejected for coworker installs", func(t *testing.T) {
+		setCoworkerCPAEnv(t)
+		t.Setenv("AUTH_ENABLED", "false")
+
+		_, err := LoadFromEnv()
+		if err == nil || err.Error() != "AUTH_ENABLED=false is not allowed for coworker installs; authenticated sessions are required for per-key ownership" {
+			t.Fatalf("expected coworker auth fail-closed error, got %v", err)
+		}
+	})
+
+	t.Run("symlink alias of the coworker database is rejected", func(t *testing.T) {
+		setCoworkerCPAEnv(t)
+		root := t.TempDir()
+		// SQLitePath 由 WORK_DIR 派生为 <root>/app.db；MAIN_SQLITE_PATH 用指向
+		// 同一文件的符号链接别名，字符串不等但物理身份相同，必须被拒绝。
+		target := root + "/app.db"
+		if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		alias := root + "/alias.db"
+		if err := os.Symlink(target, alias); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Setenv("WORK_DIR", root)
+		t.Setenv("MAIN_SQLITE_PATH", alias)
+
+		_, err := LoadFromEnv()
+		if err == nil || err.Error() != "MAIN_SQLITE_PATH must differ from the coworker SQLite path" {
+			t.Fatalf("expected symlink alias separation error, got %v", err)
+		}
+	})
+
+	t.Run("dangling symlink alias of the coworker database is rejected", func(t *testing.T) {
+		setCoworkerCPAEnv(t)
+		root := t.TempDir()
+		// coworker 库尚未创建（首次安装），MAIN_SQLITE_PATH 是指向该未来路径的
+		// 悬空符号链接：os.Stat 两侧都失败，必须靠末段链接解析抓到别名。
+		alias := root + "/alias.db"
+		if err := os.Symlink(root+"/app.db", alias); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Setenv("WORK_DIR", root)
+		t.Setenv("MAIN_SQLITE_PATH", alias)
+
+		_, err := LoadFromEnv()
+		if err == nil || err.Error() != "MAIN_SQLITE_PATH must differ from the coworker SQLite path" {
+			t.Fatalf("expected dangling symlink alias separation error, got %v", err)
+		}
+	})
+
+	t.Run("distinct paths are accepted", func(t *testing.T) {
+		setCoworkerCPAEnv(t)
+		root := t.TempDir()
+		t.Setenv("WORK_DIR", root)
+		t.Setenv("MAIN_SQLITE_PATH", root+"/main.db")
+
+		if _, err := LoadFromEnv(); err != nil {
+			t.Fatalf("expected distinct paths accepted, got %v", err)
 		}
 	})
 }
