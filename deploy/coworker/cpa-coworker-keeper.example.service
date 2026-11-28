@@ -1,0 +1,19 @@
+# Independent coworker keeper systemd unit example.
+# WorkingDirectory, database, backups, and port are distinct from the incumbent unit.
+# Rollback is a binary swap plus this unit file; nothing here touches the incumbent (ref: DL-010).
+# Coworker cookies are Secure+SameSite=Strict: deploy behind HTTPS reverse-proxy
+# termination or configure keeper-native TLS in the environment.
+[Unit]
+Description=CPA Coworker Usage Keeper
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/cpa-coworker-keeper
+EnvironmentFile=/srv/cpa-coworker-keeper/.env
+ExecStart=/srv/cpa-coworker-keeper/cpa-usage-keeper
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

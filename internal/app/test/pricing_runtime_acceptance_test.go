@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,129 +14,42 @@ import (
 
 	keeperapp "cpa-usage-keeper/internal/app"
 	"cpa-usage-keeper/internal/config"
-	"cpa-usage-keeper/internal/entities"
-	"cpa-usage-keeper/internal/repository"
-	"cpa-usage-keeper/internal/service"
-	servicedto "cpa-usage-keeper/internal/service/dto"
 )
 
-// TestPricingRuntimeHTTPUsesCompleteServices 通过真正监听的 App 验证完整启动与重算服务接线。
-// 配置保存不改变旧费用；手动任务完成后明细与两个汇总一起变价，旧接口不再存在。
-func TestPricingRuntimeHTTPUsesCompleteServices(t *testing.T) {
+// TestPricingRuntimeHTTPExposesWriteProxyContract 通过真正监听的 App 验证 M-005 后的定价契约：
+// 本地定价路由全部返回 404，写代理路由已注册（上游不可达时返回 5xx 而非 404）。
+func TestPricingRuntimeHTTPExposesWriteProxyContract(t *testing.T) {
 	cfg := pricingRuntimeConfig(t)
-	application, baseURL, stop := startPricingRuntime(t, cfg)
+	_, baseURL, _ := startPricingRuntime(t, cfg)
 	waitPricingRuntimePhase(t, baseURL, "ready")
 	if status, body := pricingRuntimeRequest(t, http.MethodGet, baseURL+"/readyz", nil); status != http.StatusOK {
 		t.Fatalf("fresh startup readiness: %d %s", status, body)
 	}
-	status, body := pricingRuntimeRequest(t, http.MethodPut, baseURL+"/api/v1/pricing/models", []byte(`{
-		"model":"provider/model", "pricing_style":"openai",
-		"base_prices":{"input":2,"output":0,"cache_read":0,"cache_write":0},
-		"model_multiplier":1,"conditional_multipliers":[],"branches":[]
-	}`))
-	if status != http.StatusOK {
-		t.Fatalf("save price: status=%d body=%s", status, body)
-	}
-	var saved servicedto.SavePricingModelResponse
-	if err := json.Unmarshal(body, &saved); err != nil {
-		t.Fatal(err)
-	}
-	cost, available := 7.0, true
-	eventTime := time.Now().Add(-2 * time.Minute)
-	if _, _, err := repository.InsertUsageEvents(application.DB, []entities.UsageEvent{{
-		EventKey: "runtime-fixed-cost", Model: "provider/model", Timestamp: eventTime,
-		InputTokens: 1_000_000, TotalTokens: 1_000_000, CostUSD: &cost, CostAvailable: &available,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	var before entities.UsageEvent
-	if err := application.DB.First(&before).Error; err != nil || before.CostUSD == nil || *before.CostUSD != 7 {
-		t.Fatalf("existing fee changed without recalculation: %+v err=%v", before, err)
-	}
-	request, err := json.Marshal(servicedto.StartRecalculationRequest{
-		StartAt: eventTime.Truncate(time.Hour), ConfigRevision: saved.ConfigRevision,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, body = pricingRuntimeRequest(t, http.MethodPost, baseURL+"/api/v1/pricing/recalculations", request)
-	if status != http.StatusAccepted {
-		t.Fatalf("start real recalculation: status=%d body=%s", status, body)
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		status, body = pricingRuntimeRequest(t, http.MethodGet, baseURL+"/api/v1/pricing/recalculations/current", nil)
-		var task servicedto.RecalculationTask
-		if status != http.StatusOK || json.Unmarshal(body, &task) != nil {
-			t.Fatalf("current task: status=%d body=%s", status, body)
-		}
-		if task.Status == "failed" {
-			t.Fatalf("real recalculation failed: %+v", task.Error)
-		}
-		if task.Status == "completed" {
-			if task.ProcessedCount != 1 || task.TotalCount == nil || *task.TotalCount != 1 {
-				t.Fatalf("unexpected committed progress: %+v", task)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("recalculation did not finish: %s", body)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	for _, table := range []string{"usage_events", "usage_overview_hourly_stats", "usage_overview_daily_stats"} {
-		var total float64
-		if err := application.DB.Table(table).Select("SUM(cost_usd)").Scan(&total).Error; err != nil {
-			t.Fatal(err)
-		}
-		if !(math.Abs(total-2) <= 1e-12) {
-			t.Fatalf("%s stored total=%v, want 2", table, total)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/pricing"},
+		{http.MethodPut, "/api/v1/pricing"},
+		{http.MethodGet, "/api/v1/pricing/models"},
+		{http.MethodPut, "/api/v1/pricing/models"},
+		{http.MethodDelete, "/api/v1/pricing/models"},
+		{http.MethodGet, "/api/v1/pricing/model-options"},
+		{http.MethodGet, "/api/v1/pricing/sync/fetch"},
+		{http.MethodPost, "/api/v1/pricing/sync/apply"},
+		{http.MethodGet, "/api/v1/pricing/sync/preview"},
+		{http.MethodPost, "/api/v1/pricing/recalculations"},
+		{http.MethodGet, "/api/v1/pricing/recalculations/current"},
+		{http.MethodGet, "/api/v1/pricing/recalculations/options"},
+	} {
+		status, body := pricingRuntimeRequest(t, route.method, baseURL+route.path, nil)
+		if status != http.StatusNotFound {
+			t.Errorf("legacy pricing route %s %s: status=%d body=%s, want 404", route.method, route.path, status, body)
 		}
 	}
-	status, _ = pricingRuntimeRequest(t, http.MethodGet, baseURL+"/api/v1/pricing", nil)
-	if status != http.StatusNotFound {
-		t.Fatalf("legacy pricing endpoint status=%d, want 404", status)
-	}
-
-	// 停止 Keeper 时，等待在途读取的重算必须随 App 生命周期退出，不能卡住后台停止。
-	readDone, ok := application.CostReadGate.Acquire()
-	if !ok {
-		t.Fatal("completed task did not release cost reads")
-	}
-	t.Cleanup(readDone)
-	status, body = pricingRuntimeRequest(t, http.MethodPost, baseURL+"/api/v1/pricing/recalculations", request)
-	if status != http.StatusAccepted {
-		t.Fatalf("second start: %d %s", status, body)
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	for {
-		release, allowed := application.CostReadGate.Acquire()
-		if !allowed {
-			break
+	// 写代理路由的信用管理端不可达，任何非 404 状态都证明路由已注册并进入代理路径。
+	for _, path := range []string{"/api/v1/pricing/rules", "/api/v1/pricing/rules/enabled", "/api/v1/pricing/rules/delete"} {
+		status, body := pricingRuntimeRequest(t, http.MethodPost, baseURL+path, []byte(`{}`))
+		if status == http.StatusNotFound {
+			t.Errorf("pricing write-proxy route %s is missing: status=%d body=%s", path, status, body)
 		}
-		release()
-		if time.Now().After(deadline) {
-			t.Fatal("task did not reach read draining")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	stop()
-	pricingProvider, ok := application.PricingService.(service.PricingProvider)
-	if !ok {
-		t.Fatal("application did not wire the complete pricing service")
-	}
-	for {
-		task, err := pricingProvider.CurrentPricingRecalculation(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if task != nil && task.Status != servicedto.RecalculationRunning {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("task did not exit with application lifecycle")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 

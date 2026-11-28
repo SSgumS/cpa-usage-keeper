@@ -108,7 +108,12 @@ const (
 	migrationAddUsageIdentitySIWCFields        = "20261029_usage_identity_siwc_fields"
 	migrationUsageOverviewSixDimensions        = "20261123_usage_overview_six_dimensions"
 	// migrationQuotaHistoryPersistedStats 为限额周期与百分比段增加持久化统计列，并扩展聚合水位表支持 quota_history。
-	migrationQuotaHistoryPersistedStats   = "20261125_quota_history_persisted_stats"
+	migrationQuotaHistoryPersistedStats = "20261125_quota_history_persisted_stats"
+	// migrationCoworkerSyncState 创建 coworker 同步状态表并给事件表加 source 身份与精确费用列。
+	// 游标表与 source_event_id 唯一索引同属一次迁移：缺任何一个，重放窗口都无法幂等收敛。(ref: DL-003)
+	migrationCoworkerSyncState = "20261127_coworker_sync_state"
+	// migrationAuthSessionCoworkerIdentity 持久化 coworker 会话的 kid/principal 绑定，密钥材料永不落库。
+	migrationAuthSessionCoworkerIdentity  = "20261128_auth_session_coworker_identity"
 	migrationAddUsageEventCacheTierTokens = "20261208_usage_event_cache_tier_tokens"
 	migrationAddTieredCacheWritePricing   = "20261208_tiered_cache_write_pricing"
 	// migrationAddUsageIdentitySubscriptionBilling 为认证文件增加本地维护的订阅计费列，旧行保持 NULL。
@@ -335,6 +340,8 @@ func orderedMigrations() []databaseMigration {
 		// 备份后按桶短事务复制；迁移自行原子切换两张表，不能用外层长事务包住复制。
 		{version: migrationUsageOverviewSixDimensions, run: usageOverviewSixDimensionsMigration, disableTransaction: true, destructive: true},
 		{version: migrationQuotaHistoryPersistedStats, run: addQuotaHistoryPersistedStatsMigration},
+		{version: migrationCoworkerSyncState, run: addCoworkerSyncStateMigration},
+		{version: migrationAuthSessionCoworkerIdentity, run: addAuthSessionCoworkerIdentityMigration},
 		{version: migrationAddUsageEventCacheTierTokens, run: addUsageEventCacheTierTokensMigration},
 		{version: migrationAddTieredCacheWritePricing, run: addTieredCacheWritePricingMigration},
 		{version: migrationAddUsageIdentitySubscriptionBilling, run: addUsageIdentitySubscriptionBillingMigration},

@@ -26,5 +26,10 @@ func All() []any {
 		// 通用额度周期必须先于百分比子表注册，确保全新数据库创建真实外键。
 		&QuotaCycle{},
 		&QuotaPercentSegment{},
+		// coworker 安装是全新独立数据库：同步状态、identity 副本与定价快照表必须
+		// 随 AutoMigrate 直接创建，因为全新库的 migration 版本在建表后立即整体标记完成。
+		&CoworkerSyncState{},
+		&CoworkerUsageIdentity{},
+		&CoworkerPricingSnapshot{},
 	}
 }

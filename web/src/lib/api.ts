@@ -307,6 +307,26 @@ export async function loginWithCPAAPIKey(apiKey: string): Promise<void> {
   await activateEmbedSessionFallback(response)
 }
 
+// coworker 密钥走独立端点：tk-<kid>-<secret> 与 CPA api_key 永不混用，
+// 服务端按 exact source plugin:credit-manager:credit-manager 验证。
+// (ref: DL-004)
+export async function loginWithCoworkerKey(key: string): Promise<void> {
+  if (isCPAMCEmbed()) {
+    clearEmbedSessionToken()
+  }
+  const response = await apiFetch(apiPath('/auth/coworker-login'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ key }),
+  })
+  if (!response.ok) {
+    await parseApiError(response, `Failed to login with coworker key: ${response.status}`)
+  }
+  await activateEmbedSessionFallback(response)
+}
+
 export async function logout(): Promise<void> {
   try {
     const response = await apiFetch(apiPath('/auth/logout'), {
