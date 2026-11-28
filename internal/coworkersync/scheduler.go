@@ -53,6 +53,15 @@ func NewScheduler(source *SourceReader, db *gorm.DB, cost CostCalculator, commit
 	}
 }
 
+func (s *Scheduler) Close() error {
+	if s == nil || s.source == nil {
+		return nil
+	}
+	source := s.source
+	s.source = nil
+	return source.Close()
+}
+
 // Run executes startup reconcile, optional one-shot repair, then the steady
 // incremental loop until ctx cancellation.
 func (s *Scheduler) Run(ctx context.Context) error {

@@ -202,6 +202,15 @@ func newCoworkerHarness(t *testing.T, stub *coworkerUpstreamStub, staleAfter tim
 	if err != nil {
 		t.Fatalf("open coworker db: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("load coworker sql db: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close coworker db: %v", err)
+		}
+	})
 	if err := db.AutoMigrate(&entities.UsageEvent{}, &entities.CoworkerSyncState{}); err != nil {
 		t.Fatalf("migrate coworker db: %v", err)
 	}
