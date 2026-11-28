@@ -25,7 +25,7 @@ import (
 
 func TestNewWithConfigUsesIndependentEightOpenFourIdleFileReader(t *testing.T) {
 	// 文件数据库应在 writer 初始化完成后创建独立硬只读池。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 
 	// 文件库的 reader 与 writer 必须是两个不同 GORM 池。
@@ -63,7 +63,7 @@ func TestNewWithConfigUsesIndependentEightOpenFourIdleFileReader(t *testing.T) {
 
 func TestOverviewBypassesOccupiedFileWriter(t *testing.T) {
 	// 构造文件数据库 App，并独占唯一 writer 模拟 usage 入库或聚合正在使用连接。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 	writeSQL, err := application.DB.DB()
 	if err != nil {
@@ -90,7 +90,7 @@ func TestOverviewBypassesOccupiedFileWriter(t *testing.T) {
 
 func TestAPIKeyListBypassesOccupiedFileWriter(t *testing.T) {
 	// API Key service 同时包含查询和 alias 更新；纯列表查询必须由统一 DB 自动路由到 reader。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 	if err := application.DB.Create(&entities.CPAAPIKey{APIKey: "sk-reader-route", DisplayKey: "sk-*********route"}).Error; err != nil {
 		t.Fatalf("seed CPA API key: %v", err)
@@ -134,7 +134,7 @@ func TestAPIKeyListBypassesOccupiedFileWriter(t *testing.T) {
 
 func TestUsageEventExportBypassesOccupiedFileWriter(t *testing.T) {
 	// 导出属于纯查询；先写入一条当前事件，再独占唯一 writer。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 	event := storedAppUsageEventFee(entities.UsageEvent{EventKey: "reader-export-event", Model: "reader-export-model", Timestamp: time.Now()}, 0, true)
 	if err := application.DB.Create(&event).Error; err != nil {
@@ -168,7 +168,7 @@ func TestUsageEventExportBypassesOccupiedFileWriter(t *testing.T) {
 
 func TestAPIKeyAliasUpdateStaysOnWriterWhenReadersAreOccupied(t *testing.T) {
 	// 写命令会先 UPDATE 再回读最新 API Key；整个命令必须固定使用 writer。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 	apiKey := entities.CPAAPIKey{APIKey: "sk-writer-command", DisplayKey: "sk-*********command"}
 	if err := application.DB.Create(&apiKey).Error; err != nil {
@@ -204,7 +204,7 @@ func TestAPIKeyAliasUpdateStaysOnWriterWhenReadersAreOccupied(t *testing.T) {
 
 func TestRedisUsageProcessingStaysOnWriterWhenReadersAreOccupied(t *testing.T) {
 	// 写入需要 identity 查询的 inbox；该查询与后续事务共同属于一次 usage 写命令。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 	now := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
 	identity := entities.UsageIdentity{
@@ -271,7 +271,7 @@ func TestRedisUsageProcessingStaysOnWriterWhenReadersAreOccupied(t *testing.T) {
 
 func TestUsageAggregationReadsWaitForOccupiedReadersBeforeWriting(t *testing.T) {
 	// 提交一条 usage event，并占满 reader 验证 target/checkpoint/event page 固定走只读池。
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	application := newDatabasePoolTestApp(t, cfg)
 	now := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
 	event := storedAppUsageEventFee(entities.UsageEvent{
@@ -316,7 +316,7 @@ func TestUsageAggregationReadsWaitForOccupiedReadersBeforeWriting(t *testing.T) 
 func TestDatabaseBackupWaitsForFileWriterAndPreservesCommittedData(t *testing.T) {
 	// 开启真实备份并写入一条已提交事件，随后独占 writer 复现旧版串行备份语义。
 	backupDir := filepath.Join(t.TempDir(), "backups")
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	cfg.BackupEnabled = true
 	cfg.BackupDir = backupDir
 	cfg.BackupInterval = time.Hour

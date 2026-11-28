@@ -561,6 +561,9 @@ func eventInsertArgs(event generatedEvent) []any {
 		event.ExecutorType, timestamp, event.Source, event.AuthIndex, event.Failed, event.StatusCode, true, event.Stream, event.LatencyMS, event.TTFTMS,
 		event.InputTokens, event.OutputTokens, event.ReasoningTokens, event.CachedTokens, event.CacheReadTokens,
 		event.CacheCreationTokens, event.TotalTokens, event.CostUSD, event.CostAvailable, timestamp,
+		// 合成数据是缺失 coworker 来源的旧事件：source_event_id/cost_micro_usd/pricing_revision
+		// 与生产库中未回填的历史行一样保持 NULL，source_table 受 NOT NULL 约束用空串。
+		nil, "", nil, nil,
 	}
 }
 

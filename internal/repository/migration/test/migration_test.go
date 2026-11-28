@@ -102,6 +102,8 @@ func TestOrderedMigrationsPreservesExecutionOrder(t *testing.T) {
 		"20261029_usage_identity_siwc_fields",
 		"20261123_usage_overview_six_dimensions",
 		"20261125_quota_history_persisted_stats",
+		"20261127_coworker_sync_state",
+		"20261128_auth_session_coworker_identity",
 	}
 	assertStringSlicesEqual(t, want, got)
 }

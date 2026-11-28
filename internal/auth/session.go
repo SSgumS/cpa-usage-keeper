@@ -43,21 +43,23 @@ func (s *GormSessionStore) Save(token string, session Session) error {
 		return fmt.Errorf("auth session store is not configured")
 	}
 	row := entities.AuthSession{
-		TokenHash:    sessionTokenHash(token),
-		Role:         string(session.Role),
-		Source:       string(NormalizeSessionSource(session.Source)),
-		Alias:        session.Alias,
-		CPAAPIKeyID:  session.CPAAPIKeyID,
-		OIDCIssuer:   optionalSessionIdentity(session.OIDCIssuer),
-		OIDCSubject:  optionalSessionIdentity(session.OIDCSubject),
-		OIDCClientID: optionalSessionIdentity(session.OIDCClientID),
-		LoginIP:      session.LoginIP,
-		LastSeenIP:   session.LastSeenIP,
-		UserAgent:    session.UserAgent,
-		LastSeenAt:   sessionTimePointer(session.LastSeenAt),
-		ExpiresAt:    session.ExpiresAt,
-		CreatedAt:    session.CreatedAt,
-		UpdatedAt:    session.CreatedAt,
+		TokenHash:         sessionTokenHash(token),
+		Role:              string(session.Role),
+		Source:            string(NormalizeSessionSource(session.Source)),
+		Alias:             session.Alias,
+		CPAAPIKeyID:       session.CPAAPIKeyID,
+		CoworkerKID:       optionalSessionIdentity(session.CoworkerKID),
+		CoworkerPrincipal: optionalSessionIdentity(session.CoworkerPrincipal),
+		OIDCIssuer:        optionalSessionIdentity(session.OIDCIssuer),
+		OIDCSubject:       optionalSessionIdentity(session.OIDCSubject),
+		OIDCClientID:      optionalSessionIdentity(session.OIDCClientID),
+		LoginIP:           session.LoginIP,
+		LastSeenIP:        session.LastSeenIP,
+		UserAgent:         session.UserAgent,
+		LastSeenAt:        sessionTimePointer(session.LastSeenAt),
+		ExpiresAt:         session.ExpiresAt,
+		CreatedAt:         session.CreatedAt,
+		UpdatedAt:         session.CreatedAt,
 	}
 	return s.db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "token_hash"}},
@@ -178,6 +180,13 @@ func authSessionFromRow(row entities.AuthSession) (Session, error) {
 			LoginIP: row.LoginIP, LastSeenIP: row.LastSeenIP, UserAgent: row.UserAgent,
 			LastSeenAt: lastSeenAt, ExpiresAt: row.ExpiresAt, CreatedAt: row.CreatedAt,
 		}, nil
+	case RoleCoworker:
+		return Session{
+			Role: RoleCoworker, Source: source,
+			CoworkerKID: sessionIdentityValue(row.CoworkerKID), CoworkerPrincipal: sessionIdentityValue(row.CoworkerPrincipal),
+			LoginIP: row.LoginIP, LastSeenIP: row.LastSeenIP, UserAgent: row.UserAgent,
+			LastSeenAt: lastSeenAt, ExpiresAt: row.ExpiresAt, CreatedAt: row.CreatedAt,
+		}, nil
 	default:
 		return Session{}, fmt.Errorf("unknown auth session role %q", row.Role)
 	}
@@ -220,6 +229,9 @@ type Role string
 const (
 	RoleAdmin        Role = "admin"
 	RoleAPIKeyViewer Role = "api_key_viewer"
+	// RoleCoworker 是 credit-manager 密钥身份角色；空或未知角色永远不能被
+	// 当成 admin 或 coworker 放行。
+	RoleCoworker Role = "coworker"
 )
 
 type SessionSource string
@@ -238,19 +250,23 @@ func NormalizeSessionSource(source SessionSource) SessionSource {
 }
 
 type Session struct {
-	Role         Role
-	Source       SessionSource
-	Alias        string
-	CPAAPIKeyID  int64
-	OIDCIssuer   string
-	OIDCSubject  string
-	OIDCClientID string
-	LoginIP      string
-	LastSeenIP   string
-	UserAgent    string
-	LastSeenAt   time.Time
-	ExpiresAt    time.Time
-	CreatedAt    time.Time
+	Role        Role
+	Source      SessionSource
+	Alias       string
+	CPAAPIKeyID int64
+	// CoworkerKID 与 CoworkerPrincipal 绑定 credit-manager 身份 cmk:<kid>；
+	// 换钥匙不继承历史，历史属于原来的密钥身份。
+	CoworkerKID       string
+	CoworkerPrincipal string
+	OIDCIssuer        string
+	OIDCSubject       string
+	OIDCClientID      string
+	LoginIP           string
+	LastSeenIP        string
+	UserAgent         string
+	LastSeenAt        time.Time
+	ExpiresAt         time.Time
+	CreatedAt         time.Time
 }
 
 type SessionRecord struct {
@@ -378,6 +394,16 @@ func (m *SessionManager) CreateAPIKeyViewerWithSource(cpaAPIKeyID int64, source 
 
 func (m *SessionManager) CreateAPIKeyViewerWithSourceAndMetadata(cpaAPIKeyID int64, source SessionSource, metadata SessionClientMetadata) (string, time.Time, error) {
 	return m.create(Session{Role: RoleAPIKeyViewer, Source: NormalizeSessionSource(source), CPAAPIKeyID: cpaAPIKeyID}, metadata)
+}
+
+// CreateCoworkerWithSourceAndMetadata 沿用既有 manager/store 路径创建 coworker
+// 会话；身份绑定 cmk:<kid>，密钥材料不进 Session —— 只在独立的内存 TTL store。
+// (ref: DL-004)
+func (m *SessionManager) CreateCoworkerWithSourceAndMetadata(kid, principal string, source SessionSource, metadata SessionClientMetadata) (string, time.Time, error) {
+	if kid == "" || principal == "" {
+		return "", time.Time{}, fmt.Errorf("coworker session requires kid and principal")
+	}
+	return m.create(Session{Role: RoleCoworker, Source: NormalizeSessionSource(source), CoworkerKID: kid, CoworkerPrincipal: principal}, metadata)
 }
 
 func (m *SessionManager) create(session Session, metadata SessionClientMetadata) (string, time.Time, error) {

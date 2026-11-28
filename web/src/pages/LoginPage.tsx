@@ -10,7 +10,9 @@ import { BrandLink } from '@/components/BrandLink';
 import { mountLoginBackdrop } from './loginBackdrop';
 import styles from './LoginPage.module.scss';
 
-type LoginMode = 'admin' | 'api_key';
+type LoginMode = 'admin' | 'api_key' | 'coworker';
+// The coworker tab authenticates a tk-<kid>-<secret> key against credit-manager;
+// admin login uses the password flow (LOGIN_PASSWORD, AUTH_SESSION_TTL) (ref: DL-001, DL-004).
 
 const THEME_OPTIONS: ReadonlyArray<{ value: Theme; labelKey: string }> = [
   { value: 'white', labelKey: 'usage_stats.theme_light' },
@@ -29,10 +31,12 @@ interface LoginPageProps extends LoginErrors {
   onOIDCLogin?: () => Promise<void>;
   onPasswordSubmit: (password: string) => Promise<void>;
   onAPIKeySubmit: (apiKey: string) => Promise<void>;
+  onCoworkerKeySubmit: (key: string) => Promise<void>;
 }
 
 export const getLoginErrorForMode = (mode: LoginMode, { adminError = '', apiKeyError = '' }: LoginErrors) => (
-  mode === 'api_key' ? apiKeyError : adminError
+  // coworker 登录错误复用密钥错误通道：App 层两类密钥失败都写入同一个 state。
+  mode === 'admin' ? adminError : apiKeyError
 );
 
 export function LoginBackdrop() {
@@ -56,13 +60,14 @@ export function LoginBackdrop() {
   );
 }
 
-export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, adminError = '', apiKeyError = '', onPasswordSubmit, onAPIKeySubmit }: LoginPageProps) {
+export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, adminError = '', apiKeyError = '', onPasswordSubmit, onAPIKeySubmit, onCoworkerKeySubmit }: LoginPageProps) {
   const { t } = useTranslation();
   const theme = useThemeStore((state) => state.theme);
   const setTheme = useThemeStore((state) => state.setTheme);
   const [mode, setMode] = useState<LoginMode>('admin');
   const [password, setPassword] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [coworkerKey, setCoworkerKey] = useState('');
   const activeError = getLoginErrorForMode(mode, { adminError, apiKeyError });
   const themeOptions = useMemo(
     () => THEME_OPTIONS.map((option) => ({ ...option, label: t(option.labelKey) })),
@@ -71,6 +76,10 @@ export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, a
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (mode === 'coworker') {
+      await onCoworkerKeySubmit(coworkerKey);
+      return;
+    }
     if (mode === 'api_key') {
       await onAPIKeySubmit(apiKey);
       return;
@@ -78,7 +87,7 @@ export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, a
     await onPasswordSubmit(password);
   };
 
-  const canSubmit = mode === 'api_key' ? Boolean(apiKey.trim()) : Boolean(password.trim());
+  const canSubmit = mode === 'coworker' ? Boolean(coworkerKey.trim()) : mode === 'api_key' ? Boolean(apiKey.trim()) : Boolean(password.trim());
 
   return (
     <div className={styles.pageShell} data-keeper-page="login">
@@ -136,10 +145,31 @@ export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, a
             >
               {t('auth.api_key_tab')}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'coworker'}
+              className={`${styles.tab} ${mode === 'coworker' ? styles.tabActive : ''}`.trim()}
+              onClick={() => setMode('coworker')}
+              disabled={loading}
+            >
+              {t('auth.coworker_tab')}
+            </button>
           </div>
 
           <form className={styles.form} onSubmit={(event) => void handleSubmit(event)}>
-            {mode === 'api_key' ? (
+            {mode === 'coworker' ? (
+              <Input
+                type="password"
+                autoComplete="off"
+                label={t('auth.coworker_key_label')}
+                placeholder={t('auth.coworker_key_placeholder')}
+                value={coworkerKey}
+                onChange={(event) => setCoworkerKey(event.target.value)}
+                error={activeError || undefined}
+                disabled={loading}
+              />
+            ) : mode === 'api_key' ? (
               <Input
                 type="password"
                 autoComplete="off"
@@ -163,7 +193,7 @@ export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, a
               />
             )}
             <Button type="submit" fullWidth loading={loading} disabled={!canSubmit}>
-              {mode === 'api_key' ? t('auth.api_key_login_submit') : t('auth.login_submit')}
+              {mode === 'coworker' ? t('auth.coworker_login_submit') : mode === 'api_key' ? t('auth.api_key_login_submit') : t('auth.login_submit')}
             </Button>
             {mode === 'admin' && oidcEnabled && onOIDCLogin && (
               <Button type="button" variant="secondary" fullWidth loading={loading} onClick={() => void onOIDCLogin()}>

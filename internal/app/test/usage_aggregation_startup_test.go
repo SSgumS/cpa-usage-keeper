@@ -15,7 +15,7 @@ import (
 func TestAppWiredUsageAggregationRunnerCatchesUpExistingEventsAndStops(t *testing.T) {
 	// 准备：先用生产数据库入口写入一个尚未聚合的历史事件，再关闭连接模拟进程重启。
 	databasePath := filepath.Join(t.TempDir(), "app-usage-aggregation-startup.db")
-	cfg := databasePoolTestConfig(databasePath)
+	cfg := databasePoolTestConfig(t, databasePath)
 	seedDB, err := repository.OpenDatabase(cfg)
 	if err != nil {
 		t.Fatalf("open seed database: %v", err)

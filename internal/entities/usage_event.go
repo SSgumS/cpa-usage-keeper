@@ -58,4 +58,16 @@ type UsageEvent struct {
 	CostUSD       *float64  `gorm:"column:cost_usd;type:real"`
 	CostAvailable *bool     `gorm:"column:cost_available;type:boolean"`
 	CreatedAt     time.Time `gorm:"serializer:storageTime"`
+
+	// 以下列把 coworker 事件绑定到主库身份与插入时定价：历史费用不可变，
+	// pricing revision 只影响之后插入的事件。(ref: DL-003, DL-005, DL-006)
+	// SourceEventID 是主库行 id，也是唯一的去重身份；request_id/event_key 永不参与去重。
+	// SQLite 唯一索引本来就把 NULL 视为互不相同，所以全列唯一索引与迁移里的部分索引语义等价。
+	SourceEventID *int64 `gorm:"column:source_event_id;uniqueIndex:uniq_usage_events_source_event_id"`
+	// SourceTable 只是位置元数据：active/archive 之间移动不改变事件身份。
+	SourceTable string `gorm:"column:source_table;not null;default:''"`
+	// CostMicroUSD 用整数 micro-USD 固定事件插入时的精确费用，历史永不重写。
+	CostMicroUSD *int64 `gorm:"column:cost_micro_usd"`
+	// PricingRevision 记录计价时的有效定价指纹，供审计与展示陈旧价格。
+	PricingRevision *string `gorm:"column:pricing_revision"`
 }

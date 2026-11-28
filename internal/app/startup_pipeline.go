@@ -105,6 +105,8 @@ func (a *App) installReadyApp(ready *App) {
 	a.MetadataSync, a.QuotaService, a.QuotaAutoRefresh = ready.MetadataSync, ready.QuotaService, ready.QuotaAutoRefresh
 	a.BackupMaintenance, a.RecentUsageCache = ready.BackupMaintenance, ready.RecentUsageCache
 	a.CostReadGate, a.PricingCatalog, a.PricingService = ready.CostReadGate, ready.PricingCatalog, ready.PricingService
+	a.CoworkerSync, a.CoworkerPricingSync = ready.CoworkerSync, ready.CoworkerPricingSync
+	a.CoworkerAccountsSync = ready.CoworkerAccountsSync
 	a.Router = ready.Router
 }
 

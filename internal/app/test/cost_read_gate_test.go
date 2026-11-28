@@ -10,7 +10,7 @@ import (
 )
 
 func TestAppSharesCostReadGateWithRouter(t *testing.T) {
-	cfg := databasePoolTestConfig(filepath.Join(t.TempDir(), "app.db"))
+	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
 	cfg.AppBasePath = "/keeper"
 	application := newDatabasePoolTestApp(t, cfg)
 	if application.CostReadGate == nil {

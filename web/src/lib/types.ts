@@ -1,4 +1,7 @@
-export type AuthRole = 'admin' | 'api_key_viewer'
+// coworker 是 credit-manager 密钥身份角色；联合类型必须覆盖后端可能下发的
+// 全部角色，否则 role === 'coworker' 的比较在编译期就不成立。
+// (ref: DL-004)
+export type AuthRole = 'admin' | 'api_key_viewer' | 'coworker'
 
 export interface AuthSessionAPIKeySummary {
   id?: string

@@ -100,6 +100,19 @@ Keep usage history for [CLIProxyAPI (CPA)](https://github.com/router-for-me/CLIP
 
 CPA plugin embedding in CPAMC is also available. Deploy with Docker Compose, Homebrew, or binaries; login protection is enabled by default.
 
+## Coworker Mode
+
+The same binary runs a second, independent deployment role: a **coworker keeper** that gives holders of credit-manager API keys (`tk-<kid>-<secret>`) self-service visibility into their own usage, costs, personal quota, and connected-account quotas. Coworker mode activates only when the coworker environment variables (`MAIN_SQLITE_PATH`, credit-manager upstream) are set; without them the binary is the incumbent keeper, unchanged.
+
+Key properties of a coworker installation:
+
+- **Fully independent**: own port, `WORK_DIR`, configuration, SQLite database, backups, release, TLS, and rollback. It never writes to or migrates the incumbent keeper's Main SQLite; a scheduler-only read-only sync copies usage events into the coworker database.
+- **Credit-manager as authority**: coworker keys are validated against credit-manager and revalidated at most every 60 seconds; user keys live only in bounded in-memory server storage. Event costs are exact micro-USD computed at insertion from credit-manager's effective pricing contract and are immutable; a stale pricing snapshot (default 180s) marks new events `cost_available=false` rather than fabricating zero.
+- **Scoped visibility**: coworkers see only their own events (ownership enforced server-side), polling-only realtime, and pseudonymized connected-account quotas. Admin and raw request-log surfaces return 404 to coworkers.
+- **HTTPS required**: coworker sessions use `Secure` + `SameSite=Strict` cookies, so browser traffic must arrive over HTTPS (keeper TLS or a reverse proxy).
+
+Deployment templates (env file, systemd unit, Compose example) and the live verification script (`scripts/coworker_deploy_check.sh`) are in [`deploy/coworker/`](./deploy/coworker/README.md).
+
 ## Sponsors and Special Thanks
 
 - Thanks to [CLIProxyAPI (CPA)](https://github.com/router-for-me/CLIProxyAPI) for providing the upstream CPA foundation and data source this project builds on.

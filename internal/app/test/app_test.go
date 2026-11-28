@@ -487,5 +487,12 @@ func testAppConfig(t *testing.T) config.Config {
 		LogLevel:               "info",
 		LogFileEnabled:         false,
 		LogRetentionDays:       7,
+		MainSQLitePath:         createCoworkerSourceFixture(t),
+		SyncInterval:           time.Minute,
+		SyncReadOverlap:        30 * time.Minute,
+		SyncStaleAfter:         15 * time.Minute,
+		PricingStaleAfter:      180 * time.Second,
+		CreditManagerBaseURL:   "https://cpa.example.com",
+		CreditManagerAdminKey:  "secret",
 	}
 }

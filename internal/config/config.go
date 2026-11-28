@@ -107,6 +107,32 @@ type Config struct {
 	AuthSessionTTL time.Duration
 	// OIDC 是可选的管理员身份平台登录；配置加载只做本地校验。
 	OIDC oidc.Config
+
+	// MainSQLitePath 是主 Keeper SQLite 的只读来源路径；只有 sync 调度器持有这个连接。
+	MainSQLitePath string
+	// SyncInterval 是增量同步循环间隔。
+	SyncInterval time.Duration
+	// SyncReadOverlap 是时间重放窗口；默认 30 分钟来自快照测得的最大入库滞后 10m56.6s，
+	// 缩小它需要重新分析滞后证据，id 兜底游标始终保持有效。
+	SyncReadOverlap time.Duration
+	// SyncStaleAfter 是同步新鲜度阈值；任何正值都合法，没有设计上限。
+	SyncStaleAfter time.Duration
+	// SyncRepairLookback 是一次性修复窗口；0 表示关闭，开启时只替换选定区间。
+	SyncRepairLookback time.Duration
+	// PricingStaleAfter 是事件计价容忍的定价快照最大年龄；与 SYNC_STALE_AFTER 相互独立。
+	PricingStaleAfter time.Duration
+	// CoworkerRevalidateInterval 是 coworker 会话最长重新验证间隔。
+	CoworkerRevalidateInterval time.Duration
+	// CreditManagerBaseURL 是经过 CPA 的 credit-manager upstream 基础地址。
+	CreditManagerBaseURL string
+	// CreditManagerAdminKey 是管理端 pricing/auth-quotas 调用的密钥；只在服务端内存使用。
+	CreditManagerAdminKey string
+	// ConnectedAccountsPageSize 固定分页大小 24，配合 84 页上限覆盖 2000 个账号。
+	ConnectedAccountsPageSize int
+	// ConnectedAccountsMaxPages 是分页上限；第 84 页最多 8 条，达到上限必须标记不完整。
+	ConnectedAccountsMaxPages int
+	// ConnectedAccountsMaxAccounts 是账号总量上限，超出即不完整快照。
+	ConnectedAccountsMaxAccounts int
 }
 
 type LoadOptions struct {
@@ -226,6 +252,75 @@ func Load(options LoadOptions) (*Config, error) {
 		return nil, fmt.Errorf("AUTH_SESSION_TTL must be positive")
 	}
 
+	// 同步与上游参数全部来自 env-file 配置约定；coworker 安装独立于 incumbent，
+	// 每个值都可独立调整而不影响主 Keeper。(ref: DL-010)
+	syncInterval, err := getDuration("SYNC_INTERVAL", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if syncInterval <= 0 {
+		return nil, fmt.Errorf("SYNC_INTERVAL must be positive")
+	}
+	syncReadOverlap, err := getDuration("SYNC_READ_OVERLAP", 30*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	if syncReadOverlap <= 0 {
+		return nil, fmt.Errorf("SYNC_READ_OVERLAP must be positive")
+	}
+	syncStaleAfter, err := getDuration("SYNC_STALE_AFTER", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	if syncStaleAfter <= 0 {
+		return nil, fmt.Errorf("SYNC_STALE_AFTER must be positive")
+	}
+	// 修复窗口默认关闭；显式开启时任何正窗口都合法，没有设计上限。
+	syncRepairLookback, err := getDuration("SYNC_REPAIR_LOOKBACK", 0)
+	if err != nil {
+		return nil, err
+	}
+	if syncRepairLookback < 0 {
+		return nil, fmt.Errorf("SYNC_REPAIR_LOOKBACK must be non-negative")
+	}
+	pricingStaleAfter, err := getDuration("PRICING_STALE_AFTER", 180*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if pricingStaleAfter <= 0 {
+		return nil, fmt.Errorf("PRICING_STALE_AFTER must be positive")
+	}
+	coworkerRevalidateInterval, err := getDuration("COWORKER_REVALIDATE_INTERVAL", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	// 60 秒是重新验证间隔的硬上限而不是默认值：超出上限会放大密钥吊销
+	// 生效窗口，配置直接拒绝启动，绝不静默钳制后继续。
+	if coworkerRevalidateInterval <= 0 || coworkerRevalidateInterval > time.Minute {
+		return nil, fmt.Errorf("COWORKER_REVALIDATE_INTERVAL must be positive and at most 60s")
+	}
+	connectedAccountsPageSize, err := getInt("CONNECTED_ACCOUNTS_PAGE_SIZE", 24)
+	if err != nil {
+		return nil, err
+	}
+	if connectedAccountsPageSize <= 0 {
+		return nil, fmt.Errorf("CONNECTED_ACCOUNTS_PAGE_SIZE must be positive")
+	}
+	connectedAccountsMaxPages, err := getInt("CONNECTED_ACCOUNTS_MAX_PAGES", 84)
+	if err != nil {
+		return nil, err
+	}
+	if connectedAccountsMaxPages <= 0 {
+		return nil, fmt.Errorf("CONNECTED_ACCOUNTS_MAX_PAGES must be positive")
+	}
+	connectedAccountsMaxAccounts, err := getInt("CONNECTED_ACCOUNTS_MAX_ACCOUNTS", 2000)
+	if err != nil {
+		return nil, err
+	}
+	if connectedAccountsMaxAccounts <= 0 {
+		return nil, fmt.Errorf("CONNECTED_ACCOUNTS_MAX_ACCOUNTS must be positive")
+	}
+
 	authEnabledValue := strings.TrimSpace(os.Getenv("AUTH_ENABLED"))
 	authEnabled, err := getBool("AUTH_ENABLED", true)
 	if err != nil {
@@ -320,6 +415,19 @@ func Load(options LoadOptions) (*Config, error) {
 		AuthSessionTTL:                authSessionTTL,
 		UsageRawRetentionDays:         usageRawRetentionDays,
 		OIDC:                          oidcConfig,
+
+		MainSQLitePath:               strings.TrimSpace(os.Getenv("MAIN_SQLITE_PATH")),
+		SyncInterval:                 syncInterval,
+		SyncReadOverlap:              syncReadOverlap,
+		SyncStaleAfter:               syncStaleAfter,
+		SyncRepairLookback:           syncRepairLookback,
+		PricingStaleAfter:            pricingStaleAfter,
+		CoworkerRevalidateInterval:   coworkerRevalidateInterval,
+		CreditManagerBaseURL:         strings.TrimSpace(os.Getenv("CREDIT_MANAGER_BASE_URL")),
+		CreditManagerAdminKey:        strings.TrimSpace(os.Getenv("CREDIT_MANAGER_ADMIN_KEY")),
+		ConnectedAccountsPageSize:    connectedAccountsPageSize,
+		ConnectedAccountsMaxPages:    connectedAccountsMaxPages,
+		ConnectedAccountsMaxAccounts: connectedAccountsMaxAccounts,
 	}
 	if appHost := strings.TrimSpace(options.AppHost); appHost != "" {
 		cfg.AppHost = appHost
@@ -354,6 +462,27 @@ func Load(options LoadOptions) (*Config, error) {
 		callback, _ := oidc.ParseEndpoint(cfg.OIDC.RedirectURL)
 		if issuer.Scheme == "http" || callback.Scheme == "http" {
 			logrus.Warn("OIDC is configured with HTTP; identity traffic or Keeper cookies may be sent without transport encryption; HTTPS is recommended")
+		}
+	}
+	// coworker 必填校验排在认证与 TLS 校验之后，保持既有错误优先级不被新增变量抢占。
+	// 同一个二进制兼任 incumbent 与 coworker 两种部署角色：未配置任何 coworker
+	// 上游变量时是 incumbent 升级路径，不强制新变量；只要配置了其中任意一个，
+	// 就按 coworker 安装对待，缺失的变量必须逐个点名 fail-fast。(ref: DL-002, DL-010)
+	coworkerConfigured := cfg.MainSQLitePath != "" || cfg.CreditManagerBaseURL != "" || cfg.CreditManagerAdminKey != ""
+	if coworkerConfigured {
+		// 启动期强制主库路径与 coworker 库分离：只读边界从配置加载就开始保证。(ref: DL-002)
+		if cfg.MainSQLitePath == "" {
+			return nil, fmt.Errorf("MAIN_SQLITE_PATH is required for coworker source sync")
+		}
+		if cfg.CreditManagerBaseURL == "" {
+			return nil, fmt.Errorf("CREDIT_MANAGER_BASE_URL is required for coworker upstream access")
+		}
+		if cfg.CreditManagerAdminKey == "" {
+			return nil, fmt.Errorf("CREDIT_MANAGER_ADMIN_KEY is required for server-side pricing and auth-quota access")
+		}
+		// coworker 与 incumbent 的隔离是硬边界：同源同库会让只读调度器退化成直写主库。
+		if cfg.MainSQLitePath == cfg.SQLitePath {
+			return nil, fmt.Errorf("MAIN_SQLITE_PATH must differ from the coworker SQLite path")
 		}
 	}
 	cfg.resolveRelativePaths(envBaseDir)
@@ -444,6 +573,7 @@ func (cfg *Config) resolveRelativePaths(baseDir string) {
 	cfg.BackupDir = resolveRelativePath(baseDir, cfg.BackupDir)
 	cfg.TLSCertFile = resolveRelativePath(baseDir, cfg.TLSCertFile)
 	cfg.TLSKeyFile = resolveRelativePath(baseDir, cfg.TLSKeyFile)
+	cfg.MainSQLitePath = resolveRelativePath(baseDir, cfg.MainSQLitePath)
 }
 
 func resolveRelativePath(baseDir, value string) string {

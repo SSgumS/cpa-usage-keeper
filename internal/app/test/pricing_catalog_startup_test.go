@@ -39,7 +39,7 @@ func TestPricingCatalogStartupFailsWhenPersistedSnapshotIsInvalid(t *testing.T) 
 		t.Fatalf("close seed database: %v", err)
 	}
 
-	cfg := databasePoolTestConfig(databasePath)
+	cfg := databasePoolTestConfig(t, databasePath)
 	application, err := keeperapp.NewWithConfig(cfg)
 	if err != nil {
 		t.Fatal(err)

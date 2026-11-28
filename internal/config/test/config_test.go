@@ -19,6 +19,15 @@ var configEnvKeys = []string{
 	"REQUEST_TIMEOUT", "LOG_LEVEL", "LOG_FILE_ENABLED", "LOG_DIR", "LOG_RETENTION_DAYS",
 	"AUTH_ENABLED", "LOGIN_PASSWORD", "AUTH_SESSION_TTL", "TRUSTED_PROXY_CIDRS", "TZ", "TLS_SKIP_VERIFY", "QUOTA_REFRESH_WORKER_LIMIT", "QUOTA_UPSTREAM_RESPONSES_ENABLED",
 	"AUTH_OIDC_ENABLED", "AUTH_OIDC_PROMPT_LOGIN", "AUTH_OIDC_ISSUER", "AUTH_OIDC_CLIENT_ID", "AUTH_OIDC_CLIENT_SECRET", "AUTH_OIDC_REDIRECT_URL", "AUTH_OIDC_ALLOWED_SUBJECTS", "AUTH_OIDC_ALLOWED_USERS",
+	"MAIN_SQLITE_PATH", "SYNC_INTERVAL", "SYNC_READ_OVERLAP", "SYNC_STALE_AFTER", "SYNC_REPAIR_LOOKBACK", "PRICING_STALE_AFTER",
+	"COWORKER_REVALIDATE_INTERVAL", "CREDIT_MANAGER_BASE_URL", "CREDIT_MANAGER_ADMIN_KEY",
+	"CONNECTED_ACCOUNTS_PAGE_SIZE", "CONNECTED_ACCOUNTS_MAX_PAGES", "CONNECTED_ACCOUNTS_MAX_ACCOUNTS",
+}
+
+func setCoworkerRequiredEnv(t testing.TB) {
+	t.Setenv("MAIN_SQLITE_PATH", "/srv/cpa-usage-keeper/data/app.db")
+	t.Setenv("CREDIT_MANAGER_BASE_URL", "http://127.0.0.1:8317")
+	t.Setenv("CREDIT_MANAGER_ADMIN_KEY", "test-credit-manager-admin-key")
 }
 
 func TestMain(m *testing.M) {
@@ -29,6 +38,15 @@ func TestMain(m *testing.M) {
 	}
 	if err := os.Setenv("LOGIN_PASSWORD", "test-login-password"); err != nil {
 		panic(err)
+	}
+	for key, value := range map[string]string{
+		"MAIN_SQLITE_PATH":         "/srv/cpa-usage-keeper/data/app.db",
+		"CREDIT_MANAGER_BASE_URL":  "http://127.0.0.1:8317",
+		"CREDIT_MANAGER_ADMIN_KEY": "test-credit-manager-admin-key",
+	} {
+		if err := os.Setenv(key, value); err != nil {
+			panic(err)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -42,6 +60,7 @@ func withIsolatedEnvFiles(t *testing.T) {
 		}
 	}
 	t.Setenv("LOGIN_PASSWORD", "test-login-password")
+	setCoworkerRequiredEnv(t)
 	exeDir := t.TempDir()
 	previousExecutableDir := executableDir
 	t.Cleanup(func() { executableDir = previousExecutableDir })

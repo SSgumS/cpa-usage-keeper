@@ -95,7 +95,73 @@ const resources = {
         oidc_public_origin: 'Open Keeper at its configured public address to use OIDC.',
         oidc_failed: 'Unable to complete OIDC sign-in. Please try again.',
         api_key_login_failed: 'Unable to open the API Key dashboard right now',
-        session_expired: 'Your session expired. Please sign in again.'
+        session_expired: 'Your session expired. Please sign in again.',
+        // Coworker copy keys mirror the six pages plus sync freshness states; all three locales keep the same key set (ref: DL-001).
+        invalid_coworker_key: 'Invalid coworker key',
+        coworker_login_failed: 'Coworker login failed',
+        coworker_tab: 'Coworker',
+        coworker_key_label: 'Coworker key',
+        coworker_key_placeholder: 'tk-…',
+        coworker_login_submit: 'Sign in with coworker key'
+      },
+      coworker: {
+        sync: {
+          never: 'never synced',
+          stale: 'stale',
+          data_stale: 'Data is stale — showing last complete sync state'
+        },
+        overview: {
+          title: 'Overview',
+          requests: 'Requests',
+          tokens: 'Tokens',
+          cost: 'Cost',
+          failed: 'Failed'
+        },
+        realtime: { title: 'Realtime' },
+        analysis: { title: 'Analysis' },
+        request_events: { title: 'Request Events' },
+        event: {
+          time: 'Time',
+          model: 'Model',
+          response_model: 'Response model',
+          result: 'Result',
+          latency: 'Latency',
+          tokens: 'Tokens',
+          cost: 'Cost',
+          ip: 'IP',
+          user_agent: 'User agent',
+          endpoint: 'Endpoint',
+          failed: 'failed',
+          cost_unavailable: 'unavailable',
+          cost_unavailable_hint: 'Pricing snapshot was stale or incomplete when this event was recorded',
+          token_breakdown: 'in {{input}} · out {{output}} · reason {{reasoning}} · cache {{cacheRead}}/{{cacheCreation}} · total {{total}}'
+        },
+        balance: {
+          title: 'My Balance & Limits',
+          quota: 'Quota',
+          daily: 'Daily limit',
+          weekly: 'Weekly limit',
+          monthly: 'Monthly limit',
+          spent: 'Spent',
+          held: 'Held',
+          remaining: 'Remaining',
+          concurrency: 'Concurrency',
+          models: 'Models',
+          unlimited: 'Unlimited',
+          unknown: 'Unknown',
+          unavailable: 'Balance information is temporarily unavailable',
+          all_models: 'All models'
+        },
+        accounts: {
+          title: 'Connected Accounts',
+          incomplete: 'Account list is incomplete — caps or upstream errors occurred',
+          stale: 'Account data is stale',
+          partial: '(partial)'
+        }
+      },
+      pagination: {
+        prev: 'Previous',
+        next: 'Next'
       },
       key_overview: {
         eyebrow: 'Key overview',
@@ -1108,7 +1174,72 @@ const resources = {
         oidc_public_origin: '请使用配置的 Keeper 公开地址进行 OIDC 登录。',
         oidc_failed: '无法完成 OIDC 登录，请重试。',
         api_key_login_failed: '当前无法打开 API Key 看板',
-        session_expired: '登录状态已失效，请重新登录。'
+        session_expired: '登录状态已失效，请重新登录。',
+        invalid_coworker_key: 'Coworker 密钥无效',
+        coworker_login_failed: 'Coworker 登录失败',
+        coworker_tab: 'Coworker',
+        coworker_key_label: 'Coworker 密钥',
+        coworker_key_placeholder: 'tk-…',
+        coworker_login_submit: '使用 Coworker 密钥登录'
+      },
+      coworker: {
+        sync: {
+          never: '从未同步',
+          stale: '已过期',
+          data_stale: '数据已过期——展示最近一次完整同步的状态'
+        },
+        overview: {
+          title: '概览',
+          requests: '请求数',
+          tokens: 'Token',
+          cost: '费用',
+          failed: '失败'
+        },
+        realtime: { title: '实时' },
+        analysis: { title: '分析' },
+        request_events: { title: '请求事件' },
+        event: {
+          time: '时间',
+          model: '模型',
+          response_model: '响应模型',
+          result: '结果',
+          latency: '延迟',
+          tokens: 'Token',
+          cost: '费用',
+          ip: 'IP',
+          user_agent: 'User Agent',
+          endpoint: '端点',
+          failed: '失败',
+          cost_unavailable: '不可用',
+          cost_unavailable_hint: '记录该事件时定价快照已过期或不完整',
+          token_breakdown: '输入 {{input}} · 输出 {{output}} · 推理 {{reasoning}} · 缓存 {{cacheRead}}/{{cacheCreation}} · 合计 {{total}}'
+        },
+        balance: {
+          title: '我的额度与限制',
+          quota: '额度',
+          daily: '每日限额',
+          weekly: '每周限额',
+          monthly: '每月限额',
+          spent: '已用',
+          held: '冻结中',
+          remaining: '剩余',
+          concurrency: '并发',
+          models: '模型',
+          unlimited: '不限',
+          unknown: '未知',
+          unavailable: '余额信息暂时不可用',
+          all_models: '全部模型'
+        },
+        accounts: {
+          title: '连接账户',
+          incomplete: '账户列表不完整——达到上限或上游出现错误',
+          stale: '账户数据已过期',
+          partial: '（部分）'
+        }
+      },
+      pagination: {
+        prev: '上一页',
+        next: '下一页'
       },
       key_overview: {
         eyebrow: 'API Key 概览',
@@ -2121,7 +2252,72 @@ const resources = {
         oidc_public_origin: '請使用設定的 Keeper 公開位址進行 OIDC 登入。',
         oidc_failed: '無法完成 OIDC 登入，請重試。',
         api_key_login_failed: '目前無法開啟 API Key 看板',
-        session_expired: '登入狀態已失效，請重新登入。'
+        session_expired: '登入狀態已失效，請重新登入。',
+        invalid_coworker_key: 'Coworker 金鑰無效',
+        coworker_login_failed: 'Coworker 登入失敗',
+        coworker_tab: 'Coworker',
+        coworker_key_label: 'Coworker 金鑰',
+        coworker_key_placeholder: 'tk-…',
+        coworker_login_submit: '使用 Coworker 金鑰登入'
+      },
+      coworker: {
+        sync: {
+          never: '從未同步',
+          stale: '已過期',
+          data_stale: '資料已過期——顯示最近一次完整同步的狀態'
+        },
+        overview: {
+          title: '概覽',
+          requests: '請求數',
+          tokens: 'Token',
+          cost: '費用',
+          failed: '失敗'
+        },
+        realtime: { title: '即時' },
+        analysis: { title: '分析' },
+        request_events: { title: '請求事件' },
+        event: {
+          time: '時間',
+          model: '模型',
+          response_model: '回應模型',
+          result: '結果',
+          latency: '延遲',
+          tokens: 'Token',
+          cost: '費用',
+          ip: 'IP',
+          user_agent: 'User Agent',
+          endpoint: '端點',
+          failed: '失敗',
+          cost_unavailable: '不可用',
+          cost_unavailable_hint: '記錄該事件時定價快照已過期或不完整',
+          token_breakdown: '輸入 {{input}} · 輸出 {{output}} · 推理 {{reasoning}} · 快取 {{cacheRead}}/{{cacheCreation}} · 合計 {{total}}'
+        },
+        balance: {
+          title: '我的額度與限制',
+          quota: '額度',
+          daily: '每日限額',
+          weekly: '每週限額',
+          monthly: '每月限額',
+          spent: '已用',
+          held: '凍結中',
+          remaining: '剩餘',
+          concurrency: '並發',
+          models: '模型',
+          unlimited: '不限',
+          unknown: '未知',
+          unavailable: '餘額資訊暫時不可用',
+          all_models: '全部模型'
+        },
+        accounts: {
+          title: '連接帳戶',
+          incomplete: '帳戶清單不完整——達到上限或上游發生錯誤',
+          stale: '帳戶資料已過期',
+          partial: '（部分）'
+        }
+      },
+      pagination: {
+        prev: '上一頁',
+        next: '下一頁'
       },
       key_overview: {
         eyebrow: 'API Key 總覽',

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/auth"
+	"cpa-usage-keeper/internal/coworkersync"
+	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/logging"
 	"cpa-usage-keeper/internal/poller"
 	"cpa-usage-keeper/internal/quota"
@@ -20,6 +22,7 @@ import (
 	"cpa-usage-keeper/internal/updatecheck"
 	"cpa-usage-keeper/internal/version"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const appBasePathPlaceholder = "__APP_BASE_PATH__"
@@ -49,8 +52,24 @@ type StatusRouteConfig struct {
 	CPARequestLogAccessEnabled bool
 }
 
+// CoworkerProviders 聚合 coworker 端点所需的最小依赖，全部服务端注入。
+// (ref: DL-001)
+type CoworkerProviders struct {
+	DB             *gorm.DB
+	SyncState      *coworkersync.SyncStateStore
+	SyncStaleAfter time.Duration
+	Upstream       *coworkerupstream.Client
+	// RevalidateInterval 是 coworker 会话最长重新验证间隔，默认 60 秒。
+	RevalidateInterval  time.Duration
+	AccountsCache       *ConnectedAccountsCache
+	AccountsPageSize    int
+	AccountsMaxPages    int
+	AccountsMaxAccounts int
+}
+
 type OptionalProviders struct {
 	CostReadGate           *service.CostReadGate
+	Coworker               *CoworkerProviders
 	UsageEventsLive        *service.UsageEventsNotifier
 	UsageEventsLiveContext context.Context
 	UsageIdentity          service.UsageIdentityProvider
@@ -136,13 +155,18 @@ func NewRouter(
 	authHandler.setCPAAPIKeyProvider(cpaAPIKeyProvider)
 	requestLogDownloadTokens := newRequestLogDownloadTokenStore()
 
-	registerUsageEventRequestLogDownloadTokenRoutes(apiV1, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled)
+	// request-log 预览/下载/token 对 coworker 一律 404：CPA 只按 request_id 后 8
+	// 位检索，无法证明 full-ID 所有权；管理员路径行为完全不变。
+	requestLogGroup := apiV1.Group("")
+	requestLogGroup.Use(coworkerVeilMiddleware(authHandler))
+	registerUsageEventRequestLogDownloadTokenRoutes(requestLogGroup, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled)
 
 	versionProtected := apiV1.Group("")
 	versionProtected.Use(authHandler.roleMiddleware(auth.RoleAdmin, auth.RoleAPIKeyViewer))
 	registerVersionRoutes(versionProtected)
 
 	adminProtected := apiV1.Group("")
+	adminProtected.Use(coworkerVeilMiddleware(authHandler))
 	adminProtected.Use(authHandler.adminMiddleware())
 	adminProtected.Use(costReadMiddleware(costReadGate, basePath))
 	registerStatusRoutes(adminProtected, statusProvider, statusConfig)
@@ -159,7 +183,13 @@ func NewRouter(
 	registerCredentialPriorityRoutes(adminProtected, credentialPriorityProvider)
 	registerAuthSessionManagementRoutes(adminProtected, authHandler)
 	registerCPAAPIKeyRoutes(adminProtected, cpaAPIKeyProvider, usageProvider)
-	registerPricingRoutes(adminProtected, pricingProvider)
+	// coworker 安装的定价写必须代理到 credit-manager，绝不本地落库；缺 upstream
+	// 时写路由以 503 显式拒绝，因为本地与上游分叉会让 revision 漂移。
+	var pricingWriteUpstream PricingWriteProxy
+	if len(optionalProviders) > 0 && optionalProviders[0].Coworker != nil && optionalProviders[0].Coworker.Upstream != nil {
+		pricingWriteUpstream = upstreamPricingWriteProxy{client: optionalProviders[0].Coworker.Upstream}
+	}
+	registerPricingRoutes(adminProtected, pricingProvider, pricingWriteUpstream)
 	registerModelsRoutes(adminProtected, modelsProvider)
 	registerQuotaRoutes(adminProtected, quotaProvider)
 
@@ -170,6 +200,23 @@ func NewRouter(
 	registerKeyOverviewRoute(keyViewerProtected, usageProvider)
 	registerKeyActivityRoute(keyViewerProtected, usageProvider)
 	registerKeyUsageAnalysisRoute(keyViewerProtected, usageProvider)
+
+	// coworker 路由组在 coworker 中间件之后注册；Realtime 与 Request Events
+	// 只有轮询端点，SSE/WebSocket 不为 coworker 开放。
+	if len(optionalProviders) > 0 && optionalProviders[0].Coworker != nil {
+		// coworker 会话依赖在注册前接线；未接线时登录端点以 500 快速失败，
+		// 连接的账户缓存缺省按 SyncStaleAfter 构建，构造方无需感知内部缓存。
+		coworkerProviders := optionalProviders[0].Coworker
+		authHandler.setCoworkerAuth(coworkerProviders.Upstream, coworkerProviders.RevalidateInterval)
+		if coworkerProviders.AccountsCache == nil {
+			coworkerProviders.AccountsCache = NewConnectedAccountsCache(coworkerProviders.SyncStaleAfter)
+		}
+		coworkerProtected := apiV1.Group("/coworker")
+		coworkerProtected.Use(authHandler.coworkerMiddleware())
+		coworkerProtected.Use(coworkerRoleRequiredMiddleware())
+		registerCoworkerUsageRoutes(coworkerProtected, optionalProviders[0].Coworker.DB, optionalProviders[0].Coworker.SyncState, optionalProviders[0].Coworker.SyncStaleAfter)
+		registerCoworkerQuotaRoutes(coworkerProtected, optionalProviders[0].Coworker)
+	}
 
 	registerStaticRoutes(router, appGroup, staticFS, authConfig.FrameAncestorOrigins, basePath, nil)
 
@@ -330,4 +377,43 @@ func buildStatusResponse(status poller.Status, config StatusRouteConfig) statusR
 		LastStatus:                 status.LastStatus,
 	}
 	return response
+}
+
+// coworkerRoleRequiredMiddleware 用 404 遮蔽管理边界：coworker 或非法角色访问
+// 管理路由、request-log、批量导出时看到与不存在路由一致的 404，避免泄露
+// 路由存在性。空角色/未知角色同样 404，绝不升级为 admin。
+// (ref: DL-008)
+func coworkerRoleRequiredMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		value, exists := c.Get("coworker.session")
+		if !exists {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		session, ok := value.(auth.Session)
+		if !ok || session.Role != auth.RoleCoworker {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		c.Next()
+	}
+}
+
+// coworkerVeilMiddleware 在 adminProtected 与 request-log token 路由最外层执行；
+// coworker 会话一进入这些边界就直接 404，早于任何角色检查或处理器逻辑。
+func coworkerVeilMiddleware(authHandler *authHandler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !authHandler.config.Enabled || authHandler.sessions == nil {
+			c.Next()
+			return
+		}
+		resolved := resolveSessionToken(c)
+		if resolved.Token != "" {
+			if session, ok := authHandler.sessions.Get(resolved.Token); ok && session.Role == auth.RoleCoworker {
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
+		}
+		c.Next()
+	}
 }

@@ -12,6 +12,9 @@ import (
 	"cpa-usage-keeper/internal/api"
 	"cpa-usage-keeper/internal/auth"
 	"cpa-usage-keeper/internal/config"
+	"cpa-usage-keeper/internal/coworkerpricing"
+	"cpa-usage-keeper/internal/coworkersync"
+	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/cpa"
 	"cpa-usage-keeper/internal/logging"
 	"cpa-usage-keeper/internal/oidc"
@@ -82,6 +85,14 @@ type App struct {
 	PricingCatalog    *pricing.Catalog
 	PricingService    PricingTaskWaiter
 	LogCloser         io.Closer
+
+	// CoworkerSync 是唯一持有主库只读连接的调度器；它替代 coworker 安装中的
+	// redis 队列接入，因为 coworker 不直连 CPA 数据流。
+	CoworkerSync Runner
+	// CoworkerPricingSync 独立刷新有效定价快照，失败时保留上一份完整快照。
+	CoworkerPricingSync Runner
+	// CoworkerAccountsSync 周期刷新连接账户快照；不完整抓取不会替换上一份完整快照。
+	CoworkerAccountsSync Runner
 
 	backgroundCancel  context.CancelFunc
 	backgroundContext context.Context
@@ -226,6 +237,53 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		LifecycleCtx: lifecycleCtx, Sync: syncService, Aggregation: usageAggregationRunner,
 		CostReadGate: costReadGate, Recent: recentUsageCache, Quota: quotaService,
 	}, cpaClient)
+
+	// coworker 模式：redis ingest/process 不启动，改由 source sync 调度器喂入事件；
+	// 聚合 runner 与 NotifyUsageEventsCommitted 接线沿用既有路径，原始插入本身
+	// 不会唤醒 rollup 或 quota aggregation。
+	// 定价引擎在装配期就绪，保证 backfill 插入的每条事件在插入时计价；
+	// 事后补价通道刻意不存在。(ref: DL-009, DL-011)
+	// 同一二进制兼任 incumbent 与 coworker 两种部署角色：未配置 MAIN_SQLITE_PATH
+	// 的 incumbent 升级路径不装配 coworker 调度器，redis 队列接入保持原样。(ref: DL-010)
+	var coworkerScheduler Runner
+	var pricingSyncRunner Runner
+	var coworkerAccountsSyncRunner Runner
+	var coworkerProviders *api.CoworkerProviders
+	if cfg.MainSQLitePath != "" {
+		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify)
+		pricingSnapshotStore := coworkerpricing.NewSnapshotStore(db)
+		pricingSyncRunner = coworkerpricing.NewSyncRunner(upstreamClient, pricingSnapshotStore, cfg.SyncInterval)
+		costCalculator := coworkerpricing.NewCostEngine(pricingSnapshotStore, cfg.PricingStaleAfter)
+		sourceReader, err := coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
+		if err != nil {
+			return nil, fmt.Errorf("open coworker source sqlite: %w", err)
+		}
+		coworkerScheduler = coworkersync.NewScheduler(sourceReader, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
+			Interval:       cfg.SyncInterval,
+			ReadOverlap:    cfg.SyncReadOverlap,
+			StaleAfter:     cfg.SyncStaleAfter,
+			RepairLookback: cfg.SyncRepairLookback,
+		})
+		// 路由读取与后台刷新必须共享同一个快照缓存；否则后台任务写入的完整
+		// auth-quotas 快照永远不会到达 coworker API。刷新节奏沿用同步间隔，
+		// 15 分钟 stale 阈值只是展示语义，不是抓取节奏。
+		accountsCache := api.NewConnectedAccountsCache(cfg.SyncStaleAfter)
+		coworkerProviders = &api.CoworkerProviders{
+			DB:                  db,
+			SyncState:           coworkersync.NewSyncStateStore(db),
+			SyncStaleAfter:      cfg.SyncStaleAfter,
+			Upstream:            upstreamClient,
+			RevalidateInterval:  cfg.CoworkerRevalidateInterval,
+			AccountsCache:       accountsCache,
+			AccountsPageSize:    cfg.ConnectedAccountsPageSize,
+			AccountsMaxPages:    cfg.ConnectedAccountsMaxPages,
+			AccountsMaxAccounts: cfg.ConnectedAccountsMaxAccounts,
+		}
+		coworkerAccountsSyncRunner = api.NewConnectedAccountsSyncRunner(
+			upstreamClient, accountsCache, cfg.SyncInterval,
+			cfg.ConnectedAccountsPageSize, cfg.ConnectedAccountsMaxPages, cfg.ConnectedAccountsMaxAccounts,
+		)
+	}
 	authConfig := appAuthConfig(cfg)
 	if cfg.OIDC.Enabled {
 		oidcClient, err := oidc.NewClient(cfg.OIDC, nil)
@@ -255,21 +313,24 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		ReadDB: readDB,
 		Poller: backgroundPoller,
 		// Redis ingest/process 分成两个后台 runner，避免远端订阅拉取和本地 SQLite 处理互相等待。
-		RedisIngest:       ingestRunner,
-		RedisProcess:      redisProcessRunner,
-		CPAErrors:         redisErrorIngestRunner,
-		UsageAggregation:  usageAggregationRunner,
-		PluginAPIKeys:     pluginAPIKeyRunner,
-		Maintenance:       NewStorageCleanupRunner(syncService),
-		MetadataSync:      metadataSyncRunner,
-		QuotaService:      quotaService,
-		QuotaAutoRefresh:  quotaService,
-		BackupMaintenance: backupMaintenance,
-		RecentUsageCache:  recentUsageCache,
-		CostReadGate:      costReadGate,
-		PricingCatalog:    pricingCatalog,
-		PricingService:    pricingService,
-		LogCloser:         logCloser,
+		RedisIngest:          ingestRunner,
+		RedisProcess:         redisProcessRunner,
+		CPAErrors:            redisErrorIngestRunner,
+		UsageAggregation:     usageAggregationRunner,
+		PluginAPIKeys:        pluginAPIKeyRunner,
+		Maintenance:          NewStorageCleanupRunner(syncService),
+		MetadataSync:         metadataSyncRunner,
+		QuotaService:         quotaService,
+		QuotaAutoRefresh:     quotaService,
+		BackupMaintenance:    backupMaintenance,
+		RecentUsageCache:     recentUsageCache,
+		CostReadGate:         costReadGate,
+		PricingCatalog:       pricingCatalog,
+		PricingService:       pricingService,
+		LogCloser:            logCloser,
+		CoworkerSync:         coworkerScheduler,
+		CoworkerPricingSync:  pricingSyncRunner,
+		CoworkerAccountsSync: coworkerAccountsSyncRunner,
 		Router: api.NewRouter(
 			webui.Static,
 			backgroundPoller,
@@ -279,7 +340,10 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			authHandler,
 			cfg.AppBasePath,
 			api.OptionalProviders{
-				UsageIdentity:          usageIdentityService,
+				UsageIdentity: usageIdentityService,
+				// coworker 端点依赖全部服务端注入；缺了 upstream、同步状态或账户缓存的
+				// 装配都会让对应读取丧失生产语义，所以这里一次性给齐。
+				Coworker:               coworkerProviders,
 				CostReadGate:           costReadGate,
 				UsageEventsLive:        usageEventsLive,
 				UsageEventsLiveContext: lifecycleCtx,
@@ -402,12 +466,16 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 		releasecheck.New(a.DB, version.Version, nil).Run(ctx)
 	})
 	if a.RedisIngest != nil && !a.ingestStarted {
-		a.ingestStarted = true
-		a.startBackgroundTask(func() {
-			if err := a.RedisIngest.Run(ctx); err != nil {
-				logrus.Errorf("redis ingest stopped: %v", err)
-			}
-		})
+		// coworker 安装不消费 CPA redis 队列：事件只来自主库只读同步，
+		// 避免第二个 collector 接入 CPA。
+		if a.CoworkerSync == nil {
+			a.ingestStarted = true
+			a.startBackgroundTask(func() {
+				if err := a.RedisIngest.Run(ctx); err != nil {
+					logrus.Errorf("redis ingest stopped: %v", err)
+				}
+			})
+		}
 	}
 	if a.RedisProcess != nil {
 		a.startBackgroundTask(func() {
@@ -470,6 +538,27 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 		a.startBackgroundTask(func() {
 			if err := a.BackupMaintenance.Run(ctx); err != nil {
 				logrus.Errorf("database backup stopped: %v", err)
+			}
+		})
+	}
+	if a.CoworkerSync != nil {
+		a.startBackgroundTask(func() {
+			if err := a.CoworkerSync.Run(ctx); err != nil {
+				logrus.Errorf("coworker source sync stopped: %v", err)
+			}
+		})
+	}
+	if a.CoworkerPricingSync != nil {
+		a.startBackgroundTask(func() {
+			if err := a.CoworkerPricingSync.Run(ctx); err != nil {
+				logrus.Errorf("coworker pricing sync stopped: %v", err)
+			}
+		})
+	}
+	if a.CoworkerAccountsSync != nil {
+		a.startBackgroundTask(func() {
+			if err := a.CoworkerAccountsSync.Run(ctx); err != nil {
+				logrus.Errorf("coworker connected accounts sync stopped: %v", err)
 			}
 		})
 	}

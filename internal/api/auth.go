@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/auth"
+	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/helper"
 	"cpa-usage-keeper/internal/oidc"
@@ -52,6 +53,12 @@ type authHandler struct {
 	sessions          *auth.SessionManager
 	cpaAPIKeyProvider service.CPAAPIKeyProvider
 	loginAttempts     *auth.LoginAttemptLimiter
+
+	// coworkerUpstream 是 revalidation 唯一通道；coworkerKeys 只在有界内存
+	// TTL 中持有用户密钥，绝不进 SQLite/备份/浏览器/日志。
+	coworkerUpstream           coworkerupstream.KeyRevalidator
+	coworkerKeys               *coworkerKeyStore
+	coworkerRevalidateInterval time.Duration
 }
 
 type loginRequest struct {
@@ -127,7 +134,30 @@ func (h *authHandler) setCPAAPIKeyProvider(provider service.CPAAPIKeyProvider) {
 	}
 }
 
+// setCoworkerAuth 在路由装配期注入 coworker 依赖；密钥存储的上界与 TTL 在
+// 这里固定，因为登录与中间件拒绝在未接线时服务——500 快速失败，绝不静默放行。
+// (ref: DL-004)
+func (h *authHandler) setCoworkerAuth(upstream coworkerupstream.KeyRevalidator, revalidateInterval time.Duration) {
+	if h == nil || upstream == nil {
+		return
+	}
+	h.coworkerUpstream = upstream
+	// 60 秒上限在这里再兜底钳制一次：配置层已拒绝超出值，但装配路径
+	// 不止一条，任何入口都不能放大吊销窗口。
+	if revalidateInterval <= 0 || revalidateInterval > time.Minute {
+		revalidateInterval = time.Minute
+	}
+	h.coworkerRevalidateInterval = revalidateInterval
+	sessionTTL := h.config.SessionTTL
+	if sessionTTL <= 0 {
+		sessionTTL = 24 * time.Hour
+	}
+	h.coworkerKeys = newCoworkerKeyStore(1024, sessionTTL)
+}
+
 func (h *authHandler) registerRoutes(router gin.IRoutes) {
+	// coworker 登录与既有 password/CPA-key 登录并列；互不影响。
+	router.POST("/coworker-login", h.coworkerLogin)
 	router.GET("/session", h.getSession)
 	router.POST("/login", h.login)
 	router.POST("/api-key-login", h.apiKeyLogin)
