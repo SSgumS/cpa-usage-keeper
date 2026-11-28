@@ -513,7 +513,10 @@ func TestMidTransactionFailureLeavesCursorAndDataConsistent(t *testing.T) {
 	if len(batch) != 2 {
 		t.Fatalf("batch len = %d, want 2", len(batch))
 	}
-	if err := UpsertEvents(ctx, db, scheduler.cost, nil, "usage_events", batch); err == nil {
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		_, err := UpsertEventsTx(tx, scheduler.cost, "usage_events", batch)
+		return err
+	}); err == nil {
 		t.Fatalf("poisoned batch must fail")
 	}
 	if got := countCoworkerEvents(t, db); got != 0 {

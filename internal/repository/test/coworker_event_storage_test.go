@@ -115,7 +115,10 @@ func insertCoworkerEventWithRequestIDTable(t *testing.T, db *gorm.DB, sourceID i
 		Endpoint: "/v1/chat/completions", RequestID: requestID,
 		InputTokens: 60, OutputTokens: 40, TotalTokens: 100, Source: "api",
 	}}
-	if err := coworkersync.UpsertEvents(t.Context(), db, storageTestCost{}, nil, sourceTable, batch); err != nil {
+	if err := db.WithContext(t.Context()).Transaction(func(tx *gorm.DB) error {
+		_, err := coworkersync.UpsertEventsTx(tx, storageTestCost{}, sourceTable, batch)
+		return err
+	}); err != nil {
 		t.Fatalf("upsert coworker event %d: %v", sourceID, err)
 	}
 }

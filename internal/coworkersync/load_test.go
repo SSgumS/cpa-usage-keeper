@@ -257,7 +257,19 @@ func (env *loadTestEnv) startPacedCommits(ctx context.Context, batchSize int, in
 					InputTokens: 60, OutputTokens: 40, TotalTokens: 100, Source: "api",
 				})
 			}
-			if err := UpsertEvents(ctx, env.db, loadTestCost{}, env.committer, "usage_events", batch); err == nil {
+			var inserted []entities.UsageEvent
+			err := env.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				rows, err := UpsertEventsTx(tx, loadTestCost{}, "usage_events", batch)
+				if err != nil {
+					return err
+				}
+				inserted = rows
+				return nil
+			})
+			if err == nil {
+				if env.committer != nil && len(inserted) > 0 {
+					env.committer.NotifyUsageEventsCommitted(inserted)
+				}
 				time.Sleep(interval)
 			}
 		}
