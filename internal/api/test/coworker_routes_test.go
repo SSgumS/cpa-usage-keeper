@@ -778,3 +778,41 @@ func TestCoworkerAnalysisGroupsByModelAndDay(t *testing.T) {
 		t.Fatalf("unexpected model/day grouping: %v", seen)
 	}
 }
+
+// The CPA source field can carry the provider credential itself (project,
+// email, or raw api_key depending on auth metadata). Correct key ownership
+// never authorizes seeing shared pool credentials — coworker responses must
+// not carry the raw source value at all.
+func TestCoworkerEventsNeverExposeRawSourceCredential(t *testing.T) {
+	stub := newCoworkerUpstreamStub()
+	h := newCoworkerHarness(t, stub, 15*time.Minute)
+	h.seedSyncSuccess(t)
+	owner := coworkerOwnerGroupKey("kid1")
+	cost := int64(1)
+	available := true
+	secretSource := "sk-live-pool-credential-value"
+	event := entities.UsageEvent{
+		ID: 1, Timestamp: time.Now(), APIGroupKey: owner, Model: "m", ResponseModel: "m",
+		Provider: "anthropic", Endpoint: "/v1/messages", AuthType: "api_key",
+		RequestID: "req-src", SessionID: "s", AuthIndex: "i", Source: secretSource,
+		InputTokens: 1, OutputTokens: 1, TotalTokens: 2,
+		CostMicroUSD: &cost, CostAvailable: &available,
+	}
+	if err := h.db.Create(&event).Error; err != nil {
+		t.Fatalf("seed source-bearing event: %v", err)
+	}
+	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+
+	for _, path := range []string{"/api/v1/coworker/events", "/api/v1/coworker/realtime"} {
+		resp := coworkerGet(t, h.router, path, cookie)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("%s status %d", path, resp.Code)
+		}
+		if strings.Contains(resp.Body.String(), secretSource) {
+			t.Fatalf("%s leaks raw source credential", path)
+		}
+		if strings.Contains(resp.Body.String(), `"source"`) {
+			t.Fatalf("%s must omit the source field entirely from viewer DTOs", path)
+		}
+	}
+}

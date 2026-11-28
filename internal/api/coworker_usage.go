@@ -48,7 +48,6 @@ type coworkerEventView struct {
 	ResponseModel        string    `json:"response_model"`
 	Provider             string    `json:"provider"`
 	Endpoint             string    `json:"endpoint"`
-	Source               string    `json:"source"`
 	IsNativeKey          *bool     `json:"is_native_key,omitempty"`
 	AccessProvider       *string   `json:"access_provider,omitempty"`
 	Failed               bool      `json:"failed"`
@@ -88,7 +87,7 @@ type coworkerEventView struct {
 func coworkerEventToView(event entities.UsageEvent) coworkerEventView {
 	view := coworkerEventView{
 		ID: event.ID, Timestamp: event.Timestamp, EventKey: event.EventKey, Model: event.Model, ModelAlias: event.ModelAlias,
-		ResponseModel: event.ResponseModel, Provider: event.Provider, Endpoint: event.Endpoint, Source: event.Source,
+		ResponseModel: event.ResponseModel, Provider: event.Provider, Endpoint: event.Endpoint,
 		IsNativeKey: event.IsNativeKey, AccessProvider: event.AccessProvider,
 		Failed: event.Failed, StatusCode: event.StatusCode, LatencyMS: event.LatencyMS, TTFTMS: event.TTFTMS,
 		InputTokens: event.InputTokens, OutputTokens: event.OutputTokens, ReasoningTokens: event.ReasoningTokens,
@@ -194,13 +193,17 @@ func coworkerOverview(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "ownership unresolved"})
 			return
 		}
+		// cost 覆盖度必须随总额一起暴露：cost_available=false 的行在 SUM 里表现
+		// 为零，缺了这两个计数，部分计价的历史会被误读成"完整又便宜"的总额。
 		type rollup struct {
-			Requests     int64 `json:"requests"`
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-			TotalTokens  int64 `json:"total_tokens"`
-			CostMicroUSD int64 `json:"cost_micro_usd"`
-			Failed       int64 `json:"failed"`
+			Requests         int64 `json:"requests"`
+			InputTokens      int64 `json:"input_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
+			TotalTokens      int64 `json:"total_tokens"`
+			CostMicroUSD     int64 `json:"cost_micro_usd"`
+			Failed           int64 `json:"failed"`
+			CostCovered      int64 `json:"cost_covered"`
+			CostUnknownCount int64 `json:"cost_unknown_count"`
 		}
 		var summary rollup
 		err := coworkerEventsScope(db).
@@ -209,7 +212,9 @@ func coworkerOverview(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 				COALESCE(SUM(output_tokens),0) AS output_tokens,
 				COALESCE(SUM(total_tokens),0) AS total_tokens,
 				COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd,
-				COALESCE(SUM(CASE WHEN failed THEN 1 ELSE 0 END),0) AS failed`).
+				COALESCE(SUM(CASE WHEN failed THEN 1 ELSE 0 END),0) AS failed,
+				COALESCE(SUM(CASE WHEN cost_available THEN 1 ELSE 0 END),0) AS cost_covered,
+				COALESCE(SUM(CASE WHEN cost_available THEN 0 ELSE 1 END),0) AS cost_unknown_count`).
 			Where("api_group_key = ?", ownerKey).Scan(&summary).Error
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "overview unavailable"})
@@ -259,15 +264,18 @@ func coworkerAnalysis(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 			return
 		}
 		type modelDayRow struct {
-			Model        string `json:"model"`
-			Day          string `json:"day"`
-			Requests     int64  `json:"requests"`
-			TotalTokens  int64  `json:"total_tokens"`
-			CostMicroUSD int64  `json:"cost_micro_usd"`
+			Model            string `json:"model"`
+			Day              string `json:"day"`
+			Requests         int64  `json:"requests"`
+			TotalTokens      int64  `json:"total_tokens"`
+			CostMicroUSD     int64  `json:"cost_micro_usd"`
+			CostCovered      int64  `json:"cost_covered"`
+			CostUnknownCount int64  `json:"cost_unknown_count"`
 		}
-		var byModelDay []modelDayRow
+		// 非 nil 空切片：零用量 key 也拿到 []，前端不会在 .length 上崩。
+		byModelDay := make([]modelDayRow, 0)
 		if err := coworkerEventsScope(db).
-			Select(`model, substr(timestamp, 1, 10) AS day, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens, COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd`).
+			Select(`model, substr(timestamp, 1, 10) AS day, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens, COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd, COALESCE(SUM(CASE WHEN cost_available THEN 1 ELSE 0 END),0) AS cost_covered, COALESCE(SUM(CASE WHEN cost_available THEN 0 ELSE 1 END),0) AS cost_unknown_count`).
 			Where("api_group_key = ?", ownerKey).
 			Group("model, substr(timestamp, 1, 10)").Order("day desc, total_tokens desc").Scan(&byModelDay).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "analysis unavailable"})

@@ -51,6 +51,11 @@ catch {
     throw
 }
 
+Write-Step 'Stopping service before capturing recovery point'
+# 顺序不可换：WAL 模式下复制写入中的 app.db 会得到撕裂快照。
+# 先停写者再复制，备份才有崩溃一致性语义；incumbent 数据库从不参与。
+& $winswExe stop $winswXml | Out-Null
+
 Write-Step 'Capturing recovery point'
 $recoveryDir = Join-Path $script:CoworkerAppRoot 'versions' (Get-Date -Format 'yyyyMMdd-HHmmss')
 New-Item -ItemType Directory -Force -Path $recoveryDir | Out-Null
@@ -65,7 +70,6 @@ if (Test-Path -LiteralPath $dbPath) {
 }
 
 Write-Step 'Swapping binary'
-& $winswExe stop $winswXml | Out-Null
 try {
     Copy-Item -LiteralPath $stagedExe.FullName -Destination $targetExe -Force
 }
@@ -80,13 +84,18 @@ Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Step 'Restarting and verifying'
 & $winswExe start $winswXml
+$gatesFailed = $false
 try {
     & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1')
+    if ($LASTEXITCODE -ne 0) { $gatesFailed = $true }
 }
 catch {
+    $gatesFailed = $true
+}
+if ($gatesFailed) {
     Write-Host "Post-upgrade gates failed — invoking rollback" -ForegroundColor Yellow
     & (Join-Path $script:CoworkerAppRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir
-    throw "Upgrade failed and was rolled back: $($_.Exception.Message)"
+    throw "Upgrade failed and was rolled back."
 }
 
 Write-Host "Upgrade complete. Recovery point kept at $recoveryDir" -ForegroundColor Green

@@ -268,7 +268,8 @@ func TestFetchAuthQuotasDecodesRealCreditManagerShape(t *testing.T) {
 					"partial": false, "local_attribution_status": "ok",
 					"local_usage": {"request_count":1,"input_tokens":2,"output_tokens":3,"reasoning_tokens":0,"cached_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0,"total_tokens":5,"estimated_cost_micro_usd":100},
 					"average_tokens_per_request": null, "estimated_remaining_requests": null,
-					"prediction_available": false, "baseline_used": null, "observed_used": null
+					"prediction_available": false, "baseline_used": null, "observed_used": null,
+					"history_source": "reconstructed", "scheduled_resets_at": null, "end_reason": "natural", "approximate": true
 				}]
 			}],
 			"page": 1, "page_size": 24, "total": 1, "total_pages": 1,

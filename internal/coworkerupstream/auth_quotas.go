@@ -89,6 +89,8 @@ type authQuotasWindow struct {
 	ScheduledResetAt           *time.Time `json:"scheduled_resets_at,omitempty"`
 	EndReason                  string     `json:"end_reason,omitempty"`
 	Approximate                bool       `json:"approximate,omitempty"`
+	// HistorySource 是重建窗口的溯源标记，只参与严格解码，不越过适配器边界。
+	HistorySource string `json:"history_source,omitempty"`
 }
 
 // authQuotasItem is one upstream account row. display_name, error detail,
