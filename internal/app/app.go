@@ -249,6 +249,14 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	var pricingSyncRunner Runner
 	var coworkerAccountsSyncRunner Runner
 	var coworkerProviders *api.CoworkerProviders
+	defer func() {
+		if !prepared && coworkerScheduler != nil {
+			// Startup errors before ready transfer leave source ownership here rather than in App.Close.
+			if closer, ok := coworkerScheduler.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+	}()
 	if cfg.MainSQLitePath != "" {
 		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify)
 		pricingSnapshotStore := coworkerpricing.NewSnapshotStore(db)
