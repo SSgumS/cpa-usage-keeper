@@ -3,7 +3,7 @@
 // because the access contract is poll-only.
 // Every endpoint renders only the session owner's data; ownership is enforced
 // server-side before any read (ref: DL-008).
-import { ApiError, appPath } from '../../lib/api';
+import { apiFetch, apiPath, ApiError } from '../../lib/api';
 
 export interface SyncFreshnessLane {
   source_table: string;
@@ -17,6 +17,8 @@ export interface SyncFreshness {
   error?: string;
 }
 
+// CoworkerEvent mirrors coworkerEventView in internal/api/coworker_usage.go
+// exactly; fields the backend does not send are never invented here.
 export interface CoworkerEvent {
   id: number;
   timestamp: string;
@@ -67,12 +69,45 @@ export interface CoworkerOverview {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
-    cost_micro_usd: number;
+    cost_micro_usd?: number;
+    // Present only when the backend exposes cost honesty for the rollup;
+    // absent or false cost data renders as '—', never $0.
+    cost_available?: boolean;
     failed: number;
   };
   sync: SyncFreshness;
 }
 
+// PersonalUsageSummary mirrors lookupUsageSummaryView upstream: the caller
+// key's own usage totals for the active filter window.
+export interface PersonalUsageSummary {
+  request_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  total_tokens: number;
+  cost_micro_usd: number;
+}
+
+export interface PersonalModelTokenUsage {
+  model: string;
+  total: unknown;
+  daily: unknown;
+  weekly: unknown;
+  monthly: unknown;
+  total_used: number;
+  daily_used: number;
+  weekly_used: number;
+  monthly_used: number;
+}
+
+// Quota caps keep the zero-versus-null contract: zero means unlimited,
+// null means unknown. remaining_micro_usd is different: null means
+// unknown/unset, and zero with a bounded quota means exhausted — the UI
+// must never render an exhausted bounded key as unlimited.
 export interface PersonalQuota {
   quota_micro_usd: number | null;
   daily_quota_micro_usd: number | null;
@@ -86,6 +121,8 @@ export interface PersonalQuota {
   model_token_limits: unknown;
   unmatched_models_mode: string;
   expires_at: string | null;
+  usage_summary?: PersonalUsageSummary;
+  model_token_usage?: PersonalModelTokenUsage[];
   fetched_at: string;
 }
 
@@ -117,14 +154,30 @@ export interface ConnectedAccountsResponse {
   message?: string;
 }
 
+export interface CoworkerAnalysisRow {
+  model: string;
+  // day is present only when the backend groups by model AND day; the
+  // analysis page falls back to per-model rows when it is absent.
+  day?: string;
+  requests: number;
+  total_tokens: number;
+  cost_micro_usd: number;
+}
+
 async function coworkerFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(appPath(`/api/v1/coworker${path}`), {
-    credentials: 'same-origin',
-    signal,
-    headers: { 'X-Requested-With': 'fetch' },
-  });
+  // Transport goes through shared apiFetch: embed session headers, mutating
+  // request marker, credentials 'include', and migration-in-progress
+  // handling stay identical to the key-viewer surface.
+  const response = await apiFetch(apiPath(`/coworker${path}`), { signal });
   if (!response.ok) {
-    throw new ApiError(await response.text().catch(() => ''), response.status);
+    let message = `Coworker request failed: ${response.status}`;
+    try {
+      const payload = await response.json() as { error?: string };
+      if (payload.error) message = payload.error;
+    } catch {
+      // non-JSON error payloads keep the fallback message
+    }
+    throw new ApiError(message, response.status);
   }
   return response.json() as Promise<T>;
 }
@@ -136,15 +189,7 @@ export const coworkerApi = {
   realtime: (signal?: AbortSignal) =>
     coworkerFetch<{ items: CoworkerEvent[]; served_at: string; sync: SyncFreshness }>('/realtime', signal),
   analysis: (signal?: AbortSignal) =>
-    coworkerFetch<{ by_model: { model: string; requests: number; total_tokens: number; cost_micro_usd: number }[]; sync: SyncFreshness }>('/analysis', signal),
+    coworkerFetch<{ by_model: CoworkerAnalysisRow[]; sync: SyncFreshness }>('/analysis', signal),
   quota: (signal?: AbortSignal) => coworkerFetch<PersonalQuota>('/quota', signal),
   connectedAccounts: (signal?: AbortSignal) => coworkerFetch<ConnectedAccountsResponse>('/connected-accounts', signal),
 };
-
-// usePolling is the only realtime mechanism: fixed-interval refetch with
-// cleanup, shared by Realtime and Request Events pages.
-export function startPolling(callback: () => void, intervalMs: number): () => void {
-  const timer = window.setInterval(callback, intervalMs);
-  callback();
-  return () => window.clearInterval(timer);
-}
