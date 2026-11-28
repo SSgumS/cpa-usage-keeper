@@ -10,7 +10,7 @@ $script:CoworkerHealthUrl = "http://127.0.0.1:$($script:CoworkerPort)/healthz"
 
 # Pinned upstream artifacts. Hashes are verified at every install/upgrade;
 # a mismatch stops the deployment before anything is replaced.
-$script:KeeperVersion = 'v2.1.4-beta01'
+$script:KeeperVersion = 'v2.1.3-beta02'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:WinSWVersion = 'v2.14.0'
 $script:WinSWFileName = 'WinSW-x64.exe'
