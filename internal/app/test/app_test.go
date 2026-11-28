@@ -116,6 +116,9 @@ func TestNewWithConfigBuildsAndClosesApplication(t *testing.T) {
 	if runner, ok := app.RedisProcess.(*poller.RedisProcessRunner); !ok || runner == nil {
 		t.Fatalf("expected RedisProcess to be an initialized RedisProcessRunner, got %T", app.RedisProcess)
 	}
+	if runner, ok := app.CPAErrors.(*poller.RedisErrorIngestRunner); !ok || runner == nil {
+		t.Fatalf("expected CPAErrors to be an initialized RedisErrorIngestRunner, got %T", app.CPAErrors)
+	}
 	if app.UsageAggregation == nil {
 		t.Fatal("expected usage aggregation runner to be initialized")
 	}
@@ -149,6 +152,38 @@ func TestNewWithConfigBuildsAndClosesApplication(t *testing.T) {
 	}
 	if err := sqlDB.Ping(); err == nil {
 		t.Fatal("expected database ping to fail after app close")
+	}
+}
+
+// TestCoworkerAssemblyHasNoCPACollectors pins the isolation contract: a
+// coworker install must never assemble the CPA usage collectors, inbox
+// processor, or error subscriber — its only event source is the read-only
+// incumbent sync scheduler. Regression coverage for the second-collector
+// defect where bootstrap ingest started before coworker wiring existed.
+func TestCoworkerAssemblyHasNoCPACollectors(t *testing.T) {
+	app := newInitializedApp(t, testCoworkerAppConfig(t))
+	defer app.Close()
+
+	if app.RedisIngest != nil {
+		t.Fatalf("coworker assembly must not build redis ingest, got %T", app.RedisIngest)
+	}
+	if app.RedisProcess != nil {
+		t.Fatalf("coworker assembly must not build redis process, got %T", app.RedisProcess)
+	}
+	if app.CPAErrors != nil {
+		t.Fatalf("coworker assembly must not build CPA errors subscriber, got %T", app.CPAErrors)
+	}
+	if app.CoworkerSync == nil {
+		t.Fatal("expected coworker source sync scheduler to be wired")
+	}
+	if app.CoworkerPricingSync == nil {
+		t.Fatal("expected coworker pricing sync to be wired")
+	}
+	if app.UsageAggregation == nil {
+		t.Fatal("expected usage aggregation runner to be wired for sync committer")
+	}
+	if app.Router == nil {
+		t.Fatal("expected router to be initialized")
 	}
 }
 
@@ -497,6 +532,8 @@ func readAppLogFile(t *testing.T, logDir string) string {
 	return string(content)
 }
 
+// testAppConfig 是纯 incumbent 配置：装配测试默认必须验证 CPA collector 接线，
+// coworker 形态由 testCoworkerAppConfig 显式给出，避免两种部署角色混在同一夹具里。
 func testAppConfig(t *testing.T) config.Config {
 	t.Helper()
 	return config.Config{
@@ -513,12 +550,23 @@ func testAppConfig(t *testing.T) config.Config {
 		LogLevel:               "info",
 		LogFileEnabled:         false,
 		LogRetentionDays:       7,
-		MainSQLitePath:         createCoworkerSourceFixture(t),
-		SyncInterval:           time.Minute,
-		SyncReadOverlap:        30 * time.Minute,
-		SyncStaleAfter:         15 * time.Minute,
-		PricingStaleAfter:      180 * time.Second,
-		CreditManagerBaseURL:   "https://cpa.example.com",
-		CreditManagerAdminKey:  "secret",
 	}
+}
+
+// testCoworkerAppConfig 在 incumbent 基础上叠加 coworker 上游配置，并给出
+// 满足 pinned lineage 校验的最小主库夹具。
+func testCoworkerAppConfig(t *testing.T) config.Config {
+	t.Helper()
+	cfg := testAppConfig(t)
+	cfg.MainSQLitePath = createCoworkerSourceFixture(t)
+	cfg.SyncInterval = time.Minute
+	cfg.SyncReadOverlap = 30 * time.Minute
+	cfg.SyncStaleAfter = 15 * time.Minute
+	cfg.PricingStaleAfter = 180 * time.Second
+	cfg.CreditManagerBaseURL = "https://cpa.example.com"
+	cfg.CreditManagerAdminKey = "secret"
+	// AuthEnabled 故意保持 false：wiring 测试关注装配而非鉴权，直接构造的
+	// Config 不经过 LoadFromEnv 的生产校验；生产上 AUTH_ENABLED=false 在
+	// coworker 安装的拒绝由 config 包测试覆盖。需要鉴权的测试自行打开。
+	return cfg
 }

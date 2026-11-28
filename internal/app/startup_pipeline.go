@@ -44,16 +44,23 @@ func (a *App) Initialize(ctx context.Context) error {
 	if err := repository.EnsurePricingBootstrapInbox(ctx, db); err != nil {
 		return fmt.Errorf("prepare durable usage inbox: %w", err)
 	}
-	ingest, bridge := newPricingBootstrapIngestRunner(*a.Config, db)
-	a.ingestBridge = bridge
-	a.RedisIngest = ingest
-	if a.serveStartup {
-		a.ingestStarted = true
-		a.startBackgroundTask(func() {
-			if runErr := ingest.Run(a.backgroundContext); runErr != nil {
-				logrus.WithError(runErr).Error("pricing bootstrap ingest stopped")
-			}
-		})
+	// coworker 安装不消费 CPA redis 队列：事件只来自主库只读同步，避免第二个
+	// collector 接入 CPA。这里在建 runner 之前就短路，而不是等 ready 阶段再跳过，
+	// 因为 bootstrap 阶段一旦启动就会向 CPA 建立订阅/拉取连接。
+	var ingest *poller.RedisIngestRunner
+	var bridge *UsageIngestBridge
+	if !a.coworkerMode() {
+		ingest, bridge = newPricingBootstrapIngestRunner(*a.Config, db)
+		a.ingestBridge = bridge
+		a.RedisIngest = ingest
+		if a.serveStartup {
+			a.ingestStarted = true
+			a.startBackgroundTask(func() {
+				if runErr := ingest.Run(a.backgroundContext); runErr != nil {
+					logrus.WithError(runErr).Error("pricing bootstrap ingest stopped")
+				}
+			})
+		}
 	}
 	if err := a.StartupShell.Publish(api.StartupPhaseMigrating, nil); err != nil {
 		return err
@@ -90,8 +97,10 @@ func (a *App) Initialize(ctx context.Context) error {
 		return fmt.Errorf("prepare business services: %w", err)
 	}
 	a.installReadyApp(ready)
-	if err := bridge.ActivateNormalWriter(poller.NewRedisInboxWriter(db), a.MetadataSync); err != nil {
-		return fmt.Errorf("activate normal usage ingest: %w", err)
+	if bridge != nil {
+		if err := bridge.ActivateNormalWriter(poller.NewRedisInboxWriter(db), a.MetadataSync); err != nil {
+			return fmt.Errorf("activate normal usage ingest: %w", err)
+		}
 	}
 	return nil
 }

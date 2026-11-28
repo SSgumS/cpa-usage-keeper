@@ -20,6 +20,11 @@ func TestAuthenticationDefaultsToEnabledAndRequiresPassword(t *testing.T) {
 }
 
 func TestAuthenticationCanBeExplicitlyDisabled(t *testing.T) {
+	// AUTH_ENABLED=false 只对 incumbent 合法；本测试覆盖 incumbent 形态，
+	// 必须清掉 TestMain 注入的 coworker 上游变量。
+	t.Setenv("MAIN_SQLITE_PATH", "")
+	t.Setenv("CREDIT_MANAGER_BASE_URL", "")
+	t.Setenv("CREDIT_MANAGER_ADMIN_KEY", "")
 	cfg, err := config.Load(config.LoadOptions{EnvFile: writeAuthConfig(t, "AUTH_ENABLED=false\n")})
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)

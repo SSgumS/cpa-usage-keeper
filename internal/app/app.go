@@ -186,19 +186,27 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	metadataSyncRunner := NewMetadataSyncRunner(syncService, cfg.MetadataSyncInterval)
 	// 同一接收 runner 在迁移与业务阶段存活；桥接的 writer/observer 在库就绪后一次移交。
 	// redisProcessRunner 仍然只处理本地 inbox 到 usage_events 的消费。
-	redisProcessRunner := poller.NewRedisProcessRunner(syncService)
-	// errorEventService 同时承担 Errors runner 的直接写入和详情 API 的分页读取。
+	// coworker 模式不装配 CPA 侧消费链：inbox processor 与 errors subscriber 都
+	// 只对 incumbent 有意义，装上就意味着 coworker 实例变成第二个 CPA collector。
+	coworkerMode := cfg.MainSQLitePath != ""
+	// errorEventService 同时承担 Errors runner 的直接写入和详情 API 的分页读取；
+	// API 读取在两种模式下都需要它，只有 ingest runner 属于 incumbent-only 装配。
 	errorEventService := service.NewErrorEventService(db)
-	// Errors 使用独立 RESP source，固定订阅 errors channel，不修改或复用 Usage subscriber 生命周期。
-	redisErrorSubscribeSource := poller.NewRedisErrorSubscribeSource(poller.RedisSubscribeOptions{
-		BaseURL:       cfg.CPABaseURL,
-		RedisAddr:     cfg.RedisQueueAddr,
-		ManagementKey: cfg.CPAManagementKey,
-		Timeout:       cfg.RequestTimeout,
-		TLS:           cfg.RedisQueueTLS,
-		TLSSkipVerify: cfg.TLSSkipVerify,
-	})
-	redisErrorIngestRunner := poller.NewRedisErrorIngestRunner(redisErrorSubscribeSource, errorEventService)
+	var redisProcessRunner *poller.RedisProcessRunner
+	var redisErrorIngestRunner *poller.RedisErrorIngestRunner
+	if !coworkerMode {
+		redisProcessRunner = poller.NewRedisProcessRunner(syncService)
+		// Errors 使用独立 RESP source，固定订阅 errors channel，不修改或复用 Usage subscriber 生命周期。
+		redisErrorSubscribeSource := poller.NewRedisErrorSubscribeSource(poller.RedisSubscribeOptions{
+			BaseURL:       cfg.CPABaseURL,
+			RedisAddr:     cfg.RedisQueueAddr,
+			ManagementKey: cfg.CPAManagementKey,
+			Timeout:       cfg.RequestTimeout,
+			TLS:           cfg.RedisQueueTLS,
+			TLSSkipVerify: cfg.TLSSkipVerify,
+		})
+		redisErrorIngestRunner = poller.NewRedisErrorIngestRunner(redisErrorSubscribeSource, errorEventService)
+	}
 	// backgroundPoller 继续组合远端 ingest 和本地 process 的状态展示。
 	backgroundPoller := poller.NewRedisPoller(ingestRunner, redisProcessRunner)
 	var backupMaintenance *DatabaseBackupRunner
@@ -260,13 +268,29 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	if cfg.MainSQLitePath != "" {
 		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify)
 		pricingSnapshotStore := coworkerpricing.NewSnapshotStore(db)
-		pricingSyncRunner = coworkerpricing.NewSyncRunner(upstreamClient, pricingSnapshotStore, cfg.SyncInterval)
+		pricingSync := coworkerpricing.NewSyncRunner(upstreamClient, pricingSnapshotStore, cfg.SyncInterval)
+		pricingSyncRunner = pricingSync
 		costCalculator := coworkerpricing.NewCostEngine(pricingSnapshotStore, cfg.PricingStaleAfter)
 		sourceReader, err := coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
 		if err != nil {
 			return nil, fmt.Errorf("open coworker source sqlite: %w", err)
 		}
+		// 计价配对来自源库（不是 coworker 事件）：插入时计价不可变，若只在事件
+		// 落库后才发现配对，整个首次回填会永久缺失费用。同步快照本身仍是
+		// 全部或全无——配对解析失败时保留上一份完整快照。
+		pricingSync.SetPairsProvider(func(ctx context.Context) ([]coworkerupstream.EffectivePair, error) {
+			pairs, err := sourceReader.ReadDistinctProviderModels(ctx, 1000)
+			if err != nil {
+				return nil, err
+			}
+			effective := make([]coworkerupstream.EffectivePair, 0, len(pairs))
+			for _, pair := range pairs {
+				effective = append(effective, coworkerupstream.EffectivePair{Provider: pair.Provider, Model: pair.Model})
+			}
+			return effective, nil
+		})
 		coworkerScheduler = coworkersync.NewScheduler(sourceReader, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
+			WarmupPricing: func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
 			Interval:       cfg.SyncInterval,
 			ReadOverlap:    cfg.SyncReadOverlap,
 			StaleAfter:     cfg.SyncStaleAfter,
@@ -313,6 +337,21 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	}
 	authHandler := api.NewAuthHandler(authConfig, sessionManager)
 
+	// 类型化 nil 指针装进 Runner 接口后不等于 nil，会绕过启动处的 nil 门禁；
+	// coworker 模式下这些 collector 必须保持真正的 nil。
+	var ingestRunnerInterface Runner
+	if ingestRunner != nil {
+		ingestRunnerInterface = ingestRunner
+	}
+	var redisProcessInterface Runner
+	if redisProcessRunner != nil {
+		redisProcessInterface = redisProcessRunner
+	}
+	var redisErrorIngestInterface Runner
+	if redisErrorIngestRunner != nil {
+		redisErrorIngestInterface = redisErrorIngestRunner
+	}
+
 	ready := &App{
 		Config: &cfg,
 		// 对外保留单一 DB 入口，现有服务和后台任务不需要感知物理池。
@@ -321,9 +360,9 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		ReadDB: readDB,
 		Poller: backgroundPoller,
 		// Redis ingest/process 分成两个后台 runner，避免远端订阅拉取和本地 SQLite 处理互相等待。
-		RedisIngest:          ingestRunner,
-		RedisProcess:         redisProcessRunner,
-		CPAErrors:            redisErrorIngestRunner,
+		RedisIngest:          ingestRunnerInterface,
+		RedisProcess:         redisProcessInterface,
+		CPAErrors:            redisErrorIngestInterface,
 		UsageAggregation:     usageAggregationRunner,
 		PluginAPIKeys:        pluginAPIKeyRunner,
 		Maintenance:          NewStorageCleanupRunner(syncService),
@@ -384,6 +423,7 @@ func appAuthConfig(cfg config.Config) api.AuthConfig {
 		BasePath:             cfg.AppBasePath,
 		FrameAncestorOrigins: frameAncestorOrigins(cfg),
 		TrustedProxyCIDRs:    cfg.TrustedProxyCIDRs,
+		CoworkerInstall:      cfg.MainSQLitePath != "",
 	}
 }
 
@@ -472,6 +512,13 @@ func (a *App) Close() error {
 
 func (a *App) Run() error {
 	return a.RunContext(context.Background())
+}
+
+// coworkerMode reports whether this process serves the coworker instance.
+// MAIN_SQLITE_PATH is the single discriminator used at every startup stage so
+// no CPA-side collector is ever assembled for a coworker install.
+func (a *App) coworkerMode() bool {
+	return a != nil && a.Config != nil && a.Config.MainSQLitePath != ""
 }
 
 // startReadyBackgroundTasks 只在费用数据及完整 Router 都已准备后启动普通消费、聚合与维护。

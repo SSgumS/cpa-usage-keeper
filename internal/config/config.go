@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -480,14 +481,79 @@ func Load(options LoadOptions) (*Config, error) {
 		if cfg.CreditManagerAdminKey == "" {
 			return nil, fmt.Errorf("CREDIT_MANAGER_ADMIN_KEY is required for server-side pricing and auth-quota access")
 		}
-		// coworker 与 incumbent 的隔离是硬边界：同源同库会让只读调度器退化成直写主库。
-		if filepath.Clean(cfg.MainSQLitePath) == filepath.Clean(cfg.SQLitePath) {
-			return nil, fmt.Errorf("MAIN_SQLITE_PATH must differ from the coworker SQLite path")
+		// coworker 的每条读取都依赖会话派生的 owner scope；关闭认证会让共享
+		// 中间件跳过授权并把请求当作 admin，因此 coworker 安装必须 fail-closed。
+		if !cfg.AuthEnabled {
+			return nil, fmt.Errorf("AUTH_ENABLED=false is not allowed for coworker installs; authenticated sessions are required for per-key ownership")
 		}
 	}
 	cfg.resolveRelativePaths(envBaseDir)
+	if coworkerConfigured {
+		// coworker 与 incumbent 的隔离是硬边界：同源同库会让只读调度器退化成直写主库。
+		// 比较放在相对路径解析之后，并按真实文件身份判断，因为字符串相等会漏掉
+		// Windows 大小写、junction、符号链接和硬链接别名。
+		same, err := sameStorageFile(cfg.MainSQLitePath, cfg.SQLitePath)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			return nil, fmt.Errorf("MAIN_SQLITE_PATH must differ from the coworker SQLite path")
+		}
+	}
 
 	return cfg, nil
+}
+
+// sameStorageFile reports whether the two paths name the same storage object.
+// It resolves everything it can (absolute form, parent symlinks) and, when both
+// files already exist, falls back to filesystem identity so hard links and
+// Windows junctions cannot slip past a string comparison.
+func sameStorageFile(sourcePath, destinationPath string) (bool, error) {
+	source, err := canonicalStoragePath(sourcePath)
+	if err != nil {
+		return false, err
+	}
+	destination, err := canonicalStoragePath(destinationPath)
+	if err != nil {
+		return false, err
+	}
+	if source == destination {
+		return true, nil
+	}
+	sourceInfo, sourceErr := os.Stat(source)
+	destinationInfo, destinationErr := os.Stat(destination)
+	if sourceErr == nil && destinationErr == nil {
+		return os.SameFile(sourceInfo, destinationInfo), nil
+	}
+	return false, nil
+}
+
+func canonicalStoragePath(value string) (string, error) {
+	absolute, err := filepath.Abs(value)
+	if err != nil {
+		return "", fmt.Errorf("resolve storage path %q: %w", value, err)
+	}
+	absolute = filepath.Clean(absolute)
+	// 文件不一定存在（首次安装），所以先解析父目录再拼回文件名。
+	if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(absolute)); err == nil {
+		absolute = filepath.Join(resolvedParent, filepath.Base(absolute))
+	}
+	// 末段自身也可能是符号链接（包括目标尚不存在的悬空链接）：只解析父目录
+	// 会漏掉它，目标一旦在运行期被创建，只读源就可能指向 coworker 自己的库。
+	// Readlink 只跟一级，配合父目录解析已覆盖部署中实际出现的链接形态。
+	if target, err := os.Readlink(absolute); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(absolute), target)
+		}
+		absolute = filepath.Clean(target)
+		if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(absolute)); err == nil {
+			absolute = filepath.Join(resolvedParent, filepath.Base(absolute))
+		}
+	}
+	if runtime.GOOS == "windows" {
+		absolute = strings.ToLower(absolute)
+	}
+	return absolute, nil
 }
 
 func applyProjectTimeZone() error {

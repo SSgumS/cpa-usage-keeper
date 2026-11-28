@@ -44,6 +44,11 @@ func TestCoworkerConnectedAccountsRefreshWiredIntoStartup(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	cfg := pricingRuntimeConfig(t)
+	cfg.MainSQLitePath = createCoworkerSourceFixture(t)
+	cfg.SyncReadOverlap = 30 * time.Minute
+	cfg.SyncStaleAfter = 15 * time.Minute
+	cfg.PricingStaleAfter = 180 * time.Second
+	cfg.CreditManagerAdminKey = "secret"
 	cfg.CreditManagerBaseURL = upstream.URL
 	cfg.SyncInterval = 20 * time.Millisecond
 	cfg.AuthEnabled = true
@@ -89,7 +94,9 @@ func TestCoworkerConnectedAccountsRefreshWiredIntoStartup(t *testing.T) {
 	}
 	var sessionCookie *http.Cookie
 	for _, cookie := range loginResp.Cookies() {
-		if cookie.Name == "cpa_usage_keeper_session" {
+		// coworker 安装的 cookie 命名空间独立于 incumbent：同主机并存的两个
+		// 实例不能用同一个 cookie 名互相覆盖会话。
+		if cookie.Name == "cpa_usage_keeper_coworker_session" {
 			sessionCookie = cookie
 		}
 	}
