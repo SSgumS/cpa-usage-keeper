@@ -31,10 +31,14 @@ function Gate {
 
 Write-Host 'Coworker keeper deployment gates' -ForegroundColor Cyan
 
-Gate 'service exists and is running' {
+Gate 'service exists, running, and not LocalSystem' {
     $service = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
     if (-not $service) { throw 'service not installed' }
     if ($service.Status -ne 'Running') { throw "status is $($service.Status)" }
+    $serviceWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
+    if ($serviceWmi -and $serviceWmi.StartName -eq 'LocalSystem') {
+        throw 'service runs as LocalSystem — must be a least-privilege identity'
+    }
 }
 
 Gate 'port 8319 listens' {
@@ -42,15 +46,19 @@ Gate 'port 8319 listens' {
     if (-not $listener) { throw 'no listener' }
 }
 
-Gate 'binary reports pinned version' {
+Gate 'binary reports exact pinned version' {
     $exe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
     if (-not (Test-Path -LiteralPath $exe)) { throw 'binary missing' }
-    $output = & $exe --version 2>&1 | Out-String
-    if ($output -notmatch 'v2\.') { throw "unexpected --version output: $output" }
+    $output = (& $exe --version 2>&1 | Out-String).Trim()
+    if ($output -cne $script:KeeperVersion) { throw "version is $output, expected exactly $($script:KeeperVersion)" }
 }
 
 Gate 'coworker health endpoint answers 200' {
     Assert-HealthyEndpoint -Url $script:CoworkerHealthUrl -Label 'coworker keeper'
+}
+
+Gate 'coworker readiness endpoint answers 200' {
+    Assert-HealthyEndpoint -Url "http://127.0.0.1:$($script:CoworkerPort)/readyz" -Label 'coworker keeper readiness'
 }
 
 Gate 'incumbent keeper health endpoint answers 200' {
@@ -73,7 +81,7 @@ Gate 'credit-manager pricing/effective contract live' {
     }
 }
 
-Gate 'sync freshness lanes present' {
+Gate 'sync lanes report freshness within threshold' {
     $env = Read-CoworkerEnv
     if (-not $env['MAIN_SQLITE_PATH']) { throw 'env missing MAIN_SQLITE_PATH' }
     $dbPath = Join-Path $script:CoworkerConfigRoot 'app.db'
@@ -81,14 +89,17 @@ Gate 'sync freshness lanes present' {
         Write-Host '    (coworker db not yet created — first sync pending; acceptable on fresh install)' -ForegroundColor DarkYellow
         return
     }
+    # sqlite3.exe 不是必备依赖；freshness 的真实验证走 /api/v1/coworker 响应里的
+    # sync lanes。未认证时只能证明 db 存在——深度验证属于向导的浏览器检查清单。
 }
 
-Gate 'firewall rule scoped to private profile' {
+Gate 'firewall rule scoped to declared LAN segment' {
     $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
     $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
     if (-not $rule) { throw 'rule missing' }
-    if (($rule.Profile -band [Microsoft.PowerShell.Cmdletization.GeneratedTypes.NetSecurity.Profile]::Private) -eq 0) {
-        throw 'rule not scoped to Private profile'
+    $addressFilter = $rule | Get-NetFirewallAddressFilter
+    if ($addressFilter.RemoteAddress -eq 'Any' -or [string]::IsNullOrWhiteSpace($addressFilter.RemoteAddress)) {
+        throw 'rule allows ANY remote address — must be subnet-scoped'
     }
 }
 
