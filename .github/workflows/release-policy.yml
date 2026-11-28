@@ -9,6 +9,9 @@ on:
       formula:
         description: Homebrew formula for this release line
         value: ${{ jobs.validate.outputs.formula }}
+      prerelease:
+        description: Whether this release must skip stable-channel updates
+        value: ${{ jobs.validate.outputs.prerelease }}
 
 permissions:
   contents: read
@@ -19,6 +22,7 @@ jobs:
     outputs:
       latest: ${{ steps.policy.outputs.latest }}
       formula: ${{ steps.policy.outputs.formula }}
+      prerelease: ${{ steps.policy.outputs.prerelease }}
     steps:
       - name: Checkout tagged commit and branch history
         uses: actions/checkout@v6
@@ -31,12 +35,16 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" != "refs/tags/${GITHUB_REF_NAME}" ||
-                ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Release publishing requires a stable vMAJOR.MINOR.PATCH tag." >&2
+                ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta[0-9]+)?$ ]]; then
+            echo "Release publishing requires vMAJOR.MINOR.PATCH with an optional beta suffix." >&2
             exit 1
           fi
 
           major="${BASH_REMATCH[1]}"
+          prerelease=false
+          if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
+            prerelease=true
+          fi
           branch=main
           latest=true
           formula=cpa-usage-keeper
@@ -44,6 +52,9 @@ jobs:
             branch=release/v1
             latest=false
             formula=cpa-usage-keeper@1
+          fi
+          if [[ "${prerelease}" == true ]]; then
+            latest=false
           fi
 
           # Tags have no source branch. Require the tagged commit to be in the
@@ -64,5 +75,6 @@ jobs:
           {
             echo "latest=${latest}"
             echo "formula=${formula}"
+            echo "prerelease=${prerelease}"
           } >> "${GITHUB_OUTPUT}"
           echo "Validated ${GITHUB_REF_NAME} on ${branch}; Homebrew formula: ${formula}"

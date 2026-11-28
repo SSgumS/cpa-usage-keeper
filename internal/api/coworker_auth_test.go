@@ -122,8 +122,8 @@ func TestCoworkerLoginReadLogoutFlow(t *testing.T) {
 	if cookie == nil {
 		t.Fatalf("expected session cookie in %+v", resp.Result().Cookies())
 	}
-	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected HttpOnly+Secure+SameSite=Strict cookie, got %+v", cookie)
+	if !cookie.HttpOnly || cookie.Secure || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly+insecure-HTTP+SameSite=Strict cookie, got %+v", cookie)
 	}
 	if upstream.callCount() != 1 {
 		t.Fatalf("expected exactly one upstream validation at login, got %d", upstream.callCount())
@@ -146,6 +146,52 @@ func TestCoworkerLoginReadLogoutFlow(t *testing.T) {
 	after := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", cookie)
 	if after.Code != http.StatusUnauthorized {
 		t.Fatalf("expected read after logout to be 401, got %d", after.Code)
+	}
+}
+
+func TestCoworkerLoginCookieMatchesRequestScheme(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		target         string
+		forwardedProto string
+		wantSecure     bool
+	}{
+		{name: "direct HTTP", target: "http://keeper.test/auth/coworker-login", wantSecure: false},
+		{name: "forwarded HTTP", target: "http://keeper.test/auth/coworker-login", forwardedProto: "http", wantSecure: false},
+		{name: "direct HTTPS", target: "https://keeper.test/auth/coworker-login", wantSecure: true},
+		{name: "forwarded HTTPS", target: "http://keeper.test/auth/coworker-login", forwardedProto: "https", wantSecure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &fakeCoworkerRevalidator{valid: true}
+			sessions := auth.NewSessionManager(time.Hour)
+			config := AuthConfig{Enabled: true, LoginPassword: "secret", SessionTTL: time.Hour}
+			handler := newCoworkerTestHandler(config, sessions, upstream, time.Minute)
+			router := newCoworkerTestEngine(handler)
+
+			request := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"key":"tk-scheme-secret123"}`))
+			request.Header.Set("Content-Type", "application/json")
+			if tc.forwardedProto != "" {
+				request.Header.Set("X-Forwarded-Proto", tc.forwardedProto)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("expected login 200, got %d %s", response.Code, response.Body.String())
+			}
+
+			var cookie *http.Cookie
+			for _, candidate := range response.Result().Cookies() {
+				if candidate.Name == sessionCookieName {
+					cookie = candidate
+				}
+			}
+			if cookie == nil {
+				t.Fatalf("expected session cookie in %+v", response.Result().Cookies())
+			}
+			if cookie.Secure != tc.wantSecure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+				t.Fatalf("unexpected cookie attributes: got %+v, want Secure=%t with HttpOnly and SameSite=Strict", cookie, tc.wantSecure)
+			}
+		})
 	}
 }
 

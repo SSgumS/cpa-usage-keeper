@@ -1,8 +1,8 @@
 # Independent coworker keeper compose example; mirrors the systemd independence:
 # distinct port, WORK_DIR volume, SQLite database, and backup directory.
 # The read-only mount enforces the scheduler-only source boundary at the container level (ref: DL-002, DL-010).
-# Coworker cookies require HTTPS; place this loopback service behind HTTPS TLS
-# termination or enable keeper TLS in the environment. Plain-HTTP exposure is not deployable.
+# Cookies retain HttpOnly+SameSite=Strict; Secure follows the request scheme.
+# Restrict plain-HTTP exposure to trusted networks.
 services:
   coworker-keeper:
     image: cpa-usage-keeper:local
@@ -12,7 +12,7 @@ services:
       # database mount below is the only valid location here.
       MAIN_SQLITE_PATH: /main-data/app.db
     ports:
-      - "8180:8180"
+      - "8319:8319"
     volumes:
       - coworker-data:/app/coworker-data
       # Main database mounts read-only; the scheduler is the only reader.

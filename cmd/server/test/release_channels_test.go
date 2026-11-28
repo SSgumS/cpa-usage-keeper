@@ -12,10 +12,19 @@ import (
 )
 
 type channelWorkflow struct {
+	On struct {
+		WorkflowCall struct {
+			Outputs map[string]struct {
+				Value string `yaml:"value"`
+			} `yaml:"outputs"`
+		} `yaml:"workflow_call"`
+	} `yaml:"on"`
 	Jobs map[string]struct {
-		Uses  string    `yaml:"uses"`
-		Needs yaml.Node `yaml:"needs"`
-		Steps []struct {
+		Uses    string            `yaml:"uses"`
+		Needs   yaml.Node         `yaml:"needs"`
+		If      string            `yaml:"if"`
+		Outputs map[string]string `yaml:"outputs"`
+		Steps   []struct {
 			Name string            `yaml:"name"`
 			Uses string            `yaml:"uses"`
 			Run  string            `yaml:"run"`
@@ -92,12 +101,15 @@ func TestReleaseChannelPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name, tag, commit, event, head, ref, missingBranch string
 		annotated, pass                                    bool
-		latest, formula                                    string
+		latest, formula, prerelease                        string
 	}{
 		{name: "v1", tag: "v1.15.12", commit: v1, pass: true, latest: "false", formula: "cpa-usage-keeper@1"},
 		{name: "v2 annotated", tag: "v2.0.0", commit: main, annotated: true, pass: true, latest: "true", formula: "cpa-usage-keeper"},
 		{name: "v3", tag: "v3.0.0", commit: main, pass: true, latest: "true", formula: "cpa-usage-keeper"},
 		{name: "v4", tag: "v4.0.0", commit: main, pass: true, latest: "true", formula: "cpa-usage-keeper"},
+		{name: "v2 beta", tag: "v2.1.3-beta01", commit: main, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v1 beta", tag: "v1.15.13-beta02", commit: v1, pass: true, latest: "false", formula: "cpa-usage-keeper@1", prerelease: "true"},
+		{name: "v2 beta on next", tag: "v2.1.3-beta03", commit: next},
 		{name: "older commit on v1", tag: "v1.15.10", commit: shared, pass: true, latest: "false", formula: "cpa-usage-keeper@1"},
 		{name: "v1 on main", tag: "v1.15.13", commit: main},
 		{name: "v1 on next", tag: "v1.15.14", commit: next},
@@ -109,7 +121,8 @@ func TestReleaseChannelPolicy(t *testing.T) {
 		{name: "wrong checkout", tag: "v2.0.5", commit: main, head: next},
 		{name: "branch event", tag: "v2.0.6", commit: main, ref: "refs/heads/main"},
 		{name: "incomplete version", tag: "v2.0", commit: main},
-		{name: "prerelease is not stable", tag: "v2.0.0-rc.1", commit: main},
+		{name: "rc prerelease remains unsupported", tag: "v2.0.0-rc.1", commit: main},
+		{name: "empty prerelease suffix", tag: "v2.1.3-", commit: main},
 		{name: "leading zero", tag: "v01.0.0", commit: main},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,7 +158,11 @@ func TestReleaseChannelPolicy(t *testing.T) {
 			}
 			values, readErr := os.ReadFile(outputPath)
 			if tc.pass {
-				want := "latest=" + tc.latest + "\nformula=" + tc.formula + "\n"
+				prerelease := tc.prerelease
+				if prerelease == "" {
+					prerelease = "false"
+				}
+				want := "latest=" + tc.latest + "\nformula=" + tc.formula + "\nprerelease=" + prerelease + "\n"
 				if readErr != nil || string(values) != want {
 					t.Fatalf("outputs=%q, err=%v; want %q", values, readErr, want)
 				}
@@ -196,6 +213,24 @@ func TestReleasePublishersUseValidatedChannels(t *testing.T) {
 	}
 }
 
+func TestPrereleaseSkipsHomebrewUpdate(t *testing.T) {
+	policy := readChannelWorkflow(t, "release-policy.yml")
+	if got, want := policy.On.WorkflowCall.Outputs["prerelease"].Value, "${{ jobs.validate.outputs.prerelease }}"; got != want {
+		t.Fatalf("workflow prerelease output=%q, want %q", got, want)
+	}
+	if got, want := policy.Jobs["validate"].Outputs["prerelease"], "${{ steps.policy.outputs.prerelease }}"; got != want {
+		t.Fatalf("job prerelease output=%q, want %q", got, want)
+	}
+
+	binaries := readChannelWorkflow(t, "binary-release.yml")
+	if got, want := binaries.Jobs["update-homebrew-tap"].If, "${{ needs.release-policy.outputs.prerelease == 'false' }}"; got != want {
+		t.Fatalf("Homebrew condition=%q, want %q", got, want)
+	}
+	if got := binaries.Jobs["publish-release"].If; got != "" {
+		t.Fatalf("binary publishing must remain enabled for prereleases, got condition %q", got)
+	}
+}
+
 func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
@@ -214,6 +249,7 @@ func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 		{name: "v2", version: "2.0.0", formula: "cpa-usage-keeper", pass: true},
 		{name: "v3", version: "3.0.0", formula: "cpa-usage-keeper", pass: true},
 		{name: "v4", version: "4.0.0", formula: "cpa-usage-keeper", pass: true},
+		{name: "prerelease remains rejected", version: "2.1.3-beta01", formula: "cpa-usage-keeper"},
 		{name: "v1 cannot overwrite default", version: "1.15.12", formula: "cpa-usage-keeper"},
 		{name: "v2 cannot overwrite v1", version: "2.0.0", formula: "cpa-usage-keeper@1"},
 		{name: "missing formula", version: "1.15.12", formula: "cpa-usage-keeper@1", missing: true},
@@ -276,7 +312,7 @@ func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 
 func TestReleaseVersionFileRemainsV2Only(t *testing.T) {
 	script := channelScript(t, "binary-release.yml", "publish-release", "Generate release version file")
-	for _, tag := range []string{"v1.15.12", "v2.0.0", "v2.1.3", "v2.0.0-rc.1", "v3.0.0", "v4.0.0"} {
+	for _, tag := range []string{"v1.15.12", "v2.0.0", "v2.1.3", "v2.1.3-beta01", "v2.0.0-rc.1", "v3.0.0", "v4.0.0"} {
 		t.Run(tag, func(t *testing.T) {
 			root := t.TempDir()
 			if err := os.Mkdir(filepath.Join(root, "dist"), 0755); err != nil {

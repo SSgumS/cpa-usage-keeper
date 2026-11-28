@@ -1,8 +1,8 @@
 # Independent coworker keeper systemd unit example.
 # WorkingDirectory, database, backups, and port are distinct from the incumbent unit.
 # Rollback is a binary swap plus this unit file; nothing here touches the incumbent (ref: DL-010).
-# Coworker cookies are Secure+SameSite=Strict: deploy behind HTTPS reverse-proxy
-# termination or configure keeper-native TLS in the environment.
+# Cookies retain HttpOnly+SameSite=Strict; Secure follows the request scheme.
+# Restrict plain-HTTP exposure to trusted networks.
 [Unit]
 Description=CPA Coworker Usage Keeper
 After=network.target
