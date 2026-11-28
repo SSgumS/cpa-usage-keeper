@@ -23,6 +23,32 @@ import (
 	"gorm.io/gorm"
 )
 
+type coworkerCloseRecorder struct {
+	closed bool
+}
+
+func (r *coworkerCloseRecorder) Run(context.Context) error { return nil }
+
+func (r *coworkerCloseRecorder) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestAppCloseClosesCoworkerSource(t *testing.T) {
+	runner := &coworkerCloseRecorder{}
+	app := &App{CoworkerSync: runner}
+
+	if err := app.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	if !runner.closed {
+		t.Fatal("expected App.Close to close coworker source")
+	}
+	if app.CoworkerSync != nil {
+		t.Fatal("expected closed coworker source to be released")
+	}
+}
+
 func TestAppCloseWaitsForQuotaRefreshTasksBeforeDatabaseClose(t *testing.T) {
 	waitCalled := make(chan struct{}, 1)
 	quotaService := &quotaContextRecorder{contextSet: make(chan context.Context, 1), waitCalled: waitCalled}

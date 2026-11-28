@@ -429,6 +429,12 @@ func (a *App) Close() error {
 	}
 
 	var closeErr error
+	if a.CoworkerSync != nil {
+		if closer, ok := a.CoworkerSync.(io.Closer); ok {
+			closeErr = errors.Join(closeErr, closer.Close())
+		}
+		a.CoworkerSync = nil
+	}
 	// 文件库先关闭独立 reader；内存库的 ReadDB 与 DB 相同，必须留给 writer 分支只关闭一次。
 	if a.ReadDB != nil {
 		// 只有独立池才需要单独关闭，避免内存库重复关闭同一个 database/sql。

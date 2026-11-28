@@ -481,7 +481,7 @@ func Load(options LoadOptions) (*Config, error) {
 			return nil, fmt.Errorf("CREDIT_MANAGER_ADMIN_KEY is required for server-side pricing and auth-quota access")
 		}
 		// coworker 与 incumbent 的隔离是硬边界：同源同库会让只读调度器退化成直写主库。
-		if cfg.MainSQLitePath == cfg.SQLitePath {
+		if filepath.Clean(cfg.MainSQLitePath) == filepath.Clean(cfg.SQLitePath) {
 			return nil, fmt.Errorf("MAIN_SQLITE_PATH must differ from the coworker SQLite path")
 		}
 	}

@@ -95,6 +95,15 @@ func openTestCoworkerDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open coworker db: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("load coworker sql db: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close coworker db: %v", err)
+		}
+	})
 	if err := db.AutoMigrate(
 		&entities.UsageEvent{},
 		&entities.CoworkerSyncState{},
@@ -179,6 +188,25 @@ func newTestScheduler(t *testing.T, sourcePath string, db *gorm.DB, cost CostCal
 		StaleAfter:  15 * time.Minute,
 		PageSize:    pageSize,
 	})
+}
+
+func TestSchedulerCloseReleasesSource(t *testing.T) {
+	sourcePath, _ := createSourceDB(t, false)
+	scheduler := newTestScheduler(t, sourcePath, openTestCoworkerDB(t), &fakeCost{}, nil, 100)
+	reader := scheduler.source
+
+	if err := scheduler.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	if scheduler.source != nil {
+		t.Fatal("expected scheduler source to be released")
+	}
+	if err := reader.db.Ping(); err == nil {
+		t.Fatal("expected source database ping to fail after close")
+	}
+	if err := scheduler.Close(); err != nil {
+		t.Fatalf("second Close returned error: %v", err)
+	}
 }
 
 // Integration: initial backfill through the staged backup copy converges with
