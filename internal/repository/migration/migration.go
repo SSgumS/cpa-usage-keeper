@@ -114,6 +114,8 @@ const (
 	migrationCoworkerSyncState = "20261127_coworker_sync_state"
 	// migrationAuthSessionCoworkerIdentity 持久化 coworker 会话的 kid/principal 绑定，密钥材料永不落库。
 	migrationAuthSessionCoworkerIdentity = "20261128_auth_session_coworker_identity"
+	// migrationSourceEventIDIndex 去掉部分索引谓词：ON CONFLICT 推断只认普通唯一约束。
+	migrationSourceEventIDIndex = "20261128_source_event_id_index"
 )
 
 type schemaMigration struct {
@@ -337,6 +339,7 @@ func orderedMigrations() []databaseMigration {
 		{version: migrationQuotaHistoryPersistedStats, run: addQuotaHistoryPersistedStatsMigration},
 		{version: migrationCoworkerSyncState, run: addCoworkerSyncStateMigration},
 		{version: migrationAuthSessionCoworkerIdentity, run: addAuthSessionCoworkerIdentityMigration},
+		{version: migrationSourceEventIDIndex, run: replacePartialSourceEventIDIndexMigration},
 	}
 }
 

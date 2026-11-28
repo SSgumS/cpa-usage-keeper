@@ -66,7 +66,9 @@ type Freshness struct {
 
 func (s *SyncStateStore) Freshness(staleAfter time.Duration, now time.Time) ([]Freshness, error) {
 	var rows []CoworkerSyncState
-	if err := s.db.Find(&rows).Error; err != nil {
+	// 新鲜度读模型只覆盖真实事件 lane：__repair__ 一类的合成标记行时间戳
+	// 从不随轮次刷新，混进来会让健康同步被永久误报过期。
+	if err := s.db.Where("source_table IN ?", []string{"usage_events", "usage_events_archive"}).Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("load sync freshness: %w", err)
 	}
 	out := make([]Freshness, 0, len(rows))
@@ -82,7 +84,11 @@ func (s *SyncStateStore) Freshness(staleAfter time.Duration, now time.Time) ([]F
 // incremental synchronization resumes.
 func (s *SyncStateStore) NeedsReconcile() (bool, error) {
 	var count int64
+	// 只有真实事件 lane 的 adapter 版本决定是否 reconcile：__repair__ 标记行
+	// 的版本在写入后冻结，若参与判定会让每次版本升级后的每次重启都触发全量
+	// reconcile。
 	err := s.db.Model(&CoworkerSyncState{}).
+		Where("source_table IN ?", []string{"usage_events", "usage_events_archive"}).
 		Where("adapter_version != ? AND adapter_version != ''", AdapterVersion).
 		Count(&count).Error
 	return count > 0, err
