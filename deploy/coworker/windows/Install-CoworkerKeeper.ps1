@@ -9,7 +9,7 @@
     machines; refuses to overwrite an existing install — use Upgrade instead.
 
 .PARAMETER KeeperZipPath
-    Path to cpa-usage-keeper_v2.1.4-beta01_windows_amd64.zip downloaded from
+    Path to cpa-usage-keeper_v2.1.3-beta02_windows_amd64.zip downloaded from
     the GitHub release.
 
 .PARAMETER KeeperSha256
@@ -34,7 +34,7 @@
 
 .EXAMPLE
     .\Install-CoworkerKeeper.ps1 `
-        -KeeperZipPath .\cpa-usage-keeper_v2.1.4-beta01_windows_amd64.zip `
+        -KeeperZipPath .\cpa-usage-keeper_v2.1.3-beta02_windows_amd64.zip `
         -KeeperSha256 '<hash from checksums.txt>' `
         -MainSqlitePath 'C:\Users\saeids\.cpa-usage-keeper\app.db'
 #>
