@@ -166,8 +166,10 @@ func (a *App) RunContext(ctx context.Context) error {
 		if err := a.StartupShell.ActivateReady(a.Router); err != nil {
 			logrus.WithError(err).Error("activate business router")
 			_ = a.StartupShell.Publish(api.StartupPhaseFailed, nil)
-		} else {
+		} else if !a.coworkerMode() {
 			// 就绪后只检查一次，版本提示不参与迁移、收数或本地历史读取的门禁。
+			// coworker 安装不消费 CPA 数据流，版本门禁只对 incumbent 有意义；
+			// 多余出站只会噪声化最小权限边界。
 			a.startBackgroundTask(func() {
 				client := cpa.NewClient(a.Config.CPABaseURL, a.Config.CPAManagementKey, a.Config.RequestTimeout, a.Config.TLSSkipVerify)
 				if _, err := client.CheckMinimumVersion(a.backgroundContext); err != nil && a.backgroundContext.Err() == nil {
