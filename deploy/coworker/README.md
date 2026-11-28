@@ -5,7 +5,7 @@ Independent deployment units for the coworker keeper installation (ref: DL-010).
 ## Invariants
 
 - The coworker installation shares nothing with the incumbent keeper: own
-  port, `WORK_DIR`, configuration, SQLite database, backups, release, TLS, and
+  port, `WORK_DIR`, configuration, SQLite database, backups, release, and
   rollback (ref: DL-010).
 - `MAIN_SQLITE_PATH` points at the incumbent database and is mounted
   read-only; the sync scheduler is the only reader, which the container mount
@@ -17,14 +17,13 @@ Independent deployment units for the coworker keeper installation (ref: DL-010).
   the retiring binary aside as `<binary>.previous` (or `<binary>.bak`) so the
   rollback drill has a real target to swap to.
 
-## TLS requirement
+## Session transport
 
-Coworker sessions use `Secure` cookies with `SameSite=Strict`. A deployment
-must therefore terminate HTTPS before browser traffic reaches the keeper:
-either enable the keeper's own TLS settings (`TLS_ENABLED`, `TLS_CERT_FILE`,
-`TLS_KEY_FILE`) or place the loopback-only keeper behind an HTTPS reverse
-proxy. Plain HTTP is not a valid production rollout because browsers will not
-send the coworker session cookie.
+Coworker cookies always retain `HttpOnly` and `SameSite=Strict`. `Secure`
+follows the request scheme: it is enabled for direct HTTPS or when
+`X-Forwarded-Proto` is `https`, and remains disabled on plain HTTP. Plain HTTP
+is supported on trusted networks; restrict exposure with the listen address
+and firewall rules.
 
 ## Verification
 

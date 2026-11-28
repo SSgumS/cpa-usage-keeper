@@ -106,7 +106,8 @@ func parseCoworkerKey(raw string) (kid, secret string, ok bool) {
 }
 
 // coworkerLogin validates tk-<kid>-<secret> through credit-manager and issues
-// a random HttpOnly+Secure+SameSite=Strict cookie session bound to cmk:<kid>.
+// a random HttpOnly+SameSite=Strict cookie session bound to cmk:<kid>. Secure
+// follows the request scheme, matching the incumbent Keeper's cookie behavior.
 // A valid key with zero usage or zero balance is accepted; validity is an
 // upstream decision, never a local inference.
 func (h *authHandler) coworkerLogin(c *gin.Context) {
@@ -152,10 +153,10 @@ func (h *authHandler) coworkerLogin(c *gin.Context) {
 	}
 	h.coworkerKeys.put(token, request.Key, kid, principal)
 
-	// Coworker cookies are always Secure+SameSite=Strict: the key-derived
-	// session must never leak across schemes or cross-site contexts.
+	// Match incumbent cookie transport: HTTPS marks the cookie Secure, while
+	// SameSite=Strict continues to prevent cross-site sends on plain HTTP.
 	cookie := sessionCookie(h.config.BasePath, sessionCookieKindStandard)
-	cookie.Secure = true
+	cookie.Secure = c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https"
 	cookie.SameSite = http.SameSiteStrictMode
 	cookie.HttpOnly = true
 	cookie.Value = token
