@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -23,6 +24,10 @@ const AdapterVersion = "2026-11-27.main-bfd7d3a"
 // (ref: DL-002)
 type SourceReader struct {
 	db *sql.DB
+	// selectCache 按表缓存一次性的列探测结果：归档表列集可能落后于热表，
+	// 缺失列用 NULL 字面量占位而不是让整个读取失败。
+	selectMu    sync.Mutex
+	selectCache map[string]string
 }
 
 // OpenSourceReadOnly opens Main SQLite read-only. Normal incremental reads use
@@ -134,6 +139,7 @@ type SourceEvent struct {
 	// timestampRaw 保留原始存储字符串，keyset 分页必须按存储序比较，
 	// 重新格式化解析后的 time.Time 会在混合格式数据上漂移。
 	timestampRaw         string
+	EventKey             string
 	APIGroupKey          string
 	IsNativeKey          *bool
 	AccessProvider       *string
@@ -141,17 +147,31 @@ type SourceEvent struct {
 	Endpoint             string
 	AuthType             string
 	RequestID            string
+	ExecutionID          *string
+	TraceID              *string
 	SessionID            string
+	ParentSessionID      *string
+	NodeKind             *string
+	IsFork               *bool
+	IsCompaction         *bool
 	ClientIP             *string
+	XForwardedFor        *string
 	UserAgent            *string
 	Model                string
+	ModelAlias           *string
 	ResponseModel        string
+	ReasoningEffort      string
 	ServiceTier          string
 	EffectiveServiceTier string
+	ResponseServiceTier  string
+	ExecutorType         string
 	AuthIndex            string
 	Failed               bool
 	StatusCode           *int
+	Generate             *bool
+	Stream               *bool
 	LatencyMS            int64
+	TTFTMS               *int64
 	InputTokens          int64
 	OutputTokens         int64
 	ReasoningTokens      int64
@@ -160,8 +180,64 @@ type SourceEvent struct {
 	CacheCreationTokens  int64
 	TotalTokens          int64
 	Source               string
-	// full scan column list continues verbatim from the source schema; the
-	// adapter copies fields, never interprets them.
+}
+
+// sourceEventSelectColumns 是 SELECT 与 Scan 共用的唯一权威列序；新增列必须
+// 同时追加到结构体扫描目标，两处顺序永远逐位对应。费用列（cost_usd 等）故意
+// 缺席：coworker 在插入时自行计价，源费用既不复制也不可变。
+var sourceEventSelectColumns = []string{
+	"id", "timestamp", "created_at", "event_key", "api_group_key", "is_native_key", "access_provider",
+	"provider", "endpoint", "auth_type", "request_id", "execution_id", "trace_id", "session_id",
+	"parent_session_id", "node_kind", "is_fork", "is_compaction", "client_ip", "x_forwarded_for",
+	"user_agent", "model", "model_alias", "response_model", "reasoning_effort", "service_tier",
+	"effective_service_tier", "response_service_tier", "executor_type", "auth_index", "failed",
+	"status_code", "generate", "stream", "latency_ms", "ttft_ms", "input_tokens", "output_tokens",
+	"reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens", "source",
+}
+
+// selectListForTable builds the SELECT column list for one table, substituting
+// NULL literals for columns the table does not carry. The hard-required schema
+// validation on usage_events still fails closed up front; tolerance here serves
+// the unvalidated optional archive lane and minor lineage drift (e.g. older
+// sources without x_forwarded_for) without ever inventing values — a missing
+// column surfaces as NULL, which downstream DTOs render as absence.
+func (r *SourceReader) selectListForTable(ctx context.Context, table string) (string, error) {
+	r.selectMu.Lock()
+	defer r.selectMu.Unlock()
+	if r.selectCache == nil {
+		r.selectCache = map[string]string{}
+	}
+	if cached, ok := r.selectCache[table]; ok {
+		return cached, nil
+	}
+	present := map[string]bool{}
+	rows, err := r.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return "", fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return "", fmt.Errorf("scan %s column name: %w", table, err)
+		}
+		present[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("list %s columns: %w", table, err)
+	}
+	expressions := make([]string, 0, len(sourceEventSelectColumns))
+	for _, column := range sourceEventSelectColumns {
+		if present[column] {
+			expressions = append(expressions, column)
+		} else {
+			expressions = append(expressions, "NULL")
+		}
+	}
+	selectList := strings.Join(expressions, ", ")
+	r.selectCache[table] = selectList
+	return selectList, nil
 }
 
 // ReadEventsAfter returns rows with id > cursor plus the overlap replay window,
@@ -174,16 +250,16 @@ func (r *SourceReader) ReadEventsAfter(ctx context.Context, table string, afterI
 	if pageSize <= 0 {
 		return nil, fmt.Errorf("page size must be positive")
 	}
-	query := fmt.Sprintf(`SELECT id, timestamp, created_at, api_group_key, is_native_key, access_provider,
-		provider, endpoint, auth_type, request_id, session_id, client_ip, user_agent,
-		model, response_model, service_tier, effective_service_tier, auth_index,
-		failed, status_code, latency_ms, input_tokens, output_tokens, reasoning_tokens,
-		cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, source
+	selectList, err := r.selectListForTable(ctx, table)
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf(`SELECT %s
 		FROM %s
 		WHERE (id > ? OR timestamp >= ?)
 		AND (timestamp > ? OR (timestamp = ? AND id > ?))
 		ORDER BY timestamp ASC, id ASC
-		LIMIT ?`, table)
+		LIMIT ?`, selectList, table)
 	// overlapSince 必须按存储族格式参与文本比较：源 timestamp 以 RFC3339Nano+offset
 	// 落库，naive "2006-01-02 15:04:05" 参数在第 10 位是空格，而存储值同位是 'T'，
 	// 空格恒小于 'T' 会让当天全部行都误判进重放窗口——每分钟增量轮次退化为整天
@@ -201,23 +277,109 @@ func (r *SourceReader) ReadEventsAfter(ctx context.Context, table string, afterI
 	var out []SourceEvent
 	for rows.Next() {
 		var event SourceEvent
-		var timestampRaw, createdRaw string
+		// NULL 容错扫描：所有列都经 sql.Null* 中转，缺失列（NULL 字面量占位）
+		// 与源行里的 NULL 值一样呈现为缺席，绝不误报成零值或空串事实。
+		var timestampRaw, createdRaw sql.NullString
+		var eventKey, apiGroupKey, provider, endpoint, authType, requestID, sessionID sql.NullString
+		var model, responseModel, reasoningEffort, serviceTier, effectiveServiceTier sql.NullString
+		var responseServiceTier, executorType, authIndex, source sql.NullString
+		var accessProvider, executionID, traceID, parentSessionID, nodeKind sql.NullString
+		var clientIP, xForwardedFor, userAgent, modelAlias sql.NullString
+		var isNativeKey, isFork, isCompaction, generate, stream, failed sql.NullBool
+		var statusCode, latencyMS, ttftMS sql.NullInt64
+		var inputTokens, outputTokens, reasoningTokens, cachedTokens sql.NullInt64
+		var cacheReadTokens, cacheCreationTokens, totalTokens sql.NullInt64
+		// 扫描目标顺序与 sourceEventSelectColumns 逐位对应；改任一处必须同步另一处。
 		if err := rows.Scan(
-			&event.ID, &timestampRaw, &createdRaw, &event.APIGroupKey, &event.IsNativeKey, &event.AccessProvider,
-			&event.Provider, &event.Endpoint, &event.AuthType, &event.RequestID, &event.SessionID,
-			&event.ClientIP, &event.UserAgent, &event.Model, &event.ResponseModel, &event.ServiceTier,
-			&event.EffectiveServiceTier, &event.AuthIndex, &event.Failed, &event.StatusCode, &event.LatencyMS,
-			&event.InputTokens, &event.OutputTokens, &event.ReasoningTokens, &event.CachedTokens,
-			&event.CacheReadTokens, &event.CacheCreationTokens, &event.TotalTokens, &event.Source,
+			&event.ID, &timestampRaw, &createdRaw, &eventKey, &apiGroupKey, &isNativeKey, &accessProvider,
+			&provider, &endpoint, &authType, &requestID, &executionID, &traceID, &sessionID,
+			&parentSessionID, &nodeKind, &isFork, &isCompaction, &clientIP, &xForwardedFor,
+			&userAgent, &model, &modelAlias, &responseModel, &reasoningEffort, &serviceTier,
+			&effectiveServiceTier, &responseServiceTier, &executorType, &authIndex, &failed,
+			&statusCode, &generate, &stream, &latencyMS, &ttftMS, &inputTokens, &outputTokens,
+			&reasoningTokens, &cachedTokens, &cacheReadTokens, &cacheCreationTokens, &totalTokens, &source,
 		); err != nil {
 			return nil, fmt.Errorf("scan %s event: %w", table, err)
 		}
-		event.Timestamp = parseSourceTime(timestampRaw)
-		event.CreatedAt = parseSourceTime(createdRaw)
-		event.timestampRaw = timestampRaw
+		event.Timestamp = parseSourceTime(timestampRaw.String)
+		event.CreatedAt = parseSourceTime(createdRaw.String)
+		event.timestampRaw = timestampRaw.String
+		event.EventKey = eventKey.String
+		event.APIGroupKey = apiGroupKey.String
+		event.IsNativeKey = nullBoolPtr(isNativeKey)
+		event.AccessProvider = nullStringPtr(accessProvider)
+		event.Provider = provider.String
+		event.Endpoint = endpoint.String
+		event.AuthType = authType.String
+		event.RequestID = requestID.String
+		event.ExecutionID = nullStringPtr(executionID)
+		event.TraceID = nullStringPtr(traceID)
+		event.SessionID = sessionID.String
+		event.ParentSessionID = nullStringPtr(parentSessionID)
+		event.NodeKind = nullStringPtr(nodeKind)
+		event.IsFork = nullBoolPtr(isFork)
+		event.IsCompaction = nullBoolPtr(isCompaction)
+		event.ClientIP = nullStringPtr(clientIP)
+		event.XForwardedFor = nullStringPtr(xForwardedFor)
+		event.UserAgent = nullStringPtr(userAgent)
+		event.Model = model.String
+		event.ModelAlias = nullStringPtr(modelAlias)
+		event.ResponseModel = responseModel.String
+		event.ReasoningEffort = reasoningEffort.String
+		event.ServiceTier = serviceTier.String
+		event.EffectiveServiceTier = effectiveServiceTier.String
+		event.ResponseServiceTier = responseServiceTier.String
+		event.ExecutorType = executorType.String
+		event.AuthIndex = authIndex.String
+		event.Failed = failed.Valid && failed.Bool
+		event.StatusCode = nullIntPtr(statusCode)
+		event.Generate = nullBoolPtr(generate)
+		event.Stream = nullBoolPtr(stream)
+		event.LatencyMS = latencyMS.Int64
+		event.TTFTMS = nullInt64Ptr(ttftMS)
+		event.InputTokens = inputTokens.Int64
+		event.OutputTokens = outputTokens.Int64
+		event.ReasoningTokens = reasoningTokens.Int64
+		event.CachedTokens = cachedTokens.Int64
+		event.CacheReadTokens = cacheReadTokens.Int64
+		event.CacheCreationTokens = cacheCreationTokens.Int64
+		event.TotalTokens = totalTokens.Int64
+		event.Source = source.String
 		out = append(out, event)
 	}
 	return out, rows.Err()
+}
+
+func nullStringPtr(value sql.NullString) *string {
+	if !value.Valid {
+		return nil
+	}
+	out := value.String
+	return &out
+}
+
+func nullBoolPtr(value sql.NullBool) *bool {
+	if !value.Valid {
+		return nil
+	}
+	out := value.Bool
+	return &out
+}
+
+func nullIntPtr(value sql.NullInt64) *int {
+	if !value.Valid {
+		return nil
+	}
+	out := int(value.Int64)
+	return &out
+}
+
+func nullInt64Ptr(value sql.NullInt64) *int64 {
+	if !value.Valid {
+		return nil
+	}
+	out := value.Int64
+	return &out
 }
 
 // parseSourceTime mirrors the storageTime serializer format of the source;
@@ -276,4 +438,60 @@ func (r *SourceReader) ReadAllIdentities(ctx context.Context) ([]SourceIdentity,
 		out = append(out, identity)
 	}
 	return out, rows.Err()
+}
+
+// ProviderModelPair is one distinct provider/model combination seen in the
+// source event tables; the pricing sync resolves exactly these pairs against
+// the credit-manager effective contract.
+type ProviderModelPair struct {
+	Provider string
+	Model    string
+}
+
+// ReadDistinctProviderModels returns the union of provider/model pairs across
+// active and archive lanes, most recent first, capped at the contract maximum
+// of 1000. Reading from the source — not from coworker events — is mandatory:
+// insertion-time pricing is immutable, so pairs discovered only after events
+// were copied would leave the entire first backfill unpriced forever.
+func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int) ([]ProviderModelPair, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	tables := []string{"usage_events"}
+	if r.HasArchive(ctx) {
+		tables = append(tables, "usage_events_archive")
+	}
+	seen := make(map[string]bool)
+	var out []ProviderModelPair
+	for _, table := range tables {
+		// 按 id 倒序取最近出现的配对：冷启动回填与新型号上线都只在最新事件里，
+		// 超过 1000 上限时截断最远历史而不是覆盖不到当前流量。
+		rows, err := r.db.QueryContext(ctx, fmt.Sprintf(
+			`SELECT COALESCE(provider, ''), COALESCE(model, ''), MAX(id) AS last_id FROM %s GROUP BY provider, model ORDER BY last_id DESC`, table))
+		if err != nil {
+			return nil, fmt.Errorf("read distinct provider/model from %s: %w", table, err)
+		}
+		for rows.Next() {
+			var provider, model string
+			var lastID int64
+			if err := rows.Scan(&provider, &model, &lastID); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan provider/model pair: %w", err)
+			}
+			key := provider + "\x00" + model
+			if seen[key] || model == "" {
+				continue
+			}
+			seen[key] = true
+			out = append(out, ProviderModelPair{Provider: provider, Model: model})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

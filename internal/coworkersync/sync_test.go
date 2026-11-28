@@ -28,10 +28,32 @@ const sourceEventColumns = `(
 	failed INTEGER, status_code INTEGER, latency_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
 	reasoning_tokens INTEGER, cached_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
 	total_tokens INTEGER, cost_usd REAL, cost_available INTEGER, source TEXT, stream INTEGER, generate INTEGER,
+	reasoning_effort TEXT, executor_type TEXT, is_native_key INTEGER,
+	event_key TEXT, execution_id TEXT, trace_id TEXT, parent_session_id TEXT, node_kind TEXT,
+	is_fork INTEGER, is_compaction INTEGER, x_forwarded_for TEXT, model_alias TEXT,
+	response_service_tier TEXT, ttft_ms INTEGER
+)`
+
+// legacySourceEventColumns pins the pre-extension column set: sources at the
+// older lineage must still sync, with absent structured fields surfacing as
+// absence rather than breaking the read.
+const legacySourceEventColumns = `(
+	id INTEGER PRIMARY KEY,
+	timestamp TEXT, created_at TEXT, api_group_key TEXT, access_provider TEXT, provider TEXT,
+	endpoint TEXT, auth_type TEXT, request_id TEXT, session_id TEXT, client_ip TEXT, user_agent TEXT,
+	model TEXT, response_model TEXT, service_tier TEXT, effective_service_tier TEXT, auth_index TEXT,
+	failed INTEGER, status_code INTEGER, latency_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+	reasoning_tokens INTEGER, cached_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+	total_tokens INTEGER, cost_usd REAL, cost_available INTEGER, source TEXT, stream INTEGER, generate INTEGER,
 	reasoning_effort TEXT, executor_type TEXT, is_native_key INTEGER
 )`
 
 func createSourceDB(t *testing.T, withArchive bool) (string, *sql.DB) {
+	t.Helper()
+	return createSourceDBWithSchema(t, withArchive, sourceEventColumns)
+}
+
+func createSourceDBWithSchema(t *testing.T, withArchive bool, eventColumns string) (string, *sql.DB) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "main.db")
 	db, err := sql.Open("sqlite3", fmt.Sprintf("file:%s", path))
@@ -40,14 +62,14 @@ func createSourceDB(t *testing.T, withArchive bool) (string, *sql.DB) {
 	}
 	t.Cleanup(func() { db.Close() })
 	statements := []string{
-		`CREATE TABLE usage_events ` + sourceEventColumns,
+		`CREATE TABLE usage_events ` + eventColumns,
 		`CREATE INDEX idx_usage_events_timestamp_id ON usage_events (timestamp, id)`,
 		`CREATE TABLE usage_identities (id INTEGER PRIMARY KEY, name TEXT, auth_type INTEGER, identity TEXT, type TEXT, provider TEXT, lookup_key TEXT)`,
 		`CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at DATETIME NOT NULL)`,
 	}
 	if withArchive {
 		statements = append(statements,
-			`CREATE TABLE usage_events_archive `+sourceEventColumns,
+			`CREATE TABLE usage_events_archive `+eventColumns,
 			`CREATE INDEX idx_usage_events_archive_timestamp_id ON usage_events_archive (timestamp, id)`,
 		)
 	}
@@ -546,7 +568,7 @@ func TestFailedReplacementLeavesLiveRowsUntouched(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'induced poison failure'); END`).Error; err != nil {
 		t.Fatalf("create poison trigger: %v", err)
 	}
-	if err := scheduler.replaceTableFromStaged(ctx, staged, "usage_events"); err == nil {
+	if err := scheduler.replaceTablesFromStaged(ctx, staged, []string{"usage_events"}); err == nil {
 		t.Fatalf("poisoned replacement must fail")
 	}
 	if got := countCoworkerEvents(t, db); got != 3 {
@@ -562,8 +584,8 @@ func TestFailedReplacementLeavesLiveRowsUntouched(t *testing.T) {
 }
 
 // Repair replaces only the selected lookback interval: rows outside the window
-// keep their original insertion-time pricing, rows inside are re-inserted with
-// the pricing in effect at repair time.
+// are untouched, and rows inside keep their immutable insertion-time pricing —
+// repair upserts, it never reinserts.
 func TestRepairLookbackReplacesOnlySelectedInterval(t *testing.T) {
 	sourcePath, sourceDB := createSourceDB(t, false)
 	now := time.Now()
@@ -589,12 +611,55 @@ func TestRepairLookbackReplacesOnlySelectedInterval(t *testing.T) {
 			t.Fatalf("row %d outside repair window repriced to %v; interval replacement must be selective", id, row.CostMicroUSD)
 		}
 	}
+	// 插入时费用历史不可变：修复窗口内的既有行重放也必须保留原计价，
+	// 只有窗口内首次出现的新行才按当前快照计价。
 	repaired := loadCoworkerEvent(t, db, 3)
-	if repaired.CostMicroUSD == nil || *repaired.CostMicroUSD != 999 {
-		t.Fatalf("row inside repair window cost = %v, want re-inserted 999", repaired.CostMicroUSD)
+	if repaired.CostMicroUSD == nil || *repaired.CostMicroUSD != 100 {
+		t.Fatalf("row inside repair window cost = %v, want immutable 100 — repair must never reprice history", repaired.CostMicroUSD)
+	}
+	if repaired.PricingRevision == nil || *repaired.PricingRevision != "rev-1" {
+		t.Fatalf("row inside repair window revision = %v, want immutable rev-1", repaired.PricingRevision)
 	}
 	if got := countCoworkerEvents(t, db); got != 3 {
 		t.Fatalf("event count after repair = %d, want 3", got)
+	}
+}
+
+// One-shot contract: the same configured window must not rerun on restart —
+// repair is an operator-initiated bounded recovery, not a periodic rewrite.
+// Changing the window is the explicit signal authorizing a new run.
+func TestRepairLookbackRunsOnlyOncePerConfiguredWindow(t *testing.T) {
+	sourcePath, sourceDB := createSourceDB(t, false)
+	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now().Add(-5*time.Minute), "claude-3-5-sonnet", "req-1")
+
+	db := openTestCoworkerDB(t)
+	cost := &fakeCost{cost: 100, available: true, revision: "rev-1"}
+	scheduler := newTestScheduler(t, sourcePath, db, cost, nil, 100)
+	ctx := context.Background()
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	if err := scheduler.repairInterval(ctx, 30*time.Minute); err != nil {
+		t.Fatalf("first repair: %v", err)
+	}
+	cost.mu.Lock()
+	cost.callsCount = 0
+	cost.mu.Unlock()
+
+	if err := scheduler.repairInterval(ctx, 30*time.Minute); err != nil {
+		t.Fatalf("second repair: %v", err)
+	}
+	if got := cost.callsCount; got != 0 {
+		t.Fatalf("same window reran repair: cost calculator called %d times, want 0", got)
+	}
+
+	// 运维改窗口即授权新的一次性修复。
+	if err := scheduler.repairInterval(ctx, time.Hour); err != nil {
+		t.Fatalf("changed-window repair: %v", err)
+	}
+	if got := cost.callsCount; got == 0 {
+		t.Fatal("changed window must authorize a new one-shot repair")
 	}
 }
 
@@ -652,5 +717,217 @@ func TestSyncStateFreshnessReflectsRealSuccess(t *testing.T) {
 		if !row.Stale {
 			t.Fatalf("lane %s must be stale after SYNC_STALE_AFTER lapses", row.SourceTable)
 		}
+	}
+}
+
+// Regression: with a frozen per-round id floor, a row whose id is small but
+// whose timestamp sorts after a larger-id row must still be read. The previous
+// implementation raised the id floor per page, so once the large-id/older-
+// timestamp row was committed, the small-id/later-timestamp row matched neither
+// the id backstop nor the overlap window — a permanent skip.
+func TestInvertedInsertionOrderNeverSkipsEvents(t *testing.T) {
+	sourcePath, sourceDB := createSourceDB(t, false)
+	now := time.Now()
+	for id := int64(1); id <= 3; id++ {
+		insertSourceEvent(t, sourceDB, "usage_events", id, now.Add(-4*time.Hour).Add(time.Duration(id)*time.Minute), "claude-3-5-sonnet", fmt.Sprintf("req-%d", id))
+	}
+
+	db := openTestCoworkerDB(t)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 1)
+	ctx := context.Background()
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+
+	// Inversion: id=5 carries the OLDER timestamp (3h ago), id=4 the newer one
+	// (2h ago). Both are outside the 30 minute overlap window, so only the id
+	// backstop can ever reach them — exactly the lane the defect destroyed.
+	insertSourceEvent(t, sourceDB, "usage_events", 5, now.Add(-3*time.Hour), "claude-3-5-sonnet", "req-5")
+	insertSourceEvent(t, sourceDB, "usage_events", 4, now.Add(-2*time.Hour), "claude-3-5-sonnet", "req-4")
+
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("inversion sync: %v", err)
+	}
+	if got := countCoworkerEvents(t, db); got != 5 {
+		t.Fatalf("event count = %d, want 5 — inverted rows must never be skipped", got)
+	}
+}
+
+// Freshness contract: a valid round that reads zero rows must still refresh
+// last_success_at, or an idle lane falsely ages into stale.
+func TestZeroRowRoundRefreshesSuccessTimestamp(t *testing.T) {
+	sourcePath, sourceDB := createSourceDB(t, false)
+	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now(), "claude-3-5-sonnet", "req-1")
+
+	db := openTestCoworkerDB(t)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	ctx := context.Background()
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	store := NewSyncStateStore(db)
+	first, found, err := store.Cursor("usage_events")
+	if err != nil || !found {
+		t.Fatalf("cursor missing after first sync: %v", err)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("zero-row sync: %v", err)
+	}
+	second, _, err := store.Cursor("usage_events")
+	if err != nil {
+		t.Fatalf("cursor read: %v", err)
+	}
+	if second.LastSuccessAt == nil || first.LastSuccessAt == nil {
+		t.Fatal("last_success_at must be recorded")
+	}
+	if !second.LastSuccessAt.After(*first.LastSuccessAt) {
+		t.Fatalf("zero-row round must refresh last_success_at: first=%v second=%v", first.LastSuccessAt, second.LastSuccessAt)
+	}
+	if second.LastProcessedID != first.LastProcessedID {
+		t.Fatalf("zero-row round must not move the id floor: first=%d second=%d", first.LastProcessedID, second.LastProcessedID)
+	}
+}
+
+// Regression for the QC-confirmed blocker: an event the source archives (hot
+// → archive lane move, id preserved) must survive reconcile with its original
+// cost, pricing revision, AND row id. The previous per-lane phantom delete
+// removed it as a phantom of the hot lane and reinserted it from the archive
+// lane freshly priced — rewriting immutable cost history and re-aggregating
+// it above the watermark.
+func TestReconcilePreservesLaneMovedEventCostAndRowID(t *testing.T) {
+	sourcePath, sourceDB := createSourceDB(t, true)
+	now := time.Now()
+	insertSourceEvent(t, sourceDB, "usage_events", 1, now.Add(-time.Hour), "claude-3-5-sonnet", "req-1")
+
+	db := openTestCoworkerDB(t)
+	cost := &fakeCost{cost: 100, available: true, revision: "rev-1"}
+	scheduler := newTestScheduler(t, sourcePath, db, cost, nil, 100)
+	ctx := context.Background()
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	before := loadCoworkerEvent(t, db, 1)
+	if before.CostMicroUSD == nil || *before.CostMicroUSD != 100 {
+		t.Fatalf("setup cost = %v, want 100", before.CostMicroUSD)
+	}
+
+	// Lane move in the source: hot → archive, same id.
+	if _, err := sourceDB.Exec(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = 1`); err != nil {
+		t.Fatalf("archive source event: %v", err)
+	}
+	if _, err := sourceDB.Exec(`DELETE FROM usage_events WHERE id = 1`); err != nil {
+		t.Fatalf("delete hot source event: %v", err)
+	}
+
+	// Pricing moves forward; reconcile must never apply it retroactively.
+	cost.set(999, true, "rev-2")
+	if err := scheduler.reconcileAffectedTables(ctx); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	after := loadCoworkerEvent(t, db, 1)
+	if after.CostMicroUSD == nil || *after.CostMicroUSD != 100 {
+		t.Fatalf("lane-moved cost after reconcile = %v, want immutable 100", after.CostMicroUSD)
+	}
+	if after.PricingRevision == nil || *after.PricingRevision != "rev-1" {
+		t.Fatalf("lane-moved revision after reconcile = %v, want rev-1", after.PricingRevision)
+	}
+	if after.ID != before.ID {
+		t.Fatalf("lane-moved row id changed: before=%d after=%d — re-aggregation risk", before.ID, after.ID)
+	}
+	if after.SourceTable != "usage_events_archive" {
+		t.Fatalf("source_table must follow the lane move, got %q", after.SourceTable)
+	}
+}
+
+// The full structured field chain must survive source → sync → coworker DB:
+// every column the spec lists for viewer Request Events has to arrive intact,
+// not just the token aggregates.
+func TestExtendedFieldsSurviveSyncEndToEnd(t *testing.T) {
+	sourcePath, sourceDB := createSourceDB(t, false)
+	now := time.Now()
+	stored := timeutil.FormatStorageTime(now.Add(-time.Minute))
+	_, err := sourceDB.Exec(`INSERT INTO usage_events (
+		id, timestamp, created_at, api_group_key, provider, endpoint, auth_type, request_id,
+		session_id, model, response_model, service_tier, effective_service_tier, auth_index,
+		failed, status_code, latency_ms, input_tokens, output_tokens, reasoning_tokens,
+		cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, source,
+		event_key, execution_id, trace_id, parent_session_id, node_kind, is_fork,
+		is_compaction, x_forwarded_for, model_alias, response_service_tier, ttft_ms
+	) VALUES (?, ?, ?, 'cmk:kid1', 'anthropic', '/v1/messages', 'api_key', 'req-x',
+		'sess-1', 'claude-3-5-sonnet', 'claude-3-5-sonnet-20250101', 'auto', 'default', 'idx-7',
+		0, 200, 1500, 100, 50, 10, 5, 3, 2, 165, 'api',
+		'evt-key-1', 'exec-1', 'trace-1', 'parent-1', 'child', 1, 0,
+		'203.0.113.9, 10.0.0.1', 'claude-sonnet-alias', 'scale', 640)`,
+		int64(1), stored, stored)
+	if err != nil {
+		t.Fatalf("insert extended source event: %v", err)
+	}
+
+	db := openTestCoworkerDB(t)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	if err := scheduler.syncOnce(context.Background()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	event := loadCoworkerEvent(t, db, 1)
+	assertStr := func(label string, got *string, want string) {
+		t.Helper()
+		if got == nil || *got != want {
+			t.Fatalf("%s = %v, want %q", label, got, want)
+		}
+	}
+	if event.EventKey != "evt-key-1" {
+		t.Fatalf("event_key = %q, want evt-key-1", event.EventKey)
+	}
+	assertStr("execution_id", event.ExecutionID, "exec-1")
+	assertStr("trace_id", event.TraceID, "trace-1")
+	assertStr("parent_session_id", event.ParentSessionID, "parent-1")
+	assertStr("node_kind", event.NodeKind, "child")
+	assertStr("x_forwarded_for", event.XForwardedFor, "203.0.113.9, 10.0.0.1")
+	assertStr("model_alias", event.ModelAlias, "claude-sonnet-alias")
+	if event.ResponseServiceTier != "scale" {
+		t.Fatalf("response_service_tier = %q, want scale", event.ResponseServiceTier)
+	}
+	if event.TTFTMS == nil || *event.TTFTMS != 640 {
+		t.Fatalf("ttft_ms = %v, want 640", event.TTFTMS)
+	}
+	if event.IsFork == nil || !*event.IsFork {
+		t.Fatalf("is_fork = %v, want true", event.IsFork)
+	}
+	if event.IsCompaction == nil || *event.IsCompaction {
+		t.Fatalf("is_compaction = %v, want false", event.IsCompaction)
+	}
+}
+
+// Sources on the older lineage lack the extended columns entirely; they must
+// still sync, with the absent fields surfacing as absence instead of failing
+// the read or fabricating zero values.
+func TestLegacySourceSchemaSyncsWithAbsentExtendedFields(t *testing.T) {
+	sourcePath, sourceDB := createSourceDBWithSchema(t, false, legacySourceEventColumns)
+	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now().Add(-time.Minute), "claude-3-5-sonnet", "req-legacy")
+
+	db := openTestCoworkerDB(t)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	if err := scheduler.syncOnce(context.Background()); err != nil {
+		t.Fatalf("legacy schema sync: %v", err)
+	}
+
+	event := loadCoworkerEvent(t, db, 1)
+	for _, absent := range []*string{
+		event.ExecutionID, event.TraceID, event.ParentSessionID, event.NodeKind,
+		event.XForwardedFor, event.ModelAlias,
+	} {
+		if absent != nil && *absent != "" {
+			t.Fatalf("absent legacy field fabricated a value: %q", *absent)
+		}
+	}
+	if event.TTFTMS != nil {
+		t.Fatalf("absent legacy ttft_ms fabricated a value: %d", *event.TTFTMS)
+	}
+	if event.Model != "claude-3-5-sonnet" {
+		t.Fatalf("core field lost: model = %q", event.Model)
 	}
 }

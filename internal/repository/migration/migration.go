@@ -113,7 +113,9 @@ const (
 	// 游标表与 source_event_id 唯一索引同属一次迁移：缺任何一个，重放窗口都无法幂等收敛。(ref: DL-003)
 	migrationCoworkerSyncState = "20261127_coworker_sync_state"
 	// migrationAuthSessionCoworkerIdentity 持久化 coworker 会话的 kid/principal 绑定，密钥材料永不落库。
-	migrationAuthSessionCoworkerIdentity  = "20261128_auth_session_coworker_identity"
+	migrationAuthSessionCoworkerIdentity = "20261128_auth_session_coworker_identity"
+	// migrationSourceEventIDIndex 去掉部分索引谓词：ON CONFLICT 推断只认普通唯一约束。
+	migrationSourceEventIDIndex           = "20261128_source_event_id_index"
 	migrationAddUsageEventCacheTierTokens = "20261208_usage_event_cache_tier_tokens"
 	migrationAddTieredCacheWritePricing   = "20261208_tiered_cache_write_pricing"
 	// migrationAddUsageIdentitySubscriptionBilling 为认证文件增加本地维护的订阅计费列，旧行保持 NULL。
@@ -342,6 +344,7 @@ func orderedMigrations() []databaseMigration {
 		{version: migrationQuotaHistoryPersistedStats, run: addQuotaHistoryPersistedStatsMigration},
 		{version: migrationCoworkerSyncState, run: addCoworkerSyncStateMigration},
 		{version: migrationAuthSessionCoworkerIdentity, run: addAuthSessionCoworkerIdentityMigration},
+		{version: migrationSourceEventIDIndex, run: replacePartialSourceEventIDIndexMigration},
 		{version: migrationAddUsageEventCacheTierTokens, run: addUsageEventCacheTierTokensMigration},
 		{version: migrationAddTieredCacheWritePricing, run: addTieredCacheWritePricingMigration},
 		{version: migrationAddUsageIdentitySubscriptionBilling, run: addUsageIdentitySubscriptionBillingMigration},
