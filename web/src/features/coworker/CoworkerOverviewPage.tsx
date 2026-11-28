@@ -151,7 +151,14 @@ export function CoworkerAnalysisPage({ onAuthRequired, refreshNonce }: CoworkerP
                       <td>{row.model}</td>
                       <td>{row.requests.toLocaleString()}</td>
                       <td>{row.total_tokens.toLocaleString()}</td>
-                      <td>{formatMicroUsd(row.cost_micro_usd)}</td>
+                      <td>
+                        {formatMicroUsd(row.cost_micro_usd)}
+                        {(row.cost_unknown_count ?? 0) > 0 && (
+                          <span className={styles.costPartial} title={t('coworker.overview.cost_partial_hint')}>
+                            {' '}· {t('coworker.overview.cost_partial', { count: row.cost_unknown_count })}
+                          </span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

@@ -44,12 +44,23 @@ export interface CoworkerEvent {
   cost_available: boolean;
   service_tier: string;
   effective_service_tier: string;
+  response_service_tier: string;
   reasoning_effort: string;
   client_ip?: string;
+  x_forwarded_for?: string;
   user_agent?: string;
   request_id: string;
+  execution_id?: string;
+  trace_id?: string;
+  event_key: string;
+  is_native_key?: boolean;
+  access_provider?: string;
   auth_index: string;
   session_id: string;
+  parent_session_id?: string;
+  node_kind?: string;
+  is_fork?: boolean;
+  is_compaction?: boolean;
   stream?: boolean;
   generate?: boolean;
   executor_type: string;
@@ -73,6 +84,9 @@ export interface CoworkerOverview {
     // Present only when the backend exposes cost honesty for the rollup;
     // absent or false cost data renders as '—', never $0.
     cost_available?: boolean;
+    // Coverage counters: rows without available cost are NOT zero cost.
+    cost_covered?: number;
+    cost_unknown_count?: number;
     failed: number;
   };
   sync: SyncFreshness;
@@ -162,6 +176,10 @@ export interface CoworkerAnalysisRow {
   requests: number;
   total_tokens: number;
   cost_micro_usd: number;
+  // Coverage counters: rows without available cost are NOT zero cost —
+  // cost_unknown_count above zero means the cost total is partial.
+  cost_covered?: number;
+  cost_unknown_count?: number;
 }
 
 async function coworkerFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
