@@ -32,6 +32,16 @@ func (r *SyncRunner) SetPairsProvider(provider func(ctx context.Context) ([]cowo
 	r.pairsProvider = provider
 }
 
+// RefreshNow performs one synchronous refresh before the background loop
+// starts. This is what makes insertion-time pricing honest on a cold install:
+// cost is computed once at insert and never rewritten, so backfill that ran
+// before the first snapshot arrived would leave every historical event
+// permanently unpriced. Deployment order already guarantees credit-manager is
+// live before Keeper starts, so this is a warm-up, not a dependency.
+func (r *SyncRunner) RefreshNow(ctx context.Context) error {
+	return r.refreshOnce(ctx)
+}
+
 func (r *SyncRunner) Run(ctx context.Context) error {
 	if r.client == nil || r.store == nil {
 		return nil
@@ -48,13 +58,13 @@ func (r *SyncRunner) Run(ctx context.Context) error {
 	}
 }
 
-func (r *SyncRunner) refreshOnce(ctx context.Context) {
+func (r *SyncRunner) refreshOnce(ctx context.Context) error {
 	var pairs []coworkerupstream.EffectivePair
 	if r.pairsProvider != nil {
 		resolved, err := r.pairsProvider(ctx)
 		if err != nil {
 			logrus.WithError(err).Warn("coworker pricing pair resolution failed; retaining previous snapshot")
-			return
+			return err
 		}
 		pairs = resolved
 	}
@@ -63,14 +73,16 @@ func (r *SyncRunner) refreshOnce(ctx context.Context) {
 		// Any upstream error or partial response keeps the last complete
 		// snapshot; no partial degradation state is ever constructed.
 		logrus.WithError(err).Warn("effective pricing refresh failed; retaining previous snapshot")
-		return
+		return err
 	}
 	itemsJSON, err := json.Marshal(response.Items)
 	if err != nil {
 		logrus.WithError(err).Warn("effective pricing items failed to encode; retaining previous snapshot")
-		return
+		return err
 	}
 	if err := r.store.Replace(response.Revision, itemsJSON, time.Now()); err != nil {
 		logrus.WithError(err).Error("pricing snapshot replace failed")
+		return err
 	}
+	return nil
 }

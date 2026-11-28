@@ -38,6 +38,11 @@ type ConnectedAccountsCache struct {
 	complete   bool
 	fetchedAt  time.Time
 	staleAfter time.Duration
+	// 最近一次抓取尝试的结果必须可见：只展示上一份完整快照会掩盖后续
+	// 失败，运维看到的“新鲜但旧”的数据实际上是上游已经不可用的状态。
+	lastAttemptAt       time.Time
+	lastAttemptComplete bool
+	attempted           bool
 }
 
 // NewConnectedAccountsCache 应用15分钟默认过期阈值；spec 要求阈值可配置，
@@ -50,24 +55,52 @@ func NewConnectedAccountsCache(staleAfter time.Duration) *ConnectedAccountsCache
 }
 
 func (c *ConnectedAccountsCache) replaceIfComplete(page coworkerupstream.ConnectedAccountsPage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attempted = true
+	c.lastAttemptAt = time.Now()
+	c.lastAttemptComplete = !page.Incomplete
 	if page.Incomplete {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	copy := page
 	c.snapshot = &copy
 	c.complete = true
 	c.fetchedAt = page.FetchedAt
 }
 
-func (c *ConnectedAccountsCache) current() (*coworkerupstream.ConnectedAccountsPage, bool) {
+// recordFailedAttempt marks a fetch that never produced a page at all; the
+// failure must be as visible as an incomplete one.
+func (c *ConnectedAccountsCache) recordFailedAttempt() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attempted = true
+	c.lastAttemptAt = time.Now()
+	c.lastAttemptComplete = false
+}
+
+type connectedAccountsState struct {
+	snapshot            *coworkerupstream.ConnectedAccountsPage
+	stale               bool
+	attempted           bool
+	lastAttemptAt       time.Time
+	lastAttemptComplete bool
+}
+
+func (c *ConnectedAccountsCache) current() connectedAccountsState {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.snapshot == nil {
-		return nil, false
+	state := connectedAccountsState{
+		attempted:           c.attempted,
+		lastAttemptAt:       c.lastAttemptAt,
+		lastAttemptComplete: c.lastAttemptComplete,
 	}
-	return c.snapshot, time.Since(c.fetchedAt) > c.staleAfter
+	if c.snapshot == nil {
+		return state
+	}
+	state.snapshot = c.snapshot
+	state.stale = time.Since(c.fetchedAt) > c.staleAfter
+	return state
 }
 
 // coworkerConnectedAccounts serves the pseudonymized snapshot. Stale state
@@ -76,20 +109,27 @@ func (c *ConnectedAccountsCache) current() (*coworkerupstream.ConnectedAccountsP
 // (ref: DL-007)
 func coworkerConnectedAccounts(cache *ConnectedAccountsCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		snapshot, stale := cache.current()
-		if snapshot == nil {
+		state := cache.current()
+		refresh := gin.H{"attempted": state.attempted}
+		if state.attempted {
+			refresh["last_attempt_at"] = state.lastAttemptAt
+			refresh["last_attempt_complete"] = state.lastAttemptComplete
+		}
+		if state.snapshot == nil {
 			c.JSON(http.StatusOK, gin.H{
 				"items": []any{}, "incomplete": true, "stale": true,
 				"message": "no complete snapshot available yet",
+				"refresh": refresh,
 			})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"items":      snapshot.Items,
-			"total":      snapshot.Total,
-			"incomplete": snapshot.Incomplete,
-			"stale":      stale,
-			"fetched_at": snapshot.FetchedAt,
+			"items":      state.snapshot.Items,
+			"total":      state.snapshot.Total,
+			"incomplete": state.snapshot.Incomplete,
+			"stale":      state.stale,
+			"fetched_at": state.snapshot.FetchedAt,
+			"refresh":    refresh,
 		})
 	}
 }
@@ -118,6 +158,7 @@ func registerCoworkerQuotaRoutes(router gin.IRoutes, providers *CoworkerProvider
 func refreshConnectedAccountsOnce(ctx context.Context, upstream *coworkerupstream.Client, cache *ConnectedAccountsCache, pageSize, maxPages, maxAccounts int) error {
 	page, err := upstream.FetchAuthQuotas(ctx, pageSize, maxPages, maxAccounts)
 	if err != nil {
+		cache.recordFailedAttempt()
 		return err
 	}
 	cache.replaceIfComplete(page)

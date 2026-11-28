@@ -16,10 +16,11 @@ import (
 // (ref: DL-005)
 func registerPricingRoutes(router gin.IRoutes, pricingProvider service.PricingProvider, upstream PricingWriteProxy) {
 	if upstream == nil {
-		// 没有 upstream 时定价写路由不注册；读模型仍可用，写入显式 503 而不是本地落库。
-		router.POST("/pricing/*any", rejectLocalPricingWrite)
-		router.PUT("/pricing/*any", rejectLocalPricingWrite)
-		router.DELETE("/pricing/*any", rejectLocalPricingWrite)
+		// incumbent 安装沿用既有本地定价权威路由：模型配置、同步契约与重算
+		// 全部保持原注册行为，coworker 功能不得回归 incumbent 管理面板。
+		registerCompletePricingRoutes(router, pricingProvider)
+		registerPricingSyncContractRoutes(router, pricingProvider)
+		registerPricingRecalculationRoutes(router, pricingProvider)
 		return
 	}
 	router.POST("/pricing/rules", proxyPricingWrite(upstream, "credit-manager/pricing"))

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,16 +34,23 @@ func coworkerOwnerFilter(c *gin.Context) (string, bool) {
 
 // coworkerEventView carries every structured field of the user's own event;
 // raw request/response bodies do not exist in the keeper database and
-// request-log routes stay 404 for coworkers regardless.
+// request-log routes stay 404 for coworkers regardless. Absent source values
+// stay absent (null/omitted) — the view never fabricates. cost_micro_usd is
+// exposed only when cost_available is true, so the UI can distinguish unknown
+// cost from a true zero.
 // (ref: DL-008)
 type coworkerEventView struct {
 	ID                   int64     `json:"id"`
 	Timestamp            time.Time `json:"timestamp"`
+	EventKey             string    `json:"event_key"`
 	Model                string    `json:"model"`
 	ModelAlias           *string   `json:"model_alias,omitempty"`
 	ResponseModel        string    `json:"response_model"`
 	Provider             string    `json:"provider"`
 	Endpoint             string    `json:"endpoint"`
+	Source               string    `json:"source"`
+	IsNativeKey          *bool     `json:"is_native_key,omitempty"`
+	AccessProvider       *string   `json:"access_provider,omitempty"`
 	Failed               bool      `json:"failed"`
 	StatusCode           *int      `json:"status_code,omitempty"`
 	LatencyMS            int64     `json:"latency_ms"`
@@ -58,12 +66,20 @@ type coworkerEventView struct {
 	CostAvailable        bool      `json:"cost_available"`
 	ServiceTier          string    `json:"service_tier"`
 	EffectiveServiceTier string    `json:"effective_service_tier"`
+	ResponseServiceTier  string    `json:"response_service_tier"`
 	ReasoningEffort      string    `json:"reasoning_effort"`
 	ClientIP             *string   `json:"client_ip,omitempty"`
+	XForwardedFor        *string   `json:"x_forwarded_for,omitempty"`
 	UserAgent            *string   `json:"user_agent,omitempty"`
 	RequestID            string    `json:"request_id"`
+	ExecutionID          *string   `json:"execution_id,omitempty"`
+	TraceID              *string   `json:"trace_id,omitempty"`
 	AuthIndex            string    `json:"auth_index"`
 	SessionID            string    `json:"session_id"`
+	ParentSessionID      *string   `json:"parent_session_id,omitempty"`
+	NodeKind             *string   `json:"node_kind,omitempty"`
+	IsFork               *bool     `json:"is_fork,omitempty"`
+	IsCompaction         *bool     `json:"is_compaction,omitempty"`
 	Stream               *bool     `json:"stream,omitempty"`
 	Generate             *bool     `json:"generate,omitempty"`
 	ExecutorType         string    `json:"executor_type"`
@@ -71,20 +87,40 @@ type coworkerEventView struct {
 
 func coworkerEventToView(event entities.UsageEvent) coworkerEventView {
 	view := coworkerEventView{
-		ID: event.ID, Timestamp: event.Timestamp, Model: event.Model, ModelAlias: event.ModelAlias,
-		ResponseModel: event.ResponseModel, Provider: event.Provider, Endpoint: event.Endpoint,
+		ID: event.ID, Timestamp: event.Timestamp, EventKey: event.EventKey, Model: event.Model, ModelAlias: event.ModelAlias,
+		ResponseModel: event.ResponseModel, Provider: event.Provider, Endpoint: event.Endpoint, Source: event.Source,
+		IsNativeKey: event.IsNativeKey, AccessProvider: event.AccessProvider,
 		Failed: event.Failed, StatusCode: event.StatusCode, LatencyMS: event.LatencyMS, TTFTMS: event.TTFTMS,
 		InputTokens: event.InputTokens, OutputTokens: event.OutputTokens, ReasoningTokens: event.ReasoningTokens,
 		CachedTokens: event.CachedTokens, CacheReadTokens: event.CacheReadTokens, CacheCreationTokens: event.CacheCreationTokens,
-		TotalTokens: event.TotalTokens, CostMicroUSD: event.CostMicroUSD,
-		ServiceTier: event.ServiceTier, EffectiveServiceTier: event.EffectiveServiceTier, ReasoningEffort: event.ReasoningEffort,
-		ClientIP: event.ClientIP, UserAgent: event.UserAgent, RequestID: event.RequestID, AuthIndex: event.AuthIndex,
-		SessionID: event.SessionID, Stream: event.Stream, Generate: event.Generate, ExecutorType: event.ExecutorType,
+		TotalTokens: event.TotalTokens,
+		ServiceTier: event.ServiceTier, EffectiveServiceTier: event.EffectiveServiceTier, ResponseServiceTier: event.ResponseServiceTier,
+		ReasoningEffort: event.ReasoningEffort,
+		ClientIP: event.ClientIP, XForwardedFor: event.XForwardedFor, UserAgent: event.UserAgent,
+		RequestID: event.RequestID, ExecutionID: event.ExecutionID, TraceID: event.TraceID, AuthIndex: event.AuthIndex,
+		SessionID: event.SessionID, ParentSessionID: event.ParentSessionID, NodeKind: event.NodeKind,
+		IsFork: event.IsFork, IsCompaction: event.IsCompaction,
+		Stream: event.Stream, Generate: event.Generate, ExecutorType: event.ExecutorType,
 	}
 	if event.CostAvailable != nil {
 		view.CostAvailable = *event.CostAvailable
 	}
+	// cost_available=false 表示诚实的未知费用：金额必须缺席，绝不能把
+	// unknown 渲染成真实零费用。
+	if view.CostAvailable {
+		view.CostMicroUSD = event.CostMicroUSD
+	}
 	return view
+}
+
+// coworkerEventsScope unions the hot table with the archive so rows moved out
+// by retention maintenance never vanish from coworker views. Both tables share
+// the same storage columns; ownership filtering applies outside the union, so
+// it covers both lanes identically.
+func coworkerEventsScope(db *gorm.DB) *gorm.DB {
+	columns := entities.UsageEventStorageColumns
+	union := fmt.Sprintf("(SELECT %s FROM usage_events UNION ALL SELECT %s FROM usage_events_archive) AS usage_events", columns, columns)
+	return db.Table(union)
 }
 
 // coworkerSyncFreshness embeds real last_success_at plus stale state in every
@@ -120,7 +156,7 @@ func coworkerListEvents(db *gorm.DB, stateStore *coworkersync.SyncStateStore, st
 			return
 		}
 		page, pageSize := coworkerPagination(c, 50, 200)
-		query := db.Model(&entities.UsageEvent{}).Where("api_group_key = ?", ownerKey)
+		query := coworkerEventsScope(db).Where("api_group_key = ?", ownerKey)
 		if since := strings.TrimSpace(c.Query("since")); since != "" {
 			if parsed, err := time.Parse(time.RFC3339, since); err == nil {
 				query = query.Where("timestamp >= ?", parsed)
@@ -167,7 +203,7 @@ func coworkerOverview(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 			Failed       int64 `json:"failed"`
 		}
 		var summary rollup
-		err := db.Model(&entities.UsageEvent{}).
+		err := coworkerEventsScope(db).
 			Select(`COUNT(*) AS requests,
 				COALESCE(SUM(input_tokens),0) AS input_tokens,
 				COALESCE(SUM(output_tokens),0) AS output_tokens,
@@ -195,7 +231,7 @@ func coworkerRealtime(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 			return
 		}
 		var events []entities.UsageEvent
-		if err := db.Where("api_group_key = ?", ownerKey).
+		if err := coworkerEventsScope(db).Where("api_group_key = ?", ownerKey).
 			Order("timestamp desc, id desc").Limit(50).Find(&events).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "realtime unavailable"})
 			return
@@ -212,6 +248,9 @@ func coworkerRealtime(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 }
 
 // coworkerAnalysis groups owner events by model and day for the analysis tab.
+// The day bucket comes from the stored timestamp prefix: both storage families
+// ("2006-01-02 15:04:05..." and RFC3339) carry the calendar date in the first
+// ten characters, so substr never misparses mixed-format rows.
 func coworkerAnalysis(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ownerKey, ok := coworkerOwnerFilter(c)
@@ -219,22 +258,23 @@ func coworkerAnalysis(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "ownership unresolved"})
 			return
 		}
-		type modelRow struct {
+		type modelDayRow struct {
 			Model        string `json:"model"`
+			Day          string `json:"day"`
 			Requests     int64  `json:"requests"`
 			TotalTokens  int64  `json:"total_tokens"`
 			CostMicroUSD int64  `json:"cost_micro_usd"`
 		}
-		var byModel []modelRow
-		if err := db.Model(&entities.UsageEvent{}).
-			Select(`model, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens, COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd`).
+		var byModelDay []modelDayRow
+		if err := coworkerEventsScope(db).
+			Select(`model, substr(timestamp, 1, 10) AS day, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens, COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd`).
 			Where("api_group_key = ?", ownerKey).
-			Group("model").Order("total_tokens desc").Scan(&byModel).Error; err != nil {
+			Group("model, substr(timestamp, 1, 10)").Order("day desc, total_tokens desc").Scan(&byModelDay).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "analysis unavailable"})
 			return
 		}
 		payload := coworkerFreshnessPayload(stateStore, staleAfter)
-		payload["by_model"] = byModel
+		payload["by_model"] = byModelDay
 		c.JSON(http.StatusOK, payload)
 	}
 }

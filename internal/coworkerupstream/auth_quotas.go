@@ -47,32 +47,94 @@ type ConnectedAccountsPage struct {
 	FetchedAt  time.Time
 }
 
-// authQuotasResponse is the strict upstream decode shape. Fields needed for
-// pseudonymization are read here but never re-exported.
+// authQuotasWindow mirrors the upstream window contract exactly. Most fields
+// are decode-only audit surface: strict decoding must fail when upstream adds
+// something nobody reviewed, but pool-local usage detail and predictions are
+// never copied out of the adapter — only the viewer-safe subset crosses.
+type authQuotasWindow struct {
+	ID                         string     `json:"id"`
+	Label                      string     `json:"label"`
+	Scope                      string     `json:"scope"`
+	ScopeID                    string     `json:"scope_id,omitempty"`
+	Mode                       string     `json:"mode"`
+	Unit                       string     `json:"unit"`
+	Currency                   string     `json:"currency,omitempty"`
+	Used                       *float64   `json:"used,omitempty"`
+	Remaining                  *float64   `json:"remaining,omitempty"`
+	Limit                      *float64   `json:"limit,omitempty"`
+	UsedRatio                  *float64   `json:"used_ratio,omitempty"`
+	RemainingRatio             *float64   `json:"remaining_ratio,omitempty"`
+	ResetsAt                   *time.Time `json:"resets_at,omitempty"`
+	DurationSeconds            *int64     `json:"duration_seconds,omitempty"`
+	CycleStartAt               *time.Time `json:"cycle_start_at,omitempty"`
+	CycleStartSource           string     `json:"cycle_start_source,omitempty"`
+	Partial                    bool       `json:"partial,omitempty"`
+	LocalAttributionStatus     string     `json:"local_attribution_status"`
+	LocalUsage                 *struct {
+		RequestCount          int64 `json:"request_count"`
+		InputTokens           int64 `json:"input_tokens"`
+		OutputTokens          int64 `json:"output_tokens"`
+		ReasoningTokens       int64 `json:"reasoning_tokens"`
+		CachedTokens          int64 `json:"cached_tokens"`
+		CacheReadTokens       int64 `json:"cache_read_tokens"`
+		CacheCreationTokens   int64 `json:"cache_creation_tokens"`
+		TotalTokens           int64 `json:"total_tokens"`
+		EstimatedCostMicroUSD int64 `json:"estimated_cost_micro_usd"`
+	} `json:"local_usage,omitempty"`
+	AverageTokensPerRequest    *float64   `json:"average_tokens_per_request,omitempty"`
+	EstimatedRemainingRequests *int64     `json:"estimated_remaining_requests,omitempty"`
+	PredictionAvailable        bool       `json:"prediction_available"`
+	BaselineUsed               *float64   `json:"baseline_used,omitempty"`
+	ObservedUsed               *float64   `json:"observed_used,omitempty"`
+	ScheduledResetAt           *time.Time `json:"scheduled_resets_at,omitempty"`
+	EndReason                  string     `json:"end_reason,omitempty"`
+	Approximate                bool       `json:"approximate,omitempty"`
+}
+
+// authQuotasItem is one upstream account row. display_name, error detail,
+// warmup and concurrency internals exist here only so strict decoding accepts
+// the real contract; they never leave the adapter boundary.
+type authQuotasItem struct {
+	AuthID                string     `json:"auth_id"`
+	AuthIndex             string     `json:"auth_index"`
+	Provider              string     `json:"provider"`
+	DisplayName           string     `json:"display_name"`
+	Status                string     `json:"status"`
+	Plan                  string     `json:"plan,omitempty"`
+	LastAttemptAt         *time.Time `json:"last_attempt_at,omitempty"`
+	LastSuccessAt         *time.Time `json:"last_success_at,omitempty"`
+	LastErrorAt           *time.Time `json:"last_error_at,omitempty"`
+	Error                 string     `json:"error,omitempty"`
+	ResetCredits          *float64   `json:"reset_credits,omitempty"`
+	MaxConcurrentRequests int64      `json:"max_concurrent_requests"`
+	ActiveRequests        int64      `json:"active_requests"`
+	Warmup                *struct {
+		ID             string     `json:"id"`
+		Provider       string     `json:"provider"`
+		AuthID         string     `json:"auth_id"`
+		AuthIndex      string     `json:"auth_index"`
+		Model          string     `json:"model"`
+		ScheduleKey    string     `json:"schedule_key"`
+		Status         string     `json:"status"`
+		StartedAt      time.Time  `json:"started_at"`
+		CompletedAt    *time.Time `json:"completed_at,omitempty"`
+		InputTokens    int64      `json:"input_tokens"`
+		OutputTokens   int64      `json:"output_tokens"`
+		WindowObserved bool       `json:"window_observed"`
+		ErrorCode      string     `json:"error_code,omitempty"`
+	} `json:"warmup,omitempty"`
+	Windows []authQuotasWindow `json:"windows"`
+}
+
+// authQuotasResponse is the strict upstream decode shape, mirroring the real
+// credit-manager contract including the providers list.
 type authQuotasResponse struct {
-	Items []struct {
-		AuthID        string     `json:"auth_id"`
-		AuthIndex     string     `json:"auth_index"`
-		Provider      string     `json:"provider"`
-		Status        string     `json:"status"`
-		Plan          string     `json:"plan,omitempty"`
-		LastSuccessAt *time.Time `json:"last_success_at,omitempty"`
-		Windows       []struct {
-			ID        string     `json:"id"`
-			Label     string     `json:"label"`
-			Unit      string     `json:"unit"`
-			Used      *float64   `json:"used,omitempty"`
-			Remaining *float64   `json:"remaining,omitempty"`
-			Limit     *float64   `json:"limit,omitempty"`
-			UsedRatio *float64   `json:"used_ratio,omitempty"`
-			ResetsAt  *time.Time `json:"resets_at,omitempty"`
-			Partial   bool       `json:"partial,omitempty"`
-		} `json:"windows"`
-	} `json:"items"`
-	Page       int `json:"page"`
-	PageSize   int `json:"page_size"`
-	Total      int `json:"total"`
-	TotalPages int `json:"total_pages"`
+	Items      []authQuotasItem `json:"items"`
+	Page       int              `json:"page"`
+	PageSize   int              `json:"page_size"`
+	Total      int              `json:"total"`
+	TotalPages int              `json:"total_pages"`
+	Providers  []string         `json:"providers"`
 }
 
 // FetchAuthQuotas walks pages with the admin key and NO q parameter — user
@@ -133,25 +195,7 @@ func (c *Client) FetchAuthQuotas(ctx context.Context, pageSize, maxPages, maxAcc
 // pseudonymize derives a stable pseudonym from the upstream identity without
 // exposing any part of it; the hash is not reversible and carries no index,
 // name, email, or path information.
-func pseudonymize(item struct {
-	AuthID        string     `json:"auth_id"`
-	AuthIndex     string     `json:"auth_index"`
-	Provider      string     `json:"provider"`
-	Status        string     `json:"status"`
-	Plan          string     `json:"plan,omitempty"`
-	LastSuccessAt *time.Time `json:"last_success_at,omitempty"`
-	Windows       []struct {
-		ID        string     `json:"id"`
-		Label     string     `json:"label"`
-		Unit      string     `json:"unit"`
-		Used      *float64   `json:"used,omitempty"`
-		Remaining *float64   `json:"remaining,omitempty"`
-		Limit     *float64   `json:"limit,omitempty"`
-		UsedRatio *float64   `json:"used_ratio,omitempty"`
-		ResetsAt  *time.Time `json:"resets_at,omitempty"`
-		Partial   bool       `json:"partial,omitempty"`
-	} `json:"windows"`
-}) ConnectedAccount {
+func pseudonymize(item authQuotasItem) ConnectedAccount {
 	sum := sha256.Sum256([]byte(item.AuthID + "|" + item.AuthIndex))
 	out := ConnectedAccount{
 		Pseudonym:     "acct-" + hex.EncodeToString(sum[:])[:10],

@@ -81,10 +81,10 @@ func newCoworkerUpstreamStub() *coworkerUpstreamStub {
 			"expires_at": null
 		},
 		"overview": {},
-		"model_token_usage": {},
+		"model_token_usage": [],
 		"by_model": {},
 		"daily_trend": {},
-		"usage_summary": {},
+		"usage_summary": {"request_count": 1, "input_tokens": 10, "output_tokens": 5, "reasoning_tokens": 0, "cached_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0, "total_tokens": 15, "cost_micro_usd": 42},
 		"recent_usage": [],
 		"recent_pagination": {"page": 1, "page_size": 1, "total": 0, "total_pages": 0}
 	}`
@@ -211,7 +211,7 @@ func newCoworkerHarness(t *testing.T, stub *coworkerUpstreamStub, staleAfter tim
 			t.Errorf("close coworker db: %v", err)
 		}
 	})
-	if err := db.AutoMigrate(&entities.UsageEvent{}, &entities.CoworkerSyncState{}); err != nil {
+	if err := db.AutoMigrate(&entities.UsageEvent{}, &entities.UsageEventArchive{}, &entities.CoworkerSyncState{}); err != nil {
 		t.Fatalf("migrate coworker db: %v", err)
 	}
 	server := stub.server(t)
@@ -653,5 +653,128 @@ func TestCoworkerUpstreamFailureKeepsCompleteSnapshot(t *testing.T) {
 	}
 	if strings.Contains(stale.Body.String(), "upstream failure detail must never surface") {
 		t.Fatal("raw upstream error detail must never reach the coworker response")
+	}
+}
+
+// Archived events live in usage_events_archive after maintenance rotation but
+// must remain visible to their owner: the coworker reads union both lanes and
+// enforce api_group_key ownership on the union, not just the hot table.
+func TestCoworkerArchivedEventsRemainVisibleAndOwned(t *testing.T) {
+	stub := newCoworkerUpstreamStub()
+	h := newCoworkerHarness(t, stub, 15*time.Minute)
+	h.seedSyncSuccess(t)
+	owner := coworkerOwnerGroupKey("kid1")
+	other := coworkerOwnerGroupKey("kid2")
+	h.seedEvent(t, 1, owner, "m-hot", 100, 50)
+	h.seedEvent(t, 2, owner, "m-archived-marker", 200, 60)
+	h.seedEvent(t, 3, other, "other-archived-marker", 9, 9)
+
+	// Rotate event 2 (owner) and event 3 (other) into the archive lane.
+	for _, id := range []int64{2, 3} {
+		if err := h.db.Exec(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = ?`, id).Error; err != nil {
+			t.Fatalf("archive event %d: %v", id, err)
+		}
+		if err := h.db.Exec(`DELETE FROM usage_events WHERE id = ?`, id).Error; err != nil {
+			t.Fatalf("delete hot event %d: %v", id, err)
+		}
+	}
+
+	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+
+	events := coworkerGet(t, h.router, "/api/v1/coworker/events", cookie)
+	if events.Code != http.StatusOK {
+		t.Fatalf("events status %d: %s", events.Code, events.Body.String())
+	}
+	body := events.Body.String()
+	if strings.Contains(body, "other-archived-marker") {
+		t.Fatal("archived other-user rows must not leak through the union")
+	}
+	if !strings.Contains(body, "m-archived-marker") {
+		t.Fatal("owner archived event must remain visible")
+	}
+	if !strings.Contains(body, "m-hot") {
+		t.Fatal("owner hot event must remain visible")
+	}
+	if total := decodeBody(t, events)["total"].(float64); total != 2 {
+		t.Fatalf("events total = %v, want 2 (owner hot + owner archived)", total)
+	}
+
+	overview := coworkerGet(t, h.router, "/api/v1/coworker/overview", cookie)
+	if overview.Code != http.StatusOK {
+		t.Fatalf("overview status %d: %s", overview.Code, overview.Body.String())
+	}
+	if requests := decodeBody(t, overview)["summary"].(map[string]any)["requests"].(float64); requests != 2 {
+		t.Fatalf("overview requests = %v, want 2 (both lanes)", requests)
+	}
+
+	realtime := coworkerGet(t, h.router, "/api/v1/coworker/realtime", cookie)
+	if !strings.Contains(realtime.Body.String(), "m-archived-marker") {
+		t.Fatal("realtime feed must include archived owner events")
+	}
+
+	analysis := coworkerGet(t, h.router, "/api/v1/coworker/analysis", cookie)
+	analysisBody := analysis.Body.String()
+	if !strings.Contains(analysisBody, "m-archived-marker") {
+		t.Fatal("analysis must include archived owner events")
+	}
+	if strings.Contains(analysisBody, "other-archived-marker") {
+		t.Fatal("analysis leaks archived other-user rows")
+	}
+}
+
+// The analysis view aggregates per model AND day; every row carries the day it
+// was grouped by so the UI can render a per-day table.
+func TestCoworkerAnalysisGroupsByModelAndDay(t *testing.T) {
+	stub := newCoworkerUpstreamStub()
+	h := newCoworkerHarness(t, stub, 15*time.Minute)
+	h.seedSyncSuccess(t)
+	owner := coworkerOwnerGroupKey("kid1")
+	// Same model on two distinct days plus another model: expect three rows,
+	// each carrying day, and per-day token sums.
+	days := []time.Time{
+		time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
+		time.Date(2026, 11, 28, 8, 0, 0, 0, time.UTC),
+		time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC),
+	}
+	for index, day := range days {
+		event := entities.UsageEvent{
+			ID: int64(index + 1), Timestamp: day, APIGroupKey: owner,
+			Model: "m-day", ResponseModel: "m-day", Provider: "anthropic",
+			Endpoint: "/v1/messages", AuthType: "api_key",
+			RequestID: fmt.Sprintf("req-day-%d", index), SessionID: "s", AuthIndex: "i",
+			InputTokens: 10, OutputTokens: 5, TotalTokens: 15,
+		}
+		if index == 2 {
+			event.Model = "m-second"
+			event.ResponseModel = "m-second"
+		}
+		if err := h.db.Create(&event).Error; err != nil {
+			t.Fatalf("seed day event: %v", err)
+		}
+	}
+	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+
+	analysis := coworkerGet(t, h.router, "/api/v1/coworker/analysis", cookie)
+	if analysis.Code != http.StatusOK {
+		t.Fatalf("analysis status %d: %s", analysis.Code, analysis.Body.String())
+	}
+	rows, ok := decodeBody(t, analysis)["by_model"].([]any)
+	if !ok {
+		t.Fatal("analysis response must carry by_model rows")
+	}
+	if len(rows) != 3 {
+		t.Fatalf("analysis rows = %d, want 3 (model m-day spans two days + m-second)", len(rows))
+	}
+	seen := map[string]bool{}
+	for _, raw := range rows {
+		row := raw.(map[string]any)
+		day, _ := row["day"].(string)
+		if day == "" {
+			t.Fatalf("analysis row missing day: %v", row)
+		}
+		seen[row["model"].(string)+"|"+day] = true
+	}
+	if !seen["m-day|2026-11-27"] || !seen["m-day|2026-11-28"] || !seen["m-second|2026-11-28"] {
+		t.Fatalf("unexpected model/day grouping: %v", seen)
 	}
 }

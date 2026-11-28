@@ -155,7 +155,7 @@ func (h *authHandler) coworkerLogin(c *gin.Context) {
 
 	// Match incumbent cookie transport: HTTPS marks the cookie Secure, while
 	// SameSite=Strict continues to prevent cross-site sends on plain HTTP.
-	cookie := sessionCookie(h.config.BasePath, sessionCookieKindStandard)
+	cookie := sessionCookie(h.config.BasePath, sessionCookieKindStandard, h.config.standardCookieName())
 	cookie.Secure = c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https"
 	cookie.SameSite = http.SameSiteStrictMode
 	cookie.HttpOnly = true
@@ -172,7 +172,7 @@ func (h *authHandler) coworkerLogin(c *gin.Context) {
 // upstream revocation proof matters more than serving stale authorization.
 func (h *authHandler) coworkerMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		token := resolveCoworkerSessionToken(c)
+		token := resolveCoworkerSessionToken(c, h.config.standardCookieName())
 		session, ok := h.sessions.Get(token)
 		if !ok || session.Role != auth.RoleCoworker {
 			// Invalid or empty roles never elevate; coworker paths require the
@@ -212,7 +212,7 @@ func (h *authHandler) coworkerMiddleware() gin.HandlerFunc {
 	}
 }
 
-func resolveCoworkerSessionToken(c *gin.Context) string {
-	resolved := resolveSessionToken(c)
+func resolveCoworkerSessionToken(c *gin.Context, stdName string) string {
+	resolved := resolveSessionToken(c, stdName)
 	return resolved.Token
 }

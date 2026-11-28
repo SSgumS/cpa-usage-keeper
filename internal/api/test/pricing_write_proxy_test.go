@@ -187,16 +187,17 @@ func TestPricingWriteUpstreamOutageYieldsBadGateway(t *testing.T) {
 	}
 }
 
-// Local-only saves are impossible: without a credit-manager upstream every
-// pricing write path — including the legacy local model configuration — is an
-// explicit 503 rather than a silent local divergence.
-func TestPricingWriteRejectedWithoutUpstream(t *testing.T) {
+// Without a credit-manager upstream the router is an incumbent install: local
+// pricing writes are served by the local pricing authority and must NOT be
+// rejected. Rejecting them was the coworker regression that silently killed
+// every incumbent admin pricing write.
+func TestPricingWritesServedLocallyWithoutUpstream(t *testing.T) {
 	router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "")
 
 	for _, target := range []string{"/api/v1/pricing/rules", "/api/v1/pricing/models", "/api/v1/pricing/sync/apply"} {
 		response := postPricingWrite(router, target, `{}`)
-		if response.Code != http.StatusServiceUnavailable {
-			t.Fatalf("POST %s without upstream must be 503, got %d", target, response.Code)
+		if response.Code == http.StatusServiceUnavailable {
+			t.Fatalf("POST %s without upstream must not be rejected as upstream-only, got 503", target)
 		}
 	}
 
@@ -205,8 +206,8 @@ func TestPricingWriteRejectedWithoutUpstream(t *testing.T) {
 		request.Header.Set(requestIntentHeaderName, requestIntentHeaderValueFetch)
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, request)
-		if response.Code != http.StatusServiceUnavailable {
-			t.Fatalf("%s /pricing/models without upstream must be 503, got %d", method, response.Code)
+		if response.Code == http.StatusServiceUnavailable {
+			t.Fatalf("%s /pricing/models without upstream must not be rejected as upstream-only, got 503", method)
 		}
 	}
 }

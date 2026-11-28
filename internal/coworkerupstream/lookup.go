@@ -58,6 +58,11 @@ func (c *Client) RevalidateKey(ctx context.Context, userKey string) (KeyValidati
 		if err := decodeAllowlist(payload, &probe); err != nil {
 			return KeyValidation{}, fmt.Errorf("revalidation probe shape drifted: %w", err)
 		}
+		// 空对象 {} 也能通过严格解码得到零值结构，但那不是真实探针信封：
+		// 上游 recent_only 响应永远携带分页回显，缺失即视为契约变化，绝不续期。
+		if probe.RecentPagination.PageSize != 1 || probe.RecentPagination.Page < 1 {
+			return KeyValidation{}, fmt.Errorf("revalidation probe envelope missing pagination echo")
+		}
 		return KeyValidation{Valid: true}, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return KeyValidation{Valid: false}, nil
@@ -83,7 +88,40 @@ type PersonalQuota struct {
 	ModelTokenLimits      any        `json:"model_token_limits"`
 	UnmatchedModelsMode   string     `json:"unmatched_models_mode"`
 	ExpiresAt             *time.Time `json:"expires_at"`
-	FetchedAt             time.Time  `json:"fetched_at"`
+	// UsageSummary 与 ModelTokenUsage 是 keys 自身用量的事实区：spec 要求
+	// 个人额度视图覆盖周期消耗与分模型 token 用量，它们来自同一 key 的
+	// lookup/data 自服务响应，绝不携带任何池或他人信息。
+	UsageSummary     *PersonalUsageSummary      `json:"usage_summary,omitempty"`
+	ModelTokenUsage  []PersonalModelTokenUsage  `json:"model_token_usage,omitempty"`
+	FetchedAt        time.Time                  `json:"fetched_at"`
+}
+
+// PersonalUsageSummary mirrors lookupUsageSummaryView exactly: the caller-key
+// usage totals for the active filter window.
+type PersonalUsageSummary struct {
+	RequestCount        int64 `json:"request_count"`
+	InputTokens         int64 `json:"input_tokens"`
+	OutputTokens        int64 `json:"output_tokens"`
+	ReasoningTokens     int64 `json:"reasoning_tokens"`
+	CachedTokens        int64 `json:"cached_tokens"`
+	CacheReadTokens     int64 `json:"cache_read_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_tokens"`
+	TotalTokens         int64 `json:"total_tokens"`
+	CostMicroUSD        int64 `json:"cost_micro_usd"`
+}
+
+// PersonalModelTokenUsage mirrors one modelTokenUsageViews row: per-model
+// configured limits (shape preserved as upstream emits) plus consumed tokens.
+type PersonalModelTokenUsage struct {
+	Model       string `json:"model"`
+	Total       any    `json:"total"`
+	Daily       any    `json:"daily"`
+	Weekly      any    `json:"weekly"`
+	Monthly     any    `json:"monthly"`
+	TotalUsed   int64  `json:"total_used"`
+	DailyUsed   int64  `json:"daily_used"`
+	WeeklyUsed  int64  `json:"weekly_used"`
+	MonthlyUsed int64  `json:"monthly_used"`
 }
 
 // personalQuotaAllowlist mirrors exactly the lookup/data key section the spec
@@ -111,13 +149,16 @@ type personalQuotaAllowlist struct {
 		UnmatchedModelsMode   string     `json:"unmatched_models_mode"`
 		ExpiresAt             *time.Time `json:"expires_at"`
 	} `json:"key"`
-	Overview         json.RawMessage `json:"overview"`
-	ModelTokenUsage  json.RawMessage `json:"model_token_usage"`
-	ByModel          json.RawMessage `json:"by_model"`
-	DailyTrend       json.RawMessage `json:"daily_trend"`
-	UsageSummary     json.RawMessage `json:"usage_summary"`
-	RecentUsage      json.RawMessage `json:"recent_usage"`
-	RecentPagination json.RawMessage `json:"recent_pagination"`
+	Overview    json.RawMessage `json:"overview"`
+	// ModelTokenUsage 与 UsageSummary 必须按真实契约解码而不是 RawMessage：
+	// RawMessage 只验证"是合法 JSON"，字段拼错也不会失败，契约漂移就会静默
+	// 变成空视图。它们是 owner 自身的用量事实，允许越过边界。
+	ModelTokenUsage  []PersonalModelTokenUsage `json:"model_token_usage"`
+	ByModel          json.RawMessage           `json:"by_model"`
+	DailyTrend       json.RawMessage           `json:"daily_trend"`
+	UsageSummary     *PersonalUsageSummary     `json:"usage_summary"`
+	RecentUsage      json.RawMessage           `json:"recent_usage"`
+	RecentPagination json.RawMessage           `json:"recent_pagination"`
 }
 
 // FetchPersonalQuota reads lookup/data with the session's user key and
@@ -150,6 +191,8 @@ func (c *Client) FetchPersonalQuota(ctx context.Context, userKey string) (*Perso
 		ModelTokenLimits:      decoded.Key.ModelTokenLimits,
 		UnmatchedModelsMode:   decoded.Key.UnmatchedModelsMode,
 		ExpiresAt:             decoded.Key.ExpiresAt,
+		UsageSummary:          decoded.UsageSummary,
+		ModelTokenUsage:       decoded.ModelTokenUsage,
 		FetchedAt:             time.Now().UTC(),
 	}, nil
 }

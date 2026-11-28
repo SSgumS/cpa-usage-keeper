@@ -118,7 +118,7 @@ func (h *authHandler) oidcCallback(c *gin.Context) {
 	// 回调可能换出口 IP，成功后只重置最初发起者的失败计数。
 	h.loginAttempts.Reset(result.SourceKey)
 	// 回调公开协议是已校验的静态配置，不因内部 HTTP 或 IdP 的协议改变 Cookie。
-	cookie := sessionCookie(h.config.BasePath, sessionCookieKindStandard)
+	cookie := sessionCookie(h.config.BasePath, sessionCookieKindStandard, h.config.standardCookieName())
 	callbackURL, _ := url.Parse(h.config.OIDC.Config().RedirectURL)
 	cookie.Secure = callbackURL.Scheme == "https"
 	cookie.Value, cookie.Expires, cookie.MaxAge = token, expiresAt, int(time.Until(expiresAt).Seconds())

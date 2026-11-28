@@ -197,3 +197,103 @@ func TestDecodeAllowlistRejectsUnknownFields(t *testing.T) {
 		t.Fatal("expected invalid json to fail decode")
 	}
 }
+
+func TestRevalidateKeyRejectsEmptyObjectEnvelope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(server.Close)
+
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	if _, err := client.RevalidateKey(context.Background(), testUserKey); err == nil {
+		t.Fatal("expected empty object envelope to fail validation")
+	}
+}
+
+func TestRevalidateKeyAcceptsRealEnvelope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"recent_usage":[],"recent_pagination":{"page":1,"page_size":1,"total":0,"total_pages":0}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	validation, err := client.RevalidateKey(context.Background(), testUserKey)
+	if err != nil {
+		t.Fatalf("expected real envelope accepted, got %v", err)
+	}
+	if !validation.Valid {
+		t.Fatal("expected valid key")
+	}
+}
+
+func TestUpstreamClientDoesNotFollowRedirects(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"recent_usage":[],"recent_pagination":{"page":1,"page_size":1,"total":0,"total_pages":0}}`)
+	}))
+	t.Cleanup(target.Close)
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirector.Close)
+
+	client := NewClient(redirector.URL, testAdminKey, 5*time.Second, false)
+	if _, err := client.RevalidateKey(context.Background(), testUserKey); err == nil {
+		t.Fatal("expected redirect response to fail closed, never follow")
+	}
+}
+
+// TestFetchAuthQuotasDecodesRealCreditManagerShape replays the exact response
+// shape credit-manager serves (providers list, display_name, warmup, full
+// window contract). Synthetic fixtures previously passed while real responses
+// failed strict decoding — this fixture is the contract lock.
+func TestFetchAuthQuotasDecodesRealCreditManagerShape(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"items": [{
+				"auth_id": "auth-1", "auth_index": "0", "provider": "anthropic",
+				"display_name": "claude-main", "status": "active", "plan": "pro",
+				"last_attempt_at": "2026-11-28T10:00:00Z", "last_success_at": "2026-11-28T10:00:00Z",
+				"last_error_at": null, "error": "", "reset_credits": 10.5,
+				"max_concurrent_requests": 5, "active_requests": 1,
+				"warmup": {"id":"w1","provider":"anthropic","auth_id":"auth-1","auth_index":"0","model":"claude","schedule_key":"k","status":"done","started_at":"2026-11-28T09:00:00Z","completed_at":null,"input_tokens":1,"output_tokens":1,"window_observed":true},
+				"windows": [{
+					"id": "weekly", "label": "Weekly", "scope": "account", "mode": "hard",
+					"unit": "usd", "currency": "USD", "used": null, "remaining": null, "limit": null,
+					"used_ratio": 0.42, "remaining_ratio": 0.58, "resets_at": "2026-12-01T00:00:00Z",
+					"duration_seconds": null, "cycle_start_at": null, "cycle_start_source": "",
+					"partial": false, "local_attribution_status": "ok",
+					"local_usage": {"request_count":1,"input_tokens":2,"output_tokens":3,"reasoning_tokens":0,"cached_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0,"total_tokens":5,"estimated_cost_micro_usd":100},
+					"average_tokens_per_request": null, "estimated_remaining_requests": null,
+					"prediction_available": false, "baseline_used": null, "observed_used": null
+				}]
+			}],
+			"page": 1, "page_size": 24, "total": 1, "total_pages": 1,
+			"providers": ["anthropic"]
+		}`)
+	}))
+	t.Cleanup(server.Close)
+
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	page, err := client.FetchAuthQuotas(context.Background(), 24, 84, 2000)
+	if err != nil {
+		t.Fatalf("real-shape auth-quotas must decode: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("expected 1 account, got %d", len(page.Items))
+	}
+	item := page.Items[0]
+	if item.Provider != "anthropic" || item.Status != "active" || item.Plan != "pro" {
+		t.Fatalf("unexpected mapping: %+v", item)
+	}
+	if len(item.Windows) != 1 {
+		t.Fatalf("expected 1 window, got %d", len(item.Windows))
+	}
+	// Pseudonymization must hold: nothing upstream-identifying in the output.
+	if item.Pseudonym == "" || item.Pseudonym == "auth-1" || item.Pseudonym == "claude-main" {
+		t.Fatalf("pseudonym must be opaque, got %q", item.Pseudonym)
+	}
+}
