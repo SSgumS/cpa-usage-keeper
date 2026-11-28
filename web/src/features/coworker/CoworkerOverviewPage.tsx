@@ -1,151 +1,281 @@
-import { useEffect, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { coworkerApi, startPolling, type CoworkerOverview, type CoworkerEvent, type SyncFreshness, type PersonalQuota, type ConnectedAccountsResponse } from './coworkerApi';
-import { SyncFreshnessBanner, formatCost } from './CoworkerRequestEventsPage';
+import { Card } from '../../components/ui/Card';
+import { coworkerApi, type PersonalQuota } from './coworkerApi';
+import { useCoworkerResource } from './useCoworkerResource';
+import { CoworkerResourceView, SyncFreshnessBanner, formatCost, formatMicroUsd } from './shared';
+import styles from './Coworker.module.scss';
 
 // All coworker pages share the same freshness and incomplete conventions:
 // real last_success_at always visible, stale and incomplete states explicit,
 // polling-only refresh.
 // (ref: DL-001)
-export function CoworkerOverviewPage({ onAuthRequired }: { onAuthRequired: () => void }) {
-  const { t } = useTranslation();
-  const [data, setData] = useState<CoworkerOverview | null>(null);
 
-  useEffect(() => startPolling(() => {
-    coworkerApi.overview()
-      .then(setData)
-      .catch((error) => { if (error?.status === 401) onAuthRequired(); });
-  }, 30000), [onAuthRequired]);
-
-  return (
-    <section className="coworker-page coworker-overview">
-      <h1>{t('coworker.overview.title')}</h1>
-      <SyncFreshnessBanner sync={data?.sync} />
-      {data && (
-        <div className="stat-grid">
-          <StatCard label={t('coworker.overview.requests')} value={String(data.summary.requests)} />
-          <StatCard label={t('coworker.overview.tokens')} value={data.summary.total_tokens.toLocaleString()} />
-          <StatCard label={t('coworker.overview.cost')} value={`$${(data.summary.cost_micro_usd / 1_000_000).toFixed(4)}`} />
-          <StatCard label={t('coworker.overview.failed')} value={String(data.summary.failed)} />
-        </div>
-      )}
-    </section>
-  );
+interface CoworkerPageProps {
+  onAuthRequired: () => void;
+  refreshNonce: number;
 }
 
-function StatCard({ label, value }: { label: string; value: string }) {
+function StatCard({ label, value, meta, accent }: { label: string; value: string; meta?: ReactNode; accent?: string }) {
   return (
-    <div className="stat-card">
-      <div className="stat-card__value">{value}</div>
-      <div className="stat-card__label">{label}</div>
+    <div className={styles.statCard} style={accent ? { '--accent': accent } as CSSProperties : undefined}>
+      <div className={styles.statValue}>{value}</div>
+      <div className={styles.statLabel}>{label}</div>
+      {meta && <div className={styles.statMeta}>{meta}</div>}
     </div>
   );
 }
 
-export function CoworkerRealtimePage({ onAuthRequired }: { onAuthRequired: () => void }) {
+export function CoworkerOverviewPage({ onAuthRequired, refreshNonce }: CoworkerPageProps) {
   const { t } = useTranslation();
-  const [items, setItems] = useState<CoworkerEvent[]>([]);
-  const [sync, setSync] = useState<SyncFreshness | undefined>();
+  const resource = useCoworkerResource(
+    (signal) => coworkerApi.overview(signal),
+    { intervalMs: 30000, refreshNonce, onAuthRequired },
+  );
 
+  return (
+    <section className={styles.pageSection}>
+      <h1 className={styles.pageTitle}>{t('coworker.overview.title')}</h1>
+      <SyncFreshnessBanner sync={resource.data?.sync} />
+      <CoworkerResourceView
+        resource={resource}
+        isEmpty={(data) => data.summary.requests === 0}
+        emptyTitle={t('coworker.overview.empty')}
+      >
+        {(data) => (
+          <div className={styles.statGrid}>
+            <StatCard
+              label={t('coworker.overview.requests')}
+              value={data.summary.requests.toLocaleString()}
+              accent="#3b82f6"
+              meta={<span>{t('coworker.overview.failed')}: {data.summary.failed.toLocaleString()}</span>}
+            />
+            <StatCard
+              label={t('coworker.overview.tokens')}
+              value={data.summary.total_tokens.toLocaleString()}
+              accent="#8b5cf6"
+              meta={
+                <>
+                  <span>{t('coworker.overview.input_tokens')}: {data.summary.input_tokens.toLocaleString()}</span>
+                  <span>{t('coworker.overview.output_tokens')}: {data.summary.output_tokens.toLocaleString()}</span>
+                </>
+              }
+            />
+            <StatCard
+              label={t('coworker.overview.cost')}
+              value={data.summary.cost_available === false || data.summary.cost_micro_usd == null ? '—' : formatMicroUsd(data.summary.cost_micro_usd)}
+              accent="#f59e0b"
+            />
+            <StatCard
+              label={t('coworker.overview.failed')}
+              value={data.summary.failed.toLocaleString()}
+              accent="#c65746"
+            />
+          </div>
+        )}
+      </CoworkerResourceView>
+    </section>
+  );
+}
+
+export function CoworkerRealtimePage({ onAuthRequired, refreshNonce }: CoworkerPageProps) {
+  const { t } = useTranslation();
   // Polling only: the server exposes no SSE or WebSocket for coworkers.
-  useEffect(() => startPolling(() => {
-    coworkerApi.realtime()
-      .then((data) => { setItems(data.items); setSync(data.sync); })
-      .catch((error) => { if (error?.status === 401) onAuthRequired(); });
-  }, 10000), [onAuthRequired]);
+  const resource = useCoworkerResource(
+    (signal) => coworkerApi.realtime(signal),
+    { intervalMs: 10000, refreshNonce, onAuthRequired },
+  );
 
   return (
-    <section className="coworker-page coworker-realtime">
-      <h1>{t('coworker.realtime.title')}</h1>
-      <SyncFreshnessBanner sync={sync} />
-      <ul className="realtime-feed">
-        {items.map((event) => (
-          <li key={event.id} className={event.failed ? 'event--failed' : undefined}>
-            <time>{new Date(event.timestamp).toLocaleTimeString()}</time>
-            <span>{event.model}</span>
-            <span>{event.total_tokens} tok</span>
-            <span>{formatCost(event)}</span>
-            <span>{event.latency_ms} ms</span>
-          </li>
-        ))}
-      </ul>
+    <section className={styles.pageSection}>
+      <h1 className={styles.pageTitle}>{t('coworker.realtime.title')}</h1>
+      <SyncFreshnessBanner sync={resource.data?.sync} />
+      <CoworkerResourceView
+        resource={resource}
+        isEmpty={(data) => data.items.length === 0}
+        emptyTitle={t('coworker.realtime.empty')}
+      >
+        {(data) => (
+          <ul className={styles.feedList}>
+            {data.items.map((event) => (
+              <li key={event.id} className={`${styles.feedItem} ${event.failed ? styles.feedItemFailed : ''}`}>
+                <time className={styles.feedTime}>{new Date(event.timestamp).toLocaleTimeString()}</time>
+                <span className={styles.feedModel}>{event.model}</span>
+                <span className={styles.feedMetric}>{t('coworker.units.tokens', { value: event.total_tokens.toLocaleString() })}</span>
+                <span className={styles.feedMetric}>{formatCost(event)}</span>
+                <span className={styles.feedMetric}>{t('coworker.units.ms', { value: event.latency_ms.toLocaleString() })}</span>
+                {event.failed && <span className={styles.statusFailed}>{t('coworker.event.failed')}{event.status_code != null ? ` · ${event.status_code}` : ''}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </CoworkerResourceView>
     </section>
   );
 }
 
-export function CoworkerAnalysisPage({ onAuthRequired }: { onAuthRequired: () => void }) {
+export function CoworkerAnalysisPage({ onAuthRequired, refreshNonce }: CoworkerPageProps) {
   const { t } = useTranslation();
-  const [rows, setRows] = useState<{ model: string; requests: number; total_tokens: number; cost_micro_usd: number }[]>([]);
-  const [sync, setSync] = useState<SyncFreshness | undefined>();
-
-  useEffect(() => startPolling(() => {
-    coworkerApi.analysis()
-      .then((data) => { setRows(data.by_model); setSync(data.sync); })
-      .catch((error) => { if (error?.status === 401) onAuthRequired(); });
-  }, 30000), [onAuthRequired]);
+  const resource = useCoworkerResource(
+    (signal) => coworkerApi.analysis(signal),
+    { intervalMs: 30000, refreshNonce, onAuthRequired },
+  );
 
   return (
-    <section className="coworker-page coworker-analysis">
-      <h1>{t('coworker.analysis.title')}</h1>
-      <SyncFreshnessBanner sync={sync} />
-      <table>
-        <thead>
-          <tr><th>{t('coworker.event.model')}</th><th>{t('coworker.overview.requests')}</th><th>{t('coworker.overview.tokens')}</th><th>{t('coworker.overview.cost')}</th></tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.model}>
-              <td>{row.model}</td>
-              <td>{row.requests}</td>
-              <td>{row.total_tokens.toLocaleString()}</td>
-              <td>${(row.cost_micro_usd / 1_000_000).toFixed(4)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <section className={styles.pageSection}>
+      <h1 className={styles.pageTitle}>{t('coworker.analysis.title')}</h1>
+      <SyncFreshnessBanner sync={resource.data?.sync} />
+      <CoworkerResourceView
+        resource={resource}
+        isEmpty={(data) => data.by_model.length === 0}
+        emptyTitle={t('coworker.analysis.empty')}
+      >
+        {(data) => {
+          const groupedByDay = data.by_model.some((row) => row.day);
+          return (
+            <div className={styles.tableScroll}>
+              <table className={styles.table}>
+                <thead>
+                  <tr>
+                    {groupedByDay && <th>{t('coworker.analysis.day')}</th>}
+                    <th>{t('coworker.event.model')}</th>
+                    <th>{t('coworker.overview.requests')}</th>
+                    <th>{t('coworker.overview.tokens')}</th>
+                    <th>{t('coworker.overview.cost')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.by_model.map((row) => (
+                    <tr key={groupedByDay ? `${row.day ?? ''}|${row.model}` : row.model}>
+                      {groupedByDay && <td>{row.day ?? '—'}</td>}
+                      <td>{row.model}</td>
+                      <td>{row.requests.toLocaleString()}</td>
+                      <td>{row.total_tokens.toLocaleString()}</td>
+                      <td>{formatMicroUsd(row.cost_micro_usd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }}
+      </CoworkerResourceView>
     </section>
   );
 }
 
-// Balance page: zero means unlimited, null means unknown — the two states
-// render distinctly because collapsing them would lie about the key's limits.
-export function CoworkerBalancePage({ onAuthRequired }: { onAuthRequired: () => void }) {
+// Balance page quota-cap contract: zero means unlimited, null means unknown.
+// remaining_micro_usd differs: null means unknown/unset, and zero with a
+// bounded quota means EXHAUSTED — never rendered as unlimited.
+function renderCap(microUSD: number | null, t: (key: string) => string): string {
+  if (microUSD === null) return t('coworker.balance.unknown');
+  if (microUSD === 0) return t('coworker.balance.unlimited');
+  return formatMicroUsd(microUSD, 2);
+}
+
+export function renderRemaining(quota: PersonalQuota, t: (key: string) => string): { text: string; exhausted: boolean } {
+  const bounded = quota.quota_micro_usd !== null && quota.quota_micro_usd > 0;
+  if (quota.remaining_micro_usd === null) {
+    return { text: bounded ? t('coworker.balance.unknown') : t('coworker.balance.unlimited'), exhausted: false };
+  }
+  if (quota.remaining_micro_usd === 0 && bounded) {
+    return { text: t('coworker.balance.exhausted'), exhausted: true };
+  }
+  if (quota.remaining_micro_usd === 0) {
+    return { text: t('coworker.balance.unlimited'), exhausted: false };
+  }
+  return { text: formatMicroUsd(quota.remaining_micro_usd, 2), exhausted: false };
+}
+
+export function CoworkerBalancePage({ onAuthRequired, refreshNonce }: CoworkerPageProps) {
   const { t } = useTranslation();
-  const [quota, setQuota] = useState<PersonalQuota | null>(null);
-  const [unavailable, setUnavailable] = useState(false);
+  const resource = useCoworkerResource(
+    (signal) => coworkerApi.quota(signal),
+    { intervalMs: 30000, refreshNonce, onAuthRequired },
+  );
 
-  useEffect(() => startPolling(() => {
-    coworkerApi.quota()
-      .then((data) => { setQuota(data); setUnavailable(false); })
-      .catch((error) => {
-        if (error?.status === 401) onAuthRequired();
-        else if (error?.status === 503) setUnavailable(true);
-      });
-  }, 30000), [onAuthRequired]);
-
-  const renderLimit = (microUSD: number | null) => {
-    if (microUSD === null) return t('coworker.balance.unknown');
-    if (microUSD === 0) return t('coworker.balance.unlimited');
-    return `$${(microUSD / 1_000_000).toFixed(2)}`;
-  };
+  const upstreamUnavailable = resource.error !== '';
 
   return (
-    <section className="coworker-page coworker-balance">
-      <h1>{t('coworker.balance.title')}</h1>
-      {unavailable && <div className="banner banner--warn">{t('coworker.balance.unavailable')}</div>}
-      {quota && (
-        <dl className="quota-grid">
-          <dt>{t('coworker.balance.quota')}</dt><dd>{renderLimit(quota.quota_micro_usd)}</dd>
-          <dt>{t('coworker.balance.daily')}</dt><dd>{renderLimit(quota.daily_quota_micro_usd)}</dd>
-          <dt>{t('coworker.balance.weekly')}</dt><dd>{renderLimit(quota.weekly_quota_micro_usd)}</dd>
-          <dt>{t('coworker.balance.monthly')}</dt><dd>{renderLimit(quota.monthly_quota_micro_usd)}</dd>
-          <dt>{t('coworker.balance.spent')}</dt><dd>${(quota.settled_spend_micro_usd / 1_000_000).toFixed(4)}</dd>
-          <dt>{t('coworker.balance.held')}</dt><dd>${(quota.held_amount_micro_usd / 1_000_000).toFixed(4)}</dd>
-          <dt>{t('coworker.balance.remaining')}</dt><dd>{renderLimit(quota.remaining_micro_usd)}</dd>
-          <dt>{t('coworker.balance.concurrency')}</dt><dd>{quota.max_concurrent_requests}</dd>
-          <dt>{t('coworker.balance.models')}</dt><dd>{quota.allowed_models.join(', ') || t('coworker.balance.all_models')}</dd>
-        </dl>
+    <section className={styles.pageSection}>
+      <h1 className={styles.pageTitle}>{t('coworker.balance.title')}</h1>
+      {upstreamUnavailable && !resource.data && (
+        <div className={styles.bannerWarn} role="alert">{t('coworker.balance.unavailable')}</div>
       )}
+      <CoworkerResourceView
+        resource={resource}
+        isEmpty={() => false}
+        emptyTitle=""
+      >
+        {(quota) => {
+          const remaining = renderRemaining(quota, t);
+          return (
+            <>
+              <Card>
+                <dl className={styles.quotaGrid}>
+                  <div><dt>{t('coworker.balance.quota')}</dt><dd>{renderCap(quota.quota_micro_usd, t)}</dd></div>
+                  <div><dt>{t('coworker.balance.daily')}</dt><dd>{renderCap(quota.daily_quota_micro_usd, t)}</dd></div>
+                  <div><dt>{t('coworker.balance.weekly')}</dt><dd>{renderCap(quota.weekly_quota_micro_usd, t)}</dd></div>
+                  <div><dt>{t('coworker.balance.monthly')}</dt><dd>{renderCap(quota.monthly_quota_micro_usd, t)}</dd></div>
+                  <div><dt>{t('coworker.balance.spent')}</dt><dd>{formatMicroUsd(quota.settled_spend_micro_usd)}</dd></div>
+                  <div><dt>{t('coworker.balance.held')}</dt><dd>{formatMicroUsd(quota.held_amount_micro_usd)}</dd></div>
+                  <div>
+                    <dt>{t('coworker.balance.remaining')}</dt>
+                    <dd className={remaining.exhausted ? styles.quotaExhausted : undefined}>{remaining.text}</dd>
+                  </div>
+                  <div><dt>{t('coworker.balance.concurrency')}</dt><dd>{quota.max_concurrent_requests.toLocaleString()}</dd></div>
+                  <div><dt>{t('coworker.balance.models')}</dt><dd>{quota.allowed_models.join(', ') || t('coworker.balance.all_models')}</dd></div>
+                  {quota.expires_at && <div><dt>{t('coworker.balance.expires_at')}</dt><dd>{new Date(quota.expires_at).toLocaleString()}</dd></div>}
+                </dl>
+              </Card>
+
+              {quota.usage_summary && (
+                <>
+                  <h2 className={styles.sectionHeading}>{t('coworker.balance.usage_title')}</h2>
+                  <Card>
+                    <dl className={styles.quotaGrid}>
+                      <div><dt>{t('coworker.overview.requests')}</dt><dd>{quota.usage_summary.request_count.toLocaleString()}</dd></div>
+                      <div><dt>{t('coworker.overview.tokens')}</dt><dd>{quota.usage_summary.total_tokens.toLocaleString()}</dd></div>
+                      <div><dt>{t('coworker.overview.cost')}</dt><dd>{formatMicroUsd(quota.usage_summary.cost_micro_usd)}</dd></div>
+                      <div><dt>{t('coworker.balance.cache_read')}</dt><dd>{quota.usage_summary.cache_read_tokens.toLocaleString()}</dd></div>
+                    </dl>
+                  </Card>
+                </>
+              )}
+
+              {quota.model_token_usage && quota.model_token_usage.length > 0 && (
+                <>
+                  <h2 className={styles.sectionHeading}>{t('coworker.balance.model_usage_title')}</h2>
+                  <Card variant="flush">
+                    <div className={styles.tableScroll}>
+                      <table className={styles.table}>
+                        <thead>
+                          <tr>
+                            <th>{t('coworker.event.model')}</th>
+                            <th>{t('coworker.balance.daily_used')}</th>
+                            <th>{t('coworker.balance.weekly_used')}</th>
+                            <th>{t('coworker.balance.monthly_used')}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {quota.model_token_usage.map((row) => (
+                            <tr key={row.model}>
+                              <td>{row.model}</td>
+                              <td>{row.daily_used.toLocaleString()}</td>
+                              <td>{row.weekly_used.toLocaleString()}</td>
+                              <td>{row.monthly_used.toLocaleString()}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </Card>
+                </>
+              )}
+            </>
+          );
+        }}
+      </CoworkerResourceView>
     </section>
   );
 }
@@ -154,38 +284,62 @@ export function CoworkerBalancePage({ onAuthRequired }: { onAuthRequired: () => 
 // first-class UI, because a silently truncated pool view would misrepresent
 // capacity.
 // (ref: DL-007)
-export function CoworkerConnectedAccountsPage({ onAuthRequired }: { onAuthRequired: () => void }) {
+export function CoworkerConnectedAccountsPage({ onAuthRequired, refreshNonce }: CoworkerPageProps) {
   const { t } = useTranslation();
-  const [data, setData] = useState<ConnectedAccountsResponse | null>(null);
-
-  useEffect(() => startPolling(() => {
-    coworkerApi.connectedAccounts()
-      .then(setData)
-      .catch((error) => { if (error?.status === 401) onAuthRequired(); });
-  }, 60000), [onAuthRequired]);
+  const resource = useCoworkerResource(
+    (signal) => coworkerApi.connectedAccounts(signal),
+    { intervalMs: 60000, refreshNonce, onAuthRequired },
+  );
 
   return (
-    <section className="coworker-page coworker-connected-accounts">
-      <h1>{t('coworker.accounts.title')}</h1>
-      {data?.incomplete && <div className="banner banner--warn">{t('coworker.accounts.incomplete')}</div>}
-      {data?.stale && <div className="banner banner--warn">{t('coworker.accounts.stale')}</div>}
-      <div className="account-grid">
-        {(data?.items ?? []).map((account) => (
-          <div key={account.pseudonym} className="account-card">
-            <h2>{account.pseudonym}</h2>
-            <p>{account.provider} · {account.status}{account.plan ? ` · ${account.plan}` : ''}</p>
-            <ul>
-              {account.windows.map((window) => (
-                <li key={window.id}>
-                  {window.label}: {window.remaining != null ? `${window.remaining} ${window.unit}` : t('coworker.balance.unknown')}
-                  {window.used_ratio != null && ` (${Math.round(window.used_ratio * 100)}%)`}
-                  {window.partial && ` ${t('coworker.accounts.partial')}`}
-                </li>
-              ))}
-            </ul>
+    <section className={styles.pageSection}>
+      <h1 className={styles.pageTitle}>{t('coworker.accounts.title')}</h1>
+      {resource.data?.incomplete && <div className={styles.bannerWarn} role="status">{t('coworker.accounts.incomplete')}</div>}
+      {resource.data?.stale && <div className={styles.bannerWarn} role="status">{t('coworker.accounts.stale')}</div>}
+      <CoworkerResourceView
+        resource={resource}
+        isEmpty={(data) => data.items.length === 0}
+        emptyTitle={t('coworker.accounts.empty')}
+      >
+        {(data) => (
+          <div className={styles.accountGrid}>
+            {data.items.map((account) => (
+              <Card key={account.pseudonym} title={account.pseudonym}>
+                <p className={styles.accountMeta}>
+                  {account.provider} · {account.status}{account.plan ? ` · ${account.plan}` : ''}
+                </p>
+                {account.last_success_at && (
+                  <p className={styles.accountMeta}>
+                    {t('coworker.accounts.last_success')}: {new Date(account.last_success_at).toLocaleString()}
+                  </p>
+                )}
+                {account.windows.length === 0 ? (
+                  <p className={styles.accountMeta}>{t('coworker.accounts.no_windows')}</p>
+                ) : (
+                  <ul className={styles.windowList}>
+                    {account.windows.map((window) => (
+                      <li key={window.id}>
+                        <span className={styles.windowLabel}>{window.label}</span>
+                        <span>
+                          {window.remaining != null ? `${window.remaining} ${window.unit}` : t('coworker.balance.unknown')}
+                          {window.limit != null && ` / ${window.limit} ${window.unit}`}
+                          {window.used_ratio != null && ` (${Math.round(window.used_ratio * 100)}%)`}
+                        </span>
+                        {window.resets_at && (
+                          <span className={styles.windowDetail}>
+                            {t('coworker.accounts.resets_at')}: {new Date(window.resets_at).toLocaleString()}
+                          </span>
+                        )}
+                        {window.partial && <span className={styles.windowDetail}>{t('coworker.accounts.partial')}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
+            ))}
           </div>
-        ))}
-      </div>
+        )}
+      </CoworkerResourceView>
     </section>
   );
 }

@@ -1,7 +1,12 @@
 // CoworkerShell renders the six coworker pages behind role-aware navigation.
 // The coworker surface is additive inside the forked keeper: one binary serves
 // admin and coworker roles (ref: DL-001).
+import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { appPath, logout } from '../../lib/api';
+import { DashboardHeader } from '../../components/dashboard/DashboardHeader';
+import { DashboardToolbar } from '../../components/dashboard/DashboardToolbar';
+import shellStyles from '../key-viewer/KeyViewerShell.module.scss';
 import { CoworkerOverviewPage, CoworkerRealtimePage, CoworkerAnalysisPage, CoworkerBalancePage, CoworkerConnectedAccountsPage } from './CoworkerOverviewPage';
 import { CoworkerRequestEventsPage } from './CoworkerRequestEventsPage';
 
@@ -12,14 +17,32 @@ export function isCoworkerPath(path: string): path is CoworkerPath {
   return (COWORKER_PATHS as readonly string[]).includes(path);
 }
 
-const NAV_ITEMS: { path: CoworkerPath; labelKey: string }[] = [
-  { path: '/coworker', labelKey: 'coworker.overview.title' },
-  { path: '/coworker/realtime', labelKey: 'coworker.realtime.title' },
-  { path: '/coworker/analysis', labelKey: 'coworker.analysis.title' },
-  { path: '/coworker/events', labelKey: 'coworker.request_events.title' },
-  { path: '/coworker/balance', labelKey: 'coworker.balance.title' },
-  { path: '/coworker/accounts', labelKey: 'coworker.accounts.title' },
-];
+type CoworkerPageId = 'overview' | 'realtime' | 'analysis' | 'events' | 'balance' | 'accounts';
+
+const COWORKER_PAGE_PATHS: Record<CoworkerPageId, CoworkerPath> = {
+  overview: '/coworker',
+  realtime: '/coworker/realtime',
+  analysis: '/coworker/analysis',
+  events: '/coworker/events',
+  balance: '/coworker/balance',
+  accounts: '/coworker/accounts',
+};
+
+const COWORKER_PAGE_LABEL_KEYS: Record<CoworkerPageId, string> = {
+  overview: 'coworker.overview.title',
+  realtime: 'coworker.realtime.title',
+  analysis: 'coworker.analysis.title',
+  events: 'coworker.request_events.title',
+  balance: 'coworker.balance.title',
+  accounts: 'coworker.accounts.title',
+};
+
+const pageIdForPath = (path: CoworkerPath): CoworkerPageId => {
+  for (const [id, candidate] of Object.entries(COWORKER_PAGE_PATHS) as [CoworkerPageId, CoworkerPath][]) {
+    if (candidate === path) return id;
+  }
+  return 'overview';
+};
 
 export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
   path: CoworkerPath;
@@ -27,21 +50,51 @@ export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
   onAuthRequired: () => void;
 }) {
   const { t } = useTranslation();
+  const [loggingOut, setLoggingOut] = useState(false);
+  // refreshNonce is bumped by the toolbar refresh button; each page includes
+  // it in its polling dependencies, so a manual refresh refetches immediately.
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const activePage = pageIdForPath(path);
+
+  const handleLogout = useCallback(async () => {
+    setLoggingOut(true);
+    try {
+      await logout();
+    } finally {
+      onAuthRequired();
+      setLoggingOut(false);
+    }
+  }, [onAuthRequired]);
+
+  const handleRefresh = useCallback(() => setRefreshNonce((nonce) => nonce + 1), []);
+
   return (
-    <div className="coworker-shell">
-      <nav className="coworker-nav">
-        {NAV_ITEMS.map((item) => (
-          <button key={item.path} className={item.path === path ? 'active' : undefined} onClick={() => onNavigate(item.path)}>
-            {t(item.labelKey)}
-          </button>
-        ))}
-      </nav>
-      {path === '/coworker' && <CoworkerOverviewPage onAuthRequired={onAuthRequired} />}
-      {path === '/coworker/realtime' && <CoworkerRealtimePage onAuthRequired={onAuthRequired} />}
-      {path === '/coworker/analysis' && <CoworkerAnalysisPage onAuthRequired={onAuthRequired} />}
-      {path === '/coworker/events' && <CoworkerRequestEventsPage onAuthRequired={onAuthRequired} />}
-      {path === '/coworker/balance' && <CoworkerBalancePage onAuthRequired={onAuthRequired} />}
-      {path === '/coworker/accounts' && <CoworkerConnectedAccountsPage onAuthRequired={onAuthRequired} />}
+    <div className={shellStyles.pageShell} data-keeper-page="coworker">
+      <div className={shellStyles.pageFrame}>
+        <DashboardHeader identity={t('coworker.identity')} onLogout={() => void handleLogout()} loggingOut={loggingOut} />
+
+        <main className={shellStyles.contentColumn}>
+          <div className={shellStyles.container}>
+            <DashboardToolbar
+              activeId={activePage}
+              items={(Object.keys(COWORKER_PAGE_PATHS) as CoworkerPageId[]).map((page) => ({
+                id: page,
+                label: t(COWORKER_PAGE_LABEL_KEYS[page]),
+                href: appPath(COWORKER_PAGE_PATHS[page]),
+              }))}
+              onNavigate={(page) => onNavigate(COWORKER_PAGE_PATHS[page])}
+              onRefresh={handleRefresh}
+            />
+
+            {path === '/coworker' && <CoworkerOverviewPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+            {path === '/coworker/realtime' && <CoworkerRealtimePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+            {path === '/coworker/analysis' && <CoworkerAnalysisPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+            {path === '/coworker/events' && <CoworkerRequestEventsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+            {path === '/coworker/balance' && <CoworkerBalancePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+            {path === '/coworker/accounts' && <CoworkerConnectedAccountsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+          </div>
+        </main>
+      </div>
     </div>
   );
 }

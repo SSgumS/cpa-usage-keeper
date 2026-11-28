@@ -105,21 +105,42 @@ const resources = {
         coworker_login_submit: 'Sign in with coworker key'
       },
       coworker: {
+        identity: 'Coworker key',
+        load_failed: 'Unable to load this view',
+        refresh_failed: 'Refresh failed — showing the last loaded data',
         sync: {
           never: 'never synced',
           stale: 'stale',
           data_stale: 'Data is stale — showing last complete sync state'
+        },
+        units: {
+          ms: '{{value}} ms',
+          tokens: '{{value}} tok'
         },
         overview: {
           title: 'Overview',
           requests: 'Requests',
           tokens: 'Tokens',
           cost: 'Cost',
-          failed: 'Failed'
+          failed: 'Failed',
+          empty: 'No usage recorded yet',
+          input_tokens: 'Input',
+          output_tokens: 'Output'
         },
-        realtime: { title: 'Realtime' },
-        analysis: { title: 'Analysis' },
-        request_events: { title: 'Request Events' },
+        realtime: {
+          title: 'Realtime',
+          empty: 'No recent events'
+        },
+        analysis: {
+          title: 'Analysis',
+          empty: 'No analysis data yet',
+          day: 'Day'
+        },
+        request_events: {
+          title: 'Request Events',
+          empty: 'No request events yet',
+          page_of: 'Page {{page}} of {{totalPages}}'
+        },
         event: {
           time: 'Time',
           model: 'Model',
@@ -134,7 +155,29 @@ const resources = {
           failed: 'failed',
           cost_unavailable: 'unavailable',
           cost_unavailable_hint: 'Pricing snapshot was stale or incomplete when this event was recorded',
-          token_breakdown: 'in {{input}} · out {{output}} · reason {{reasoning}} · cache {{cacheRead}}/{{cacheCreation}} · total {{total}}'
+          token_breakdown: 'in {{input}} · out {{output}} · reason {{reasoning}} · cache {{cacheRead}}/{{cacheCreation}} · total {{total}}',
+          expand_details: 'Expand details',
+          collapse_details: 'Collapse details',
+          request_id: 'Request ID',
+          auth_index: 'Auth index',
+          session_id: 'Session ID',
+          provider: 'Provider',
+          executor_type: 'Executor',
+          service_tier: 'Service tier',
+          effective_service_tier: 'Effective tier',
+          reasoning_effort: 'Reasoning effort',
+          stream: 'Stream',
+          generate: 'Generate',
+          yes: 'yes',
+          no: 'no',
+          input_tokens: 'Input tokens',
+          output_tokens: 'Output tokens',
+          reasoning_tokens: 'Reasoning tokens',
+          cached_tokens: 'Cached tokens',
+          cache_read_tokens: 'Cache read tokens',
+          cache_creation_tokens: 'Cache creation tokens',
+          total_tokens: 'Total tokens',
+          ttft: 'TTFT'
         },
         balance: {
           title: 'My Balance & Limits',
@@ -149,14 +192,26 @@ const resources = {
           models: 'Models',
           unlimited: 'Unlimited',
           unknown: 'Unknown',
+          exhausted: 'Exhausted',
           unavailable: 'Balance information is temporarily unavailable',
-          all_models: 'All models'
+          all_models: 'All models',
+          expires_at: 'Expires at',
+          usage_title: 'Period usage',
+          cache_read: 'Cache read',
+          model_usage_title: 'Per-model token usage',
+          daily_used: 'Daily used',
+          weekly_used: 'Weekly used',
+          monthly_used: 'Monthly used'
         },
         accounts: {
           title: 'Connected Accounts',
           incomplete: 'Account list is incomplete — caps or upstream errors occurred',
           stale: 'Account data is stale',
-          partial: '(partial)'
+          partial: '(partial)',
+          empty: 'No connected accounts yet',
+          last_success: 'Last success',
+          no_windows: 'No quota windows reported',
+          resets_at: 'Resets'
         }
       },
       pagination: {
@@ -1183,21 +1238,42 @@ const resources = {
         coworker_login_submit: '使用 Coworker 密钥登录'
       },
       coworker: {
+        identity: 'Coworker 密钥',
+        load_failed: '无法加载此视图',
+        refresh_failed: '刷新失败——展示最近一次加载的数据',
         sync: {
           never: '从未同步',
           stale: '已过期',
           data_stale: '数据已过期——展示最近一次完整同步的状态'
+        },
+        units: {
+          ms: '{{value}} 毫秒',
+          tokens: '{{value}} Token'
         },
         overview: {
           title: '概览',
           requests: '请求数',
           tokens: 'Token',
           cost: '费用',
-          failed: '失败'
+          failed: '失败',
+          empty: '暂无用量记录',
+          input_tokens: '输入',
+          output_tokens: '输出'
         },
-        realtime: { title: '实时' },
-        analysis: { title: '分析' },
-        request_events: { title: '请求事件' },
+        realtime: {
+          title: '实时',
+          empty: '暂无最近事件'
+        },
+        analysis: {
+          title: '分析',
+          empty: '暂无分析数据',
+          day: '日期'
+        },
+        request_events: {
+          title: '请求事件',
+          empty: '暂无请求事件',
+          page_of: '第 {{page}} 页，共 {{totalPages}} 页'
+        },
         event: {
           time: '时间',
           model: '模型',
@@ -1212,7 +1288,29 @@ const resources = {
           failed: '失败',
           cost_unavailable: '不可用',
           cost_unavailable_hint: '记录该事件时定价快照已过期或不完整',
-          token_breakdown: '输入 {{input}} · 输出 {{output}} · 推理 {{reasoning}} · 缓存 {{cacheRead}}/{{cacheCreation}} · 合计 {{total}}'
+          token_breakdown: '输入 {{input}} · 输出 {{output}} · 推理 {{reasoning}} · 缓存 {{cacheRead}}/{{cacheCreation}} · 合计 {{total}}',
+          expand_details: '展开详情',
+          collapse_details: '收起详情',
+          request_id: '请求 ID',
+          auth_index: '认证索引',
+          session_id: '会话 ID',
+          provider: '提供商',
+          executor_type: '执行器',
+          service_tier: '服务层级',
+          effective_service_tier: '生效层级',
+          reasoning_effort: '推理强度',
+          stream: '流式',
+          generate: '生成',
+          yes: '是',
+          no: '否',
+          input_tokens: '输入 Token',
+          output_tokens: '输出 Token',
+          reasoning_tokens: '推理 Token',
+          cached_tokens: '缓存 Token',
+          cache_read_tokens: '缓存读取 Token',
+          cache_creation_tokens: '缓存创建 Token',
+          total_tokens: '合计 Token',
+          ttft: '首 Token 耗时'
         },
         balance: {
           title: '我的额度与限制',
@@ -1227,14 +1325,26 @@ const resources = {
           models: '模型',
           unlimited: '不限',
           unknown: '未知',
+          exhausted: '已用尽',
           unavailable: '余额信息暂时不可用',
-          all_models: '全部模型'
+          all_models: '全部模型',
+          expires_at: '过期时间',
+          usage_title: '周期用量',
+          cache_read: '缓存读取',
+          model_usage_title: '分模型 Token 用量',
+          daily_used: '每日已用',
+          weekly_used: '每周已用',
+          monthly_used: '每月已用'
         },
         accounts: {
           title: '连接账户',
           incomplete: '账户列表不完整——达到上限或上游出现错误',
           stale: '账户数据已过期',
-          partial: '（部分）'
+          partial: '（部分）',
+          empty: '暂无连接账户',
+          last_success: '最近成功',
+          no_windows: '未上报额度窗口',
+          resets_at: '重置时间'
         }
       },
       pagination: {
@@ -2261,21 +2371,42 @@ const resources = {
         coworker_login_submit: '使用 Coworker 金鑰登入'
       },
       coworker: {
+        identity: 'Coworker 金鑰',
+        load_failed: '無法載入此檢視',
+        refresh_failed: '重新整理失敗——顯示最近一次載入的資料',
         sync: {
           never: '從未同步',
           stale: '已過期',
           data_stale: '資料已過期——顯示最近一次完整同步的狀態'
+        },
+        units: {
+          ms: '{{value}} 毫秒',
+          tokens: '{{value}} Token'
         },
         overview: {
           title: '概覽',
           requests: '請求數',
           tokens: 'Token',
           cost: '費用',
-          failed: '失敗'
+          failed: '失敗',
+          empty: '暫無用量記錄',
+          input_tokens: '輸入',
+          output_tokens: '輸出'
         },
-        realtime: { title: '即時' },
-        analysis: { title: '分析' },
-        request_events: { title: '請求事件' },
+        realtime: {
+          title: '即時',
+          empty: '暫無最近事件'
+        },
+        analysis: {
+          title: '分析',
+          empty: '暫無分析資料',
+          day: '日期'
+        },
+        request_events: {
+          title: '請求事件',
+          empty: '暫無請求事件',
+          page_of: '第 {{page}} 頁，共 {{totalPages}} 頁'
+        },
         event: {
           time: '時間',
           model: '模型',
@@ -2290,7 +2421,29 @@ const resources = {
           failed: '失敗',
           cost_unavailable: '不可用',
           cost_unavailable_hint: '記錄該事件時定價快照已過期或不完整',
-          token_breakdown: '輸入 {{input}} · 輸出 {{output}} · 推理 {{reasoning}} · 快取 {{cacheRead}}/{{cacheCreation}} · 合計 {{total}}'
+          token_breakdown: '輸入 {{input}} · 輸出 {{output}} · 推理 {{reasoning}} · 快取 {{cacheRead}}/{{cacheCreation}} · 合計 {{total}}',
+          expand_details: '展開詳情',
+          collapse_details: '收合詳情',
+          request_id: '請求 ID',
+          auth_index: '驗證索引',
+          session_id: '工作階段 ID',
+          provider: '供應商',
+          executor_type: '執行器',
+          service_tier: '服務層級',
+          effective_service_tier: '生效層級',
+          reasoning_effort: '推理強度',
+          stream: '串流',
+          generate: '生成',
+          yes: '是',
+          no: '否',
+          input_tokens: '輸入 Token',
+          output_tokens: '輸出 Token',
+          reasoning_tokens: '推理 Token',
+          cached_tokens: '快取 Token',
+          cache_read_tokens: '快取讀取 Token',
+          cache_creation_tokens: '快取建立 Token',
+          total_tokens: '合計 Token',
+          ttft: '首 Token 耗時'
         },
         balance: {
           title: '我的額度與限制',
@@ -2305,14 +2458,26 @@ const resources = {
           models: '模型',
           unlimited: '不限',
           unknown: '未知',
+          exhausted: '已用盡',
           unavailable: '餘額資訊暫時不可用',
-          all_models: '全部模型'
+          all_models: '全部模型',
+          expires_at: '到期時間',
+          usage_title: '週期用量',
+          cache_read: '快取讀取',
+          model_usage_title: '分模型 Token 用量',
+          daily_used: '每日已用',
+          weekly_used: '每週已用',
+          monthly_used: '每月已用'
         },
         accounts: {
           title: '連接帳戶',
           incomplete: '帳戶清單不完整——達到上限或上游發生錯誤',
           stale: '帳戶資料已過期',
-          partial: '（部分）'
+          partial: '（部分）',
+          empty: '暫無連接帳戶',
+          last_success: '最近成功',
+          no_windows: '未回報額度窗口',
+          resets_at: '重置時間'
         }
       },
       pagination: {
