@@ -231,6 +231,23 @@ func TestPrereleaseSkipsHomebrewUpdate(t *testing.T) {
 	}
 }
 
+func TestPrereleaseMarksGitHubRelease(t *testing.T) {
+	workflow := readChannelWorkflow(t, "binary-release.yml")
+	for _, step := range workflow.Jobs["publish-release"].Steps {
+		if step.Uses != "softprops/action-gh-release@v3" {
+			continue
+		}
+		if got, want := step.With["prerelease"], "${{ needs.release-policy.outputs.prerelease }}"; got != want {
+			t.Fatalf("release prerelease input=%q, want %q", got, want)
+		}
+		if got, want := step.With["make_latest"], "${{ needs.release-policy.outputs.latest }}"; got != want {
+			t.Fatalf("release make_latest input=%q, want %q", got, want)
+		}
+		return
+	}
+	t.Fatal("missing GitHub release upload step")
+}
+
 func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {

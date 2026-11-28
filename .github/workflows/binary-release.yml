@@ -275,6 +275,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           make_latest: ${{ needs.release-policy.outputs.latest }}
+          prerelease: ${{ needs.release-policy.outputs.prerelease }}
           files: |
             dist/*.tar.gz
             dist/*.zip
