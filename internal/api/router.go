@@ -407,7 +407,7 @@ func coworkerVeilMiddleware(authHandler *authHandler) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		resolved := resolveSessionToken(c)
+		resolved := resolveSessionToken(c, authHandler.config.standardCookieName())
 		if resolved.Token != "" {
 			if session, ok := authHandler.sessions.Get(resolved.Token); ok && session.Role == auth.RoleCoworker {
 				c.AbortWithStatus(http.StatusNotFound)

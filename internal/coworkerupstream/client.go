@@ -30,7 +30,14 @@ func NewClient(baseURL, adminKey string, timeout time.Duration, tlsSkipVerify bo
 		adminKey:   adminKey,
 		timeout:    timeout,
 		tlsSkip:    tlsSkipVerify,
-		httpClient: &http.Client{Timeout: timeout},
+		httpClient: &http.Client{
+			Timeout: timeout,
+			// 上游必须是已配置的固定出口：跟随重定向会把服务端管理密钥或用户密钥
+			// 送到未审计的地址，因此任何 3xx 都按契约变化处理而非自动跟随。
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 

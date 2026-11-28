@@ -554,3 +554,44 @@ func TestParseCoworkerKey(t *testing.T) {
 		}
 	}
 }
+
+// TestCoworkerInstallIgnoresIncumbentCookieName pins the namespace isolation
+// contract: on a host running both the incumbent (8318) and coworker (8319)
+// Keeper, cookies are NOT port-scoped, so a coworker install must ignore a
+// session presented under the incumbent cookie name and vice versa. Without
+// this, a valid incumbent session would authenticate a coworker read — or the
+// two installs would overwrite each other's session on login/logout.
+func TestCoworkerInstallIgnoresIncumbentCookieName(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	config := AuthConfig{Enabled: true, LoginPassword: "secret", SessionTTL: time.Hour, CoworkerInstall: true}
+	handler := newCoworkerTestHandler(config, sessions, upstream, time.Minute)
+	router := newCoworkerTestEngine(handler)
+
+	// Log in through the coworker namespace and confirm the issued cookie name.
+	loginResp := serveCoworkerRequest(router, http.MethodPost, "/auth/coworker-login", `{"key":"tk-kid1-secret123"}`)
+	if loginResp.Code != http.StatusOK {
+		t.Fatalf("expected login 200, got %d %s", loginResp.Code, loginResp.Body.String())
+	}
+	var coworkerCookie *http.Cookie
+	for _, cookie := range loginResp.Result().Cookies() {
+		if cookie.Name == "cpa_usage_keeper_coworker_session" {
+			coworkerCookie = cookie
+		}
+	}
+	if coworkerCookie == nil {
+		t.Fatalf("expected coworker-namespaced cookie, got %+v", loginResp.Result().Cookies())
+	}
+
+	// The same valid token replayed under the incumbent cookie name must NOT
+	// authenticate: the coworker middleware reads only its own namespace.
+	spoofed := &http.Cookie{Name: sessionCookieName, Value: coworkerCookie.Value}
+	if resp := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", spoofed); resp.Code == http.StatusOK {
+		t.Fatalf("incumbent-named cookie must not authenticate a coworker install, got %d", resp.Code)
+	}
+
+	// The correctly named cookie still works.
+	if resp := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", coworkerCookie); resp.Code != http.StatusOK {
+		t.Fatalf("coworker-named cookie must authenticate, got %d %s", resp.Code, resp.Body.String())
+	}
+}

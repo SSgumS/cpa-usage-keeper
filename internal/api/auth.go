@@ -46,6 +46,18 @@ type AuthConfig struct {
 	FrameAncestorOrigins []string
 	TrustedProxyCIDRs    []string
 	OIDC                 *oidc.Client
+	// CoworkerInstall 区分同一主机上并存的两个实例：cookie 不按端口隔离，
+	// coworker 安装必须使用独立 cookie 名，否则 8318/8319 的会话互相覆盖登出。
+	CoworkerInstall bool
+}
+
+// standardCookieName 返回本安装的标准会话 cookie 名；embed cookie 只在 CPA MC
+// 嵌入上下文使用，不与独立部署冲突，保持原名。
+func (cfg AuthConfig) standardCookieName() string {
+	if cfg.CoworkerInstall {
+		return "cpa_usage_keeper_coworker_session"
+	}
+	return sessionCookieName
 }
 
 type authHandler struct {
@@ -261,7 +273,7 @@ func sessionMatchesResolvedSource(session auth.Session, resolved resolvedSession
 }
 
 func (h *authHandler) resolveValidSession(c *gin.Context) (resolvedSessionToken, auth.Session, bool) {
-	for _, resolved := range resolveSessionTokenCandidates(c) {
+	for _, resolved := range resolveSessionTokenCandidates(c, h.config.standardCookieName()) {
 		if resolved.Token == "" {
 			continue
 		}
@@ -269,19 +281,19 @@ func (h *authHandler) resolveValidSession(c *gin.Context) (resolvedSessionToken,
 		if !ok {
 			h.deleteSession(resolved.Token)
 			if resolved.Transport == sessionTokenTransportCookie {
-				clearSessionCookie(c, h.config.BasePath, resolved.CookieKind)
+				clearSessionCookie(c, h.config.BasePath, resolved.CookieKind, h.config.standardCookieName())
 			}
 			continue
 		}
 		if !sessionMatchesResolvedSource(session, resolved) {
 			if resolved.Transport == sessionTokenTransportCookie {
-				clearSessionCookie(c, h.config.BasePath, resolved.CookieKind)
+				clearSessionCookie(c, h.config.BasePath, resolved.CookieKind, h.config.standardCookieName())
 			}
 			continue
 		}
 		return resolved, session, true
 	}
-	return resolveSessionToken(c), auth.Session{}, false
+	return resolveSessionToken(c, h.config.standardCookieName()), auth.Session{}, false
 }
 
 func (h *authHandler) getSession(c *gin.Context) {
@@ -348,14 +360,14 @@ func (h *authHandler) login(c *gin.Context) {
 	}
 	h.loginAttempts.Reset(clientKey)
 
-	resolved := resolveSessionToken(c)
+	resolved := resolveSessionToken(c, h.config.standardCookieName())
 	token, expiresAt, err := h.sessions.CreateWithSourceAndMetadata(resolved.Source, sessionClientMetadata(c))
 	if err != nil {
 		writeInternalError(c, "create auth session failed", err)
 		return
 	}
 
-	setSessionCookie(c, h.config.BasePath, resolved.CookieKind, token, expiresAt)
+	setSessionCookie(c, h.config.BasePath, resolved.CookieKind, token, expiresAt, h.config.standardCookieName())
 	writeLoginSuccess(c, resolved, token)
 }
 
@@ -387,26 +399,26 @@ func (h *authHandler) apiKeyLogin(c *gin.Context) {
 		return
 	}
 	h.loginAttempts.Reset(clientKey)
-	resolved := resolveSessionToken(c)
+	resolved := resolveSessionToken(c, h.config.standardCookieName())
 	token, expiresAt, err := h.sessions.CreateAPIKeyViewerWithSourceAndMetadata(row.ID, resolved.Source, sessionClientMetadata(c))
 	if err != nil {
 		writeInternalError(c, "create api key viewer session failed", err)
 		return
 	}
-	setSessionCookie(c, h.config.BasePath, resolved.CookieKind, token, expiresAt)
+	setSessionCookie(c, h.config.BasePath, resolved.CookieKind, token, expiresAt, h.config.standardCookieName())
 	writeLoginSuccess(c, resolved, token)
 }
 
 func (h *authHandler) activeViewerAPIKey(c *gin.Context, resolved resolvedSessionToken, session auth.Session) (entities.CPAAPIKey, bool) {
 	if h.cpaAPIKeyProvider == nil || session.CPAAPIKeyID <= 0 {
 		h.deleteSession(resolved.Token)
-		clearSessionCookie(c, h.config.BasePath, resolved.CookieKind)
+		clearSessionCookie(c, h.config.BasePath, resolved.CookieKind, h.config.standardCookieName())
 		return entities.CPAAPIKey{}, false
 	}
 	row, err := h.cpaAPIKeyProvider.FindActiveCPAAPIKeyByID(c.Request.Context(), session.CPAAPIKeyID)
 	if err != nil || row.SourceType == entities.CPAAPIKeySourcePlugin {
 		h.deleteSession(resolved.Token)
-		clearSessionCookie(c, h.config.BasePath, resolved.CookieKind)
+		clearSessionCookie(c, h.config.BasePath, resolved.CookieKind, h.config.standardCookieName())
 		return entities.CPAAPIKey{}, false
 	}
 	return row, true
@@ -419,12 +431,12 @@ func (h *authHandler) logout(c *gin.Context) {
 	}
 	resolved, _, ok := h.resolveValidSession(c)
 	if !ok {
-		resolved = resolveSessionToken(c)
+		resolved = resolveSessionToken(c, h.config.standardCookieName())
 	}
 	if h.sessions != nil {
 		h.deleteSession(resolved.Token)
 	}
-	clearSessionCookie(c, h.config.BasePath, resolved.CookieKind)
+	clearSessionCookie(c, h.config.BasePath, resolved.CookieKind, h.config.standardCookieName())
 	c.Status(http.StatusNoContent)
 }
 
@@ -470,8 +482,8 @@ func isCPAMCEmbedRequest(c *gin.Context) bool {
 	return strings.EqualFold(strings.TrimSpace(c.GetHeader(embedHeaderName)), embedHeaderValueCPAMC)
 }
 
-func resolveSessionToken(c *gin.Context) resolvedSessionToken {
-	if candidates := resolveSessionTokenCandidates(c); len(candidates) > 0 {
+func resolveSessionToken(c *gin.Context, stdName string) resolvedSessionToken {
+	if candidates := resolveSessionTokenCandidates(c, stdName); len(candidates) > 0 {
 		return candidates[0]
 	}
 	if isCPAMCEmbedRequest(c) {
@@ -480,7 +492,7 @@ func resolveSessionToken(c *gin.Context) resolvedSessionToken {
 	return resolvedSessionToken{CookieKind: sessionCookieKindStandard, Source: auth.SessionSourceStandard, Transport: sessionTokenTransportCookie}
 }
 
-func resolveSessionTokenCandidates(c *gin.Context) []resolvedSessionToken {
+func resolveSessionTokenCandidates(c *gin.Context, stdName string) []resolvedSessionToken {
 	if isCPAMCEmbedRequest(c) {
 		var candidates []resolvedSessionToken
 		cookieToken, _ := c.Cookie(embedSessionCookieName)
@@ -493,7 +505,7 @@ func resolveSessionTokenCandidates(c *gin.Context) []resolvedSessionToken {
 		}
 		return candidates
 	}
-	token, _ := c.Cookie(sessionCookieName)
+	token, _ := c.Cookie(stdName)
 	if token == "" {
 		return nil
 	}
@@ -527,8 +539,8 @@ func requestIntentMiddleware() gin.HandlerFunc {
 	}
 }
 
-func setSessionCookie(c *gin.Context, basePath string, kind sessionCookieKind, token string, expiresAt time.Time) {
-	cookie := sessionCookie(basePath, kind)
+func setSessionCookie(c *gin.Context, basePath string, kind sessionCookieKind, token string, expiresAt time.Time, stdName string) {
+	cookie := sessionCookie(basePath, kind, stdName)
 	if kind == sessionCookieKindStandard {
 		cookie.Secure = c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https"
 	}
@@ -545,8 +557,8 @@ func sessionCookiePath(basePath string) string {
 	return basePath
 }
 
-func clearSessionCookie(c *gin.Context, basePath string, kind sessionCookieKind) {
-	cookie := sessionCookie(basePath, kind)
+func clearSessionCookie(c *gin.Context, basePath string, kind sessionCookieKind, stdName string) {
+	cookie := sessionCookie(basePath, kind, stdName)
 	if kind == sessionCookieKindStandard {
 		cookie.Secure = c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https"
 	}
@@ -556,9 +568,9 @@ func clearSessionCookie(c *gin.Context, basePath string, kind sessionCookieKind)
 	http.SetCookie(c.Writer, cookie)
 }
 
-func sessionCookie(basePath string, kind sessionCookieKind) *http.Cookie {
+func sessionCookie(basePath string, kind sessionCookieKind, stdName string) *http.Cookie {
 	cookie := &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     stdName,
 		Path:     sessionCookiePath(basePath),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,

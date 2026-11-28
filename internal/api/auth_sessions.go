@@ -63,7 +63,7 @@ func (h *authHandler) listManagedSessions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.JSON(http.StatusOK, authSessionListResponse{Items: buildAuthSessionItems(records, apiKeysByID, currentAuthSessionHash(c))})
+	c.JSON(http.StatusOK, authSessionListResponse{Items: buildAuthSessionItems(records, apiKeysByID, currentAuthSessionHash(c, h.config.standardCookieName()))})
 }
 
 func (h *authHandler) updateManagedSessionAlias(c *gin.Context) {
@@ -84,7 +84,7 @@ func (h *authHandler) updateManagedSessionAlias(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
-	items := buildAuthSessionItems(h.sessions.List(), nil, currentAuthSessionHash(c))
+	items := buildAuthSessionItems(h.sessions.List(), nil, currentAuthSessionHash(c, h.config.standardCookieName()))
 	for _, item := range items {
 		if item.ID == sessionID {
 			c.JSON(http.StatusOK, item)
@@ -109,8 +109,8 @@ func (h *authHandler) revokeManagedSession(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
-	if sessionID == currentAuthSessionHash(c) {
-		clearSessionCookie(c, h.config.BasePath, resolveSessionToken(c).CookieKind)
+	if sessionID == currentAuthSessionHash(c, h.config.standardCookieName()) {
+		clearSessionCookie(c, h.config.BasePath, resolveSessionToken(c, h.config.standardCookieName()).CookieKind, h.config.standardCookieName())
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -205,13 +205,13 @@ func parseUpdateAuthSessionAliasRequest(c *gin.Context) (string, bool) {
 	return alias, true
 }
 
-func currentAuthSessionHash(c *gin.Context) string {
+func currentAuthSessionHash(c *gin.Context, stdName string) string {
 	if value, ok := c.Get(authTokenContextKey); ok {
 		if token, ok := value.(string); ok && token != "" {
 			return auth.SessionTokenHash(token)
 		}
 	}
-	resolved := resolveSessionToken(c)
+	resolved := resolveSessionToken(c, stdName)
 	if resolved.Token == "" {
 		return ""
 	}

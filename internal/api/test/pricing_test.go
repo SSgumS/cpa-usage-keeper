@@ -11,6 +11,7 @@ import (
 )
 
 func TestPricingRouterRegistersOnlyCompleteContract(t *testing.T) {
+	// coworker 形态：写操作代理到 credit-manager，本地定价权威路由一律不注册。
 	upstream := coworkerupstream.NewClient("http://127.0.0.1:0", "test-key", 5*time.Second, false)
 	router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "",
 		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: upstream}})
@@ -36,7 +37,7 @@ func TestPricingRouterRegistersOnlyCompleteContract(t *testing.T) {
 		{http.MethodGet, "/api/v1/models/used"},
 	} {
 		if registered[route.method+" "+route.path] {
-			t.Errorf("legacy local pricing route %s %s is registered", route.method, route.path)
+			t.Errorf("legacy local pricing route %s %s is registered in coworker mode", route.method, route.path)
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, newPricingRequest(route.method, route.path, ""))
@@ -45,23 +46,32 @@ func TestPricingRouterRegistersOnlyCompleteContract(t *testing.T) {
 		}
 	}
 
-	noUpstream := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "")
-	rejectRegistered := make(map[string]bool)
-	for _, route := range noUpstream.Routes() {
-		rejectRegistered[route.Method+" "+route.Path] = true
+	// incumbent 形态：本地定价权威路由必须完整注册——coworker 功能不得删除
+	// incumbent 的管理面板能力（这正是此前回归的形态）。
+	incumbent := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "")
+	incumbentRegistered := make(map[string]bool)
+	for _, route := range incumbent.Routes() {
+		incumbentRegistered[route.Method+" "+route.Path] = true
 	}
-	for _, route := range []string{
-		"POST /api/v1/pricing/*any", "PUT /api/v1/pricing/*any", "DELETE /api/v1/pricing/*any",
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/pricing/models"},
+		{http.MethodPut, "/api/v1/pricing/models"},
+		{http.MethodDelete, "/api/v1/pricing/models"},
+		{http.MethodGet, "/api/v1/pricing/sync/fetch"},
+		{http.MethodPost, "/api/v1/pricing/sync/apply"},
+		{http.MethodPost, "/api/v1/pricing/recalculations"},
+		{http.MethodGet, "/api/v1/pricing/recalculations/options"},
+		{http.MethodGet, "/api/v1/pricing/recalculations/current"},
 	} {
-		if !rejectRegistered[route] {
-			t.Errorf("pricing write rejection route %s is missing without upstream", route)
+		if !incumbentRegistered[route.method+" "+route.path] {
+			t.Errorf("incumbent pricing route %s %s is missing", route.method, route.path)
 		}
 	}
 	for _, route := range []string{
 		"POST /api/v1/pricing/rules", "POST /api/v1/pricing/rules/enabled", "POST /api/v1/pricing/rules/delete",
 	} {
-		if rejectRegistered[route] {
-			t.Errorf("pricing write-proxy route %s must not register without upstream", route)
+		if incumbentRegistered[route] {
+			t.Errorf("coworker write-proxy route %s must not register for incumbent", route)
 		}
 	}
 }
