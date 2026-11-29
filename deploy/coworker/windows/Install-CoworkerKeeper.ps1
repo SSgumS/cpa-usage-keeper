@@ -9,11 +9,12 @@
     machines; refuses to overwrite an existing install — use Upgrade instead.
 
 .PARAMETER KeeperZipPath
-    Path to cpa-usage-keeper_v2.1.3-beta02_windows_amd64.zip downloaded from
-    the GitHub release.
+    Optional path to a pre-downloaded release zip. When omitted the script
+    downloads the pinned release itself.
 
 .PARAMETER KeeperSha256
-    Expected SHA256 of the zip, copied from the release checksums.txt.
+    Optional SHA256 override. Almost never needed: the script fetches
+    checksums.txt from the release and verifies automatically.
 
 .PARAMETER WinSWPath
     Optional pre-downloaded WinSW-x64.exe. When omitted the script downloads
@@ -34,14 +35,13 @@
 
 .EXAMPLE
     .\Install-CoworkerKeeper.ps1 `
-        -KeeperZipPath .\cpa-usage-keeper_v2.1.3-beta02_windows_amd64.zip `
-        -KeeperSha256 '<hash from checksums.txt>' `
-        -MainSqlitePath 'C:\Users\saeids\.cpa-usage-keeper\app.db'
+        -MainSqlitePath 'C:\Users\saeids\.cpa-usage-keeper\app.db' `
+        -CreditManagerAdminKey '<key>' -LoginPassword '<password>' -CPAManagementKey '<key>'
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string] $KeeperZipPath,
-    [Parameter(Mandatory)] [string] $KeeperSha256,
+    [string] $KeeperZipPath,
+    [string] $KeeperSha256,
     [string] $WinSWPath,
     [Parameter(Mandatory)] [string] $MainSqlitePath,
     [Parameter(Mandatory)] [string] $CreditManagerAdminKey,
@@ -62,8 +62,13 @@ if (Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue)
     throw "Service $script:CoworkerServiceName already exists. Use Upgrade-CoworkerKeeper.ps1 or uninstall first."
 }
 
-Write-Step 'Verifying keeper package hash'
-Test-FileHash -Path $KeeperZipPath -ExpectedSha256 $KeeperSha256 -Label 'Keeper release zip'
+Write-Step 'Resolving and verifying keeper package'
+if (-not $KeeperZipPath) {
+    $KeeperZipPath = Save-KeeperReleaseZip
+}
+else {
+    Assert-KeeperZipVerified -ZipPath $KeeperZipPath -ExpectedSha256 $KeeperSha256
+}
 
 Write-Step 'Preparing WinSW wrapper'
 $resolvedWinSW = $WinSWPath

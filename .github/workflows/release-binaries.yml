@@ -193,6 +193,10 @@ jobs:
         with:
           msystem: ${{ matrix.msystem }}
           update: true
+          # Release tags never share cache scopes, so the package cache can
+          # never hit here — and its paccache prune step is flaky on
+          # windows-11-arm. Disabling it removes the failure mode entirely.
+          cache: false
           path-type: inherit
           install: ${{ matrix.install }}
 

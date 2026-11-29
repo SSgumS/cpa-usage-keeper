@@ -10,8 +10,9 @@ $script:CoworkerHealthUrl = "http://127.0.0.1:$($script:CoworkerPort)/healthz"
 
 # Pinned upstream artifacts. Hashes are verified at every install/upgrade;
 # a mismatch stops the deployment before anything is replaced.
-$script:KeeperVersion = 'v2.1.3-beta02'
+$script:KeeperVersion = 'v2.1.3-beta03'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
+$script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
 $script:WinSWVersion = 'v2.14.0'
 $script:WinSWFileName = 'WinSW-x64.exe'
 $script:WinSWSha256 = '4ebd9dc3e817f80b2bd8c18f5bfe0d550241c1d08b57bd9694777a6e56a7b24f'
@@ -47,6 +48,47 @@ function Test-FileHash {
 function Write-Step {
     param([Parameter(Mandatory)] [string] $Message)
     Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+# Release zips ship next to a checksums.txt covering every asset. Parsing the
+# matching row out of it is mechanical work no operator should do by hand.
+function Get-ReleaseChecksumRow {
+    param(
+        [Parameter(Mandatory)] [string] $ChecksumsText,
+        [Parameter(Mandatory)] [string] $AssetName
+    )
+    $pattern = '^([0-9a-fA-F]{64}) [ \*]?' + [regex]::Escape($AssetName) + '\s*$'
+    $rows = @($ChecksumsText -split "`r?`n" | Where-Object { $_ -match $pattern })
+    if ($rows.Count -ne 1) {
+        throw "Expected exactly one checksum row for $AssetName, found $($rows.Count) — the release is incomplete or corrupted."
+    }
+    return ([regex]::Match($rows[0], $pattern)).Groups[1].Value.ToLowerInvariant()
+}
+
+# Downloads checksums.txt once per invocation and verifies the keeper zip
+# against it. Used whenever the operator does not paste a hash manually —
+# which should be always.
+function Assert-KeeperZipVerified {
+    param(
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [string] $ExpectedSha256
+    )
+    if (-not $ExpectedSha256) {
+        Write-Step 'Fetching release checksums'
+        $checksumsText = (Invoke-WebRequest -Uri "$($script:KeeperReleaseDownloadBase)/checksums.txt" -UseBasicParsing).Content
+        $ExpectedSha256 = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $script:KeeperAssetName
+    }
+    Test-FileHash -Path $ZipPath -ExpectedSha256 $ExpectedSha256 -Label 'Keeper release zip'
+}
+
+# Full zero-input path: download the pinned zip into a temp file and verify it.
+function Save-KeeperReleaseZip {
+    $zipPath = Join-Path $env:TEMP $script:KeeperAssetName
+    if (-not (Test-Path -LiteralPath $zipPath)) {
+        Invoke-WebRequest -Uri "$($script:KeeperReleaseDownloadBase)/$($script:KeeperAssetName)" -OutFile $zipPath -UseBasicParsing
+    }
+    Assert-KeeperZipVerified -ZipPath $zipPath
+    return $zipPath
 }
 
 function Assert-HealthyEndpoint {

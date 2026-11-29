@@ -10,15 +10,17 @@
     incumbent keeper is never touched.
 
 .PARAMETER KeeperZipPath
-    Path to the new release zip.
+    Optional path to a pre-downloaded release zip. When omitted the script
+    downloads the pinned release itself.
 
 .PARAMETER KeeperSha256
-    Expected SHA256 of the zip from the release checksums.txt.
+    Optional SHA256 override. Almost never needed: the script fetches
+    checksums.txt from the release and verifies automatically.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string] $KeeperZipPath,
-    [Parameter(Mandatory)] [string] $KeeperSha256
+    [string] $KeeperZipPath,
+    [string] $KeeperSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,8 +35,13 @@ if (-not (Test-Path -LiteralPath $targetExe)) {
     throw 'Coworker keeper is not installed — use Install-CoworkerKeeper.ps1'
 }
 
-Write-Step 'Verifying new package hash'
-Test-FileHash -Path $KeeperZipPath -ExpectedSha256 $KeeperSha256 -Label 'Upgrade release zip'
+Write-Step 'Resolving and verifying new package'
+if (-not $KeeperZipPath) {
+    $KeeperZipPath = Save-KeeperReleaseZip
+}
+else {
+    Assert-KeeperZipVerified -ZipPath $KeeperZipPath -ExpectedSha256 $KeeperSha256
+}
 
 Write-Step 'Staging new binary'
 $stageDir = Join-Path $env:TEMP ("coworker-upgrade-" + [guid]::NewGuid().ToString('N'))
