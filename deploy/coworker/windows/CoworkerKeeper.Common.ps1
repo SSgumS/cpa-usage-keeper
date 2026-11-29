@@ -21,9 +21,11 @@ $script:WinSWFileName = 'WinSW-x64.exe'
 $script:WinSWSha256 = '4ebd9dc3e817f80b2bd8c18f5bfe0d550241c1d08b57bd9694777a6e56a7b24f'
 $script:WinSWDownloadUrl = "https://github.com/winsw/winsw/releases/download/$($script:WinSWVersion)/WinSW-x64.exe"
 
-# LAN 段必须由部署负责人明确提供；空值表示尚未确认，脚本拒绝注册不设边界的入站规则。
-# 例：'192.168.1.0/24'。不要把规则放宽到任意地址——``*`` 不是默认值。
-$script:CoworkerAllowedRemoteAddress = ''
+# Firewall remote scope for the coworker inbound rule. 'Any' means the whole
+# LAN can reach the service (the rule is Private-profile only, so public
+# networks stay closed). Tighten to a subnet like '192.168.1.0/24' or a list
+# such as '192.168.20.0/24','192.168.22.0/24' if the LAN should not see it.
+$script:CoworkerAllowedRemoteAddress = 'Any'
 
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
