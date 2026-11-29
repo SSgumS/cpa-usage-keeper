@@ -147,7 +147,7 @@ Write-Step 'Deriving coworker env from the incumbent env file'
 # never drift into its own dialect. Lines, comments, and ordering carry over
 # untouched — only the keys that must differ for a coworker are overridden,
 # and coworker-only keys are appended in one clearly marked section.
-$incumbentEnvPath = Join-Path (Split-Path -Parent $MainSqlitePath) '.env'
+$incumbentEnvPath = Join-Path $script:IncumbentAppRoot '.env'
 if (-not (Test-Path -LiteralPath $incumbentEnvPath)) {
     throw "Incumbent env file not found at $incumbentEnvPath — the coworker env is derived from it. Configure the incumbent keeper first."
 }

@@ -2,6 +2,7 @@
 # Dot-sourced by every script in this folder; never run standalone.
 
 $script:CoworkerAppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker'
+$script:IncumbentAppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper'
 $script:CoworkerConfigRoot = 'C:\Users\saeids\.cpa-usage-keeper-coworker'
 $script:CoworkerServiceName = 'CPAUsageKeeperCoworker'
 $script:CoworkerPort = 8319
