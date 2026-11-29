@@ -21,40 +21,35 @@
     the pinned release and verifies its pinned hash.
 
 .PARAMETER MainSqlitePath
-    Absolute path of the incumbent keeper app.db (read-only source).
+    Absolute path of the incumbent keeper app.db (read-only source). Defaults
+    to the standard incumbent location; override only for custom layouts.
 
-.PARAMETER CreditManagerAdminKey
-    Admin key for the credit-manager management API, collected locally and
-    written only into the ACL-protected env file.
+.PARAMETER ManagementKey
+    CPA management key (the `secret-key` under `remote-management` in CPA's
+    config.yaml). Credit Manager is a CPA plugin and adds no auth of its own,
+    so the same key serves both. Written only into the ACL-protected env file.
 
 .PARAMETER LoginPassword
     Coworker admin login password.
 
-.PARAMETER CPAManagementKey
-    CPA management key stored in the coworker env file.
-
-.PARAMETER PricingProvider
-    Provider for the pre-install pricing probe. Defaults to anthropic.
-
 .PARAMETER PricingModel
-    A live model for the pre-install pricing probe. Prompts when omitted.
+    A model name from your Credit Manager pricing list, used by the pre-install
+    pricing probe. Prompts when omitted. Pricing resolves by model only.
 
 .EXAMPLE
     .\Install-CoworkerKeeper.ps1 `
         -MainSqlitePath 'C:\Users\saeids\.cpa-usage-keeper\app.db' `
-        -CreditManagerAdminKey '<key>' -LoginPassword '<password>' -CPAManagementKey '<key>'
+        -ManagementKey '<cpa-management-key>' -LoginPassword '<password>'
 #>
 [CmdletBinding()]
 param(
     [string] $KeeperZipPath,
     [string] $KeeperSha256,
     [string] $WinSWPath,
-    [Parameter(Mandatory)] [string] $MainSqlitePath,
-    [Parameter(Mandatory)] [string] $CreditManagerAdminKey,
+    [string] $MainSqlitePath,
+    [Parameter(Mandatory)] [string] $ManagementKey,
     [Parameter(Mandatory)] [string] $LoginPassword,
-    [Parameter(Mandatory)] [string] $CPAManagementKey,
     [string] $CreditManagerBaseUrl = 'http://127.0.0.1:8317',
-    [string] $PricingProvider = 'anthropic',
     [string] $PricingModel
 )
 
@@ -62,6 +57,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
 Assert-Administrator
+
+if (-not $MainSqlitePath) {
+    $MainSqlitePath = 'C:\Users\saeids\.cpa-usage-keeper\app.db'
+}
 
 if (Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe')) {
     throw "Coworker keeper already installed at $script:CoworkerAppRoot. Use Upgrade-CoworkerKeeper.ps1 or Uninstall first."
@@ -72,12 +71,12 @@ if (Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue)
 
 Write-Step 'Checking effective pricing before installation'
 if (-not $PricingModel) {
-    $PricingModel = Read-Host "Active model for pricing provider $PricingProvider"
+    $PricingModel = Read-Host 'A model name from your Credit Manager pricing list'
 }
-$pricingKey = ConvertTo-SecureString -String $CreditManagerAdminKey -AsPlainText -Force
+$pricingKey = ConvertTo-SecureString -String $ManagementKey -AsPlainText -Force
 try {
     & (Join-Path $PSScriptRoot 'Test-CreditManagerPricingGate.ps1') `
-        -Provider $PricingProvider -Model $PricingModel -BaseUrl $CreditManagerBaseUrl -ManagementKey $pricingKey
+        -Model $PricingModel -BaseUrl $CreditManagerBaseUrl -ManagementKey $pricingKey
     if ($LASTEXITCODE -ne 0) {
         throw "Pricing pre-flight failed with exit code $LASTEXITCODE. No installation changes were made."
     }
@@ -157,7 +156,7 @@ SYNC_INTERVAL=60s
 SYNC_READ_OVERLAP=30m
 SYNC_STALE_AFTER=15m
 CREDIT_MANAGER_BASE_URL=$CreditManagerBaseUrl
-CREDIT_MANAGER_ADMIN_KEY=$CreditManagerAdminKey
+CREDIT_MANAGER_ADMIN_KEY=$ManagementKey
 PRICING_STALE_AFTER=180s
 COWORKER_REVALIDATE_INTERVAL=60s
 CONNECTED_ACCOUNTS_PAGE_SIZE=24
@@ -170,7 +169,7 @@ AUTH_ENABLED=true
 LOGIN_PASSWORD=$LoginPassword
 AUTH_SESSION_TTL=168h
 CPA_BASE_URL=$CreditManagerBaseUrl
-CPA_MANAGEMENT_KEY=$CPAManagementKey
+CPA_MANAGEMENT_KEY=$ManagementKey
 CPA_REQUEST_LOG_ACCESS_ENABLED=false
 REQUEST_TIMEOUT=30s
 LOG_LEVEL=info

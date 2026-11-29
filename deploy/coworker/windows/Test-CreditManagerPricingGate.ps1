@@ -9,8 +9,6 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\z')]
-    [string] $Provider = 'anthropic',
     [Parameter(Mandatory)]
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}\z')]
     [string] $Model,
@@ -28,7 +26,7 @@ try {
         $BaseUrl.UserInfo -or $BaseUrl.Query -or $BaseUrl.Fragment) {
         throw 'BaseUrl must be an absolute HTTP(S) URL without credentials, a query, or a fragment.'
     }
-    Write-Step "Checking Credit Manager effective pricing for $Provider / $Model"
+    Write-Step "Checking Credit Manager effective pricing for model $Model"
     if ($promptedForKey) {
         $ManagementKey = Read-Host 'CPA management key' -AsSecureString
     }
@@ -37,7 +35,9 @@ try {
     }
 
     $uri = $BaseUrl.AbsoluteUri.TrimEnd('/') + '/v0/management/credit-manager/pricing/effective'
-    $body = @{ items = @(@{ provider = $Provider; model = $Model }) } | ConvertTo-Json -Compress
+    # Pricing resolves by model only (WinningPricingRule ignores provider),
+    # so the pair intentionally omits provider.
+    $body = @{ items = @(@{ provider = ''; model = $Model }) } | ConvertTo-Json -Compress
     try {
         $headers.Authorization = 'Bearer ' + [System.Net.NetworkCredential]::new('', $ManagementKey).Password
         $response = Invoke-WebRequest -Uri $uri -Method Post -Headers $headers -Body $body `
