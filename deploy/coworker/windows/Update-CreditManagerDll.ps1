@@ -12,20 +12,34 @@
 
 .PARAMETER CreditTargetPath
     Absolute path of the live credit-manager.dll inside the CPA plugin tree.
-    This is the only input — it depends on the local CPA layout.
+
+.PARAMETER RestoreBackup
+    Restores the DLL from the adjacent backup instead of downloading a release.
 
 .EXAMPLE
     .\Update-CreditManagerDll.ps1 -CreditTargetPath 'D:\CLIProxyAPI\plugins\windows\amd64\credit-manager.dll'
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string] $CreditTargetPath
+    [Parameter(Mandatory)] [string] $CreditTargetPath,
+    [switch] $RestoreBackup
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
 Assert-Administrator
+
+$backup = "$CreditTargetPath.backup-$($script:CreditManagerVersion)"
+if ($RestoreBackup) {
+    if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) {
+        throw "Credit Manager DLL backup not found at $backup. No files were changed."
+    }
+    Write-Step "Restoring Credit Manager DLL from $backup"
+    Copy-Item -LiteralPath $backup -Destination $CreditTargetPath -Force
+    Write-Host 'Credit Manager DLL restored. Start CPA and verify pricing before running Coworker.' -ForegroundColor Green
+    return
+}
 
 Write-Step "Downloading credit-manager $($script:CreditManagerVersion) release"
 $zipPath = Join-Path $env:TEMP $script:CreditManagerAssetName
@@ -47,7 +61,6 @@ try {
     if (-not $candidate) { throw 'credit-manager.dll missing inside the release zip' }
 
     if (Test-Path -LiteralPath $CreditTargetPath) {
-        $backup = "$CreditTargetPath.backup-$($script:CreditManagerVersion)"
         Write-Step "Backing up current DLL to $backup"
         Copy-Item -LiteralPath $CreditTargetPath -Destination $backup -Force
     }

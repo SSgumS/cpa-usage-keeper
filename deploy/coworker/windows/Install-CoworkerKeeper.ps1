@@ -31,7 +31,13 @@
     Coworker admin login password.
 
 .PARAMETER CPAManagementKey
-    CPA management key, required for the credit-manager pricing gate.
+    CPA management key stored in the coworker env file.
+
+.PARAMETER PricingProvider
+    Provider for the pre-install pricing probe. Defaults to anthropic.
+
+.PARAMETER PricingModel
+    A live model for the pre-install pricing probe. Prompts when omitted.
 
 .EXAMPLE
     .\Install-CoworkerKeeper.ps1 `
@@ -47,7 +53,9 @@ param(
     [Parameter(Mandatory)] [string] $CreditManagerAdminKey,
     [Parameter(Mandatory)] [string] $LoginPassword,
     [Parameter(Mandatory)] [string] $CPAManagementKey,
-    [string] $CreditManagerBaseUrl = 'http://127.0.0.1:8317'
+    [string] $CreditManagerBaseUrl = 'http://127.0.0.1:8317',
+    [string] $PricingProvider = 'anthropic',
+    [string] $PricingModel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +68,22 @@ if (Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.
 }
 if (Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue) {
     throw "Service $script:CoworkerServiceName already exists. Use Upgrade-CoworkerKeeper.ps1 or uninstall first."
+}
+
+Write-Step 'Checking effective pricing before installation'
+if (-not $PricingModel) {
+    $PricingModel = Read-Host "Active model for pricing provider $PricingProvider"
+}
+$pricingKey = ConvertTo-SecureString -String $CreditManagerAdminKey -AsPlainText -Force
+try {
+    & (Join-Path $PSScriptRoot 'Test-CreditManagerPricingGate.ps1') `
+        -Provider $PricingProvider -Model $PricingModel -BaseUrl $CreditManagerBaseUrl -ManagementKey $pricingKey
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pricing pre-flight failed with exit code $LASTEXITCODE. No installation changes were made."
+    }
+}
+finally {
+    $pricingKey.Dispose()
 }
 
 Write-Step 'Resolving and verifying keeper package'
