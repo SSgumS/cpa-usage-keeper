@@ -93,13 +93,15 @@ Gate 'sync lanes report freshness within threshold' {
     # sync lanes。未认证时只能证明 db 存在——深度验证属于向导的浏览器检查清单。
 }
 
-Gate 'firewall rule scoped to declared LAN segment' {
+Gate 'firewall rule matches declared scope' {
     $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
     $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
     if (-not $rule) { throw 'rule missing' }
     $addressFilter = $rule | Get-NetFirewallAddressFilter
-    if ($addressFilter.RemoteAddress -eq 'Any' -or [string]::IsNullOrWhiteSpace($addressFilter.RemoteAddress)) {
-        throw 'rule allows ANY remote address — must be subnet-scoped'
+    $actual = @($addressFilter.RemoteAddress) -join ','
+    $expected = @($script:CoworkerAllowedRemoteAddress) -join ','
+    if ($actual -ne $expected) {
+        throw "rule remote scope is '$actual', expected '$expected' — re-register the service after changing CoworkerAllowedRemoteAddress"
     }
 }
 
