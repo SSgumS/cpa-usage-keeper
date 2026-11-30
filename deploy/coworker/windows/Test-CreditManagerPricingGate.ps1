@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Checks the effective pricing contract for one provider and model.
+    Checks the effective pricing contract for one model.
 
 .DESCRIPTION
     Prompts for the CPA management key unless the caller supplies a SecureString.
@@ -12,18 +12,30 @@ param(
     [Parameter(Mandatory)]
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}\z')]
     [string] $Model,
-    [uri] $BaseUrl = 'http://127.0.0.1:8317',
+    # String, not [uri]: a typed binding echoes the offending value in its own
+    # conversion error before any sanitization runs, and a credential-bearing
+    # URL would land in the console. Parse inside the sanitized boundary.
+    [string] $BaseUrl = 'http://127.0.0.1:8317',
     [securestring] $ManagementKey
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
+Assert-Pwsh7
+
 $promptedForKey = -not $PSBoundParameters.ContainsKey('ManagementKey')
 $headers = @{}
 try {
-    if (-not $BaseUrl.IsAbsoluteUri -or $BaseUrl.Scheme -notin @('http', 'https') -or
-        $BaseUrl.UserInfo -or $BaseUrl.Query -or $BaseUrl.Fragment) {
+    $parsedBase = $null
+    try {
+        $parsedBase = [uri]$BaseUrl
+    }
+    catch {
+        throw 'BaseUrl is not a valid URL.'
+    }
+    if (-not $parsedBase.IsAbsoluteUri -or $parsedBase.Scheme -notin @('http', 'https') -or
+        $parsedBase.UserInfo -or $parsedBase.Query -or $parsedBase.Fragment) {
         throw 'BaseUrl must be an absolute HTTP(S) URL without credentials, a query, or a fragment.'
     }
     Write-Step "Checking Credit Manager effective pricing for model $Model"
@@ -34,7 +46,10 @@ try {
         throw 'A management key is required.'
     }
 
-    $uri = $BaseUrl.AbsoluteUri.TrimEnd('/') + '/v0/management/credit-manager/pricing/effective'
+    # Build from the PARSED uri, not the parameter: assigning a [uri] back into
+    # the [string]-typed $BaseUrl coerces it straight back to a string, and
+    # .AbsoluteUri on that is null — every probe died before its first request.
+    $uri = $parsedBase.AbsoluteUri.TrimEnd('/') + '/v0/management/credit-manager/pricing/effective'
     # Pricing resolves by model only (WinningPricingRule ignores provider),
     # so the pair intentionally omits provider.
     $body = @{ items = @(@{ provider = ''; model = $Model }) } | ConvertTo-Json -Compress

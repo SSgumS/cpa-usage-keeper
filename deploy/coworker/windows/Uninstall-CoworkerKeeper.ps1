@@ -6,8 +6,10 @@
     Stops and removes only the named service and its firewall rule. The env
     file, database, logs, and backups are preserved by default so a reinstall
     keeps the sync state. -PurgeData additionally deletes the config root —
-    that requires -ConfirmPurge because it is irreversible. Program files are
-    always removed; the incumbent keeper is never touched.
+    that requires -ConfirmPurge because it is irreversible. Every purge guard
+    runs BEFORE anything is removed: if the target cannot be proven safe,
+    the service, firewall rule, and program tree are left fully intact.
+    Program files are always removed; the incumbent keeper is never touched.
 
 .PARAMETER PurgeData
     Also delete the coworker config/data directory.
@@ -24,46 +26,259 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
+Assert-Pwsh7
 Assert-Administrator
 
 if ($PurgeData -and -not $ConfirmPurge) {
     throw '-PurgeData deletes the coworker database, logs, and backups irreversibly. Re-run with -ConfirmPurge to proceed.'
 }
 
-$winswExe = Join-Path $script:CoworkerAppRoot 'winsw.exe'
-$winswXml = Join-Path $script:CoworkerAppRoot 'winsw.xml'
-
-Write-Step 'Removing service'
-if (Test-Path -LiteralPath $winswExe) {
-    & $winswExe stop $winswXml | Out-Null
-    & $winswExe uninstall $winswXml | Out-Null
-}
-else {
-    $service = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
-    if ($service) {
-        Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction SilentlyContinue
-        sc.exe delete $script:CoworkerServiceName | Out-Null
-    }
-}
-
-Write-Step 'Removing firewall rule'
-$ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
-Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-
-Write-Step 'Removing program files'
-if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
-    Remove-Item -LiteralPath $script:CoworkerAppRoot -Recurse -Force
+# ---------------------------------------------------------------------------
+# Purge validation — runs BEFORE any removal. If anything here throws, the
+# service, firewall rule, and program tree are all still in place, so nothing
+# is half-removed in order to discover the purge is unsafe.
+# ---------------------------------------------------------------------------
+$canon = { param($p)
+    if (-not $p) { return $null }
+    return ([IO.Path]::GetFullPath(($p -replace '/', '\'))).TrimEnd('\')
 }
 
 if ($PurgeData) {
-    # Safety check: the config root must be the coworker root, never a
-    # parent of it (e.g. a user profile or drive root).
+    Write-Step 'Validating the purge target before touching anything'
+    # The purge target must be exactly the coworker config root — never a drive
+    # root, a user profile, a parent of other data, an alias, or anything that
+    # overlaps the incumbent installation. Compare canonical resolved paths,
+    # not the configured string.
     $resolved = (Resolve-Path -LiteralPath $script:CoworkerConfigRoot -ErrorAction SilentlyContinue).Path
-    if (-not $resolved -or $resolved -ne $script:CoworkerConfigRoot) {
-        throw "Refusing to purge unexpected path: $resolved"
+    if (-not $resolved) {
+        throw "Config root $($script:CoworkerConfigRoot) does not exist — nothing to purge."
     }
+    $canonicalTarget = & $canon $resolved
+    $canonicalConfigured = & $canon $script:CoworkerConfigRoot
+    if ($canonicalTarget -ne $canonicalConfigured) {
+        throw "Refusing to purge: configured root '$canonicalConfigured' resolves to '$canonicalTarget' — a reparse point or alias. Investigate before deleting anything."
+    }
+    # Namespace identity: a local path and a UNC share can name the SAME
+    # directory with no reparse point anywhere, and lexical comparison cannot
+    # see it. Prove both sides use the same namespace, or refuse — a confirmed
+    # purge must never delete the incumbent database through an alias.
+    $targetIsUnc = $canonicalTarget.StartsWith('\\')
+    $item = Get-Item -LiteralPath $resolved -Force
+    # LinkType is only populated for tags PowerShell recognizes by name; any
+    # other reparse point leaves it null. The ReparsePoint FILE ATTRIBUTE is
+    # the authoritative signal, so check both.
+    $isReparse = { param($it) ($it.LinkType) -or (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) }
+    if (& $isReparse $item) {
+        throw "Refusing to purge: '$resolved' is a reparse point (link type: $(if ($item.LinkType) { $item.LinkType } else { 'unnamed' })) — deleting through it could hit the target."
+    }
+    # Resolve-Path does not reveal an ANCESTOR reparse point: on Windows a
+    # junction higher up can redirect the delete target even though the leaf
+    # is an ordinary directory. Walk the chain and refuse on any reparse point.
+    $probe = $item
+    while ($probe -and $probe.Parent -and $probe.Parent.FullName -ne $probe.FullName) {
+        if (& $isReparse $probe.Parent) {
+            throw "Refusing to purge: ancestor '$($probe.Parent.FullName)' is a reparse point — deletion would traverse a link."
+        }
+        $probe = $probe.Parent
+    }
+    # Two protected classes with different rules. System locations (drive root,
+    # profile, Windows) only reject exact match or target-is-parent — the
+    # coworker root legitimately lives INSIDE the user profile, so an
+    # inside-check there would make purge impossible. Incumbent paths also
+    # reject target-inside, because nesting coworker data inside the incumbent
+    # tree and purging it would hit incumbent files.
+    $systemForbidden = @(
+        "$env:SystemDrive\",
+        [Environment]::GetFolderPath('UserProfile'),
+        [Environment]::GetFolderPath('Windows')
+    )
+    foreach ($bad in $systemForbidden) {
+        $badCanonical = & $canon $bad
+        if (-not $badCanonical) { continue }
+        if ($canonicalTarget -eq $badCanonical) {
+            throw "Refusing to purge: '$canonicalTarget' is a protected system location."
+        }
+        if ($badCanonical.StartsWith("$canonicalTarget\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to purge: '$canonicalTarget' is a parent of the protected system location '$badCanonical'."
+        }
+    }
+    # The incumbent locations list must include the ACTUAL database directory —
+    # read back from the coworker env, which is where the install recorded it.
+    # When the env is missing or unparseable the real incumbent location is
+    # unknowable, and guessing defaults while a custom path exists is how
+    # incumbent data dies: refuse the purge instead of falling back.
+    $incumbentForbidden = @($script:IncumbentAppRoot, 'C:\Users\saeids\.cpa-usage-keeper')
+    $envPath = Get-CoworkerEnvPath
+    if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
+        throw "Refusing to purge: coworker env not found at $envPath — the actual incumbent database location cannot be established. Restore the env file or remove the directory manually."
+    }
+    try {
+        # Strict UTF-8 read: BOM bytes must NOT be silently stripped and invalid
+        # sequences must not degrade into replacement characters.
+        $envBytes = [IO.File]::ReadAllBytes($envPath)
+        $envText = [System.Text.UTF8Encoding]::new($false, $true).GetString($envBytes)
+        $envParsed = Read-DotenvText -Text $envText
+    }
+    catch {
+        throw "Refusing to purge: coworker env at $envPath is unparseable ($($_.Exception.Message)) — the actual incumbent database location cannot be established. No files were deleted."
+    }
+    Assert-DotenvNoCaseCollisions -Parsed $envParsed -Source $envPath
+    # Keeper trims the value before use (internal/config) — a whitespace-only
+    # value is effectively absent, and a padded real value must resolve the
+    # same here as there.
+    $mainDb = ([string]$envParsed.Entries['MAIN_SQLITE_PATH']).Trim()
+    if (-not $mainDb) {
+        throw "Refusing to purge: coworker env carries no MAIN_SQLITE_PATH — the actual incumbent database location cannot be established. No files were deleted."
+    }
+    # Keeper resolves a RELATIVE main-db path against the directory containing
+    # the .env (internal/config), never against the caller's working directory.
+    # "Relative" must mean what Go's filepath.IsAbs means, NOT .NET's
+    # IsPathRooted: .NET calls '\source\app.db' and 'C:app.db' rooted, while Go
+    # calls both relative and joins them onto the env directory. Using the .NET
+    # predicate here would canonicalize against the current drive and let a
+    # database inside the purge tree pass the guard.
+    $mainDbWin = $mainDb -replace '/', '\'
+    # Exotic NT volume prefixes ('\\?\', '\\.\', device paths) are absolute to
+    # BOTH Go and .NET but mean different trees to each — and the reparse walk
+    # below cannot safely traverse them. Refusing beats guessing.
+    if ($mainDbWin -match '^\\\\[?.]') {
+        throw "Refusing to purge: MAIN_SQLITE_PATH uses a device/extended path prefix the guard cannot verify. Resolve it to a plain path in the coworker env, or remove the directory manually."
+    }
+    $isGoAbs = ($mainDbWin -match '^[A-Za-z]:\\' -or $mainDbWin -match '^\\\\')
+    if (-not $isGoAbs) {
+        $mainDbWin = Join-Path (Split-Path -Path $envPath) $mainDbWin
+    }
+    # Namespace identity: an SMB share can expose a directory inside the purge
+    # root through a UNC path with NO reparse point anywhere, so lexical
+    # comparison sees two disjoint paths while they name one directory. If the
+    # protected path and the deletion target use different namespaces, the
+    # disjointness cannot be proven — refuse rather than risk incumbent data.
+    $mainDbIsUnc = $mainDbWin.StartsWith('\\')
+    if ($mainDbIsUnc -ne $targetIsUnc) {
+        throw "Refusing to purge: the incumbent database path and the purge target use different namespaces (UNC vs local drive) — they cannot be proven disjoint, and a share alias could resolve one into the other. Purge refused; remove the coworker directory manually after verifying the paths."
+    }
+    # Lexical canonicalization is not enough on the PROTECTED side either: an
+    # incumbent path under a junction elsewhere can point INTO the purge tree
+    # while comparing disjoint as strings. Walk the incumbent database
+    # directory's ancestors exactly like the deletion target's — any reparse
+    # point means the physical destination cannot be proven, so refuse.
+    $mainDbCanonical = & $canon $mainDbWin
+    $mainDbDirCanonical = & $canon (Split-Path -Path $mainDbWin)
+    # Walk from the FILE, not its parent: a symlinked database can have an
+    # ordinary parent outside the purge tree while the file itself resolves
+    # inside it. Checking only the parent would approve deleting incumbent data.
+    if ($mainDbCanonical -and (Test-Path -LiteralPath $mainDbCanonical)) {
+        # Walk the chain from the FILE using .Directory, not .Parent — FileInfo
+        # has no .Parent property, so a Parent-based loop silently never runs
+        # and the reparse check is decorative. Every hop including the file
+        # itself gets the attribute test.
+        # Fail closed on ANY indeterminate lookup: a PermissionDenied here means
+        # the physical location cannot be proven, and a lexically disjoint
+        # incumbent path can still resolve into the purge tree through an
+        # unreadable junction. Refusing is the only safe answer.
+        $chainPath = $mainDbCanonical
+        while ($chainPath) {
+            $chainItem = $null
+            try {
+                $chainItem = Get-Item -LiteralPath $chainPath -Force -ErrorAction Stop
+            }
+            catch {
+                throw "Refusing to purge: cannot inspect '$chainPath' in the incumbent database path ($($_.Exception.Message)) — its physical location cannot be proven. No files were deleted."
+            }
+            if (& $isReparse $chainItem) {
+                throw "Refusing to purge: '$($chainItem.FullName)' in the incumbent database path is a reparse point — its physical location cannot be proven, so the purge target cannot be proven disjoint from it. No files were deleted."
+            }
+            $parent = if ($chainItem.PSIsContainer) { $chainItem.Parent } else { $chainItem.Directory }
+            if (-not $parent -or $parent.FullName -eq $chainItem.FullName) { break }
+            $chainPath = $parent.FullName
+        }
+    }
+    elseif ($mainDbDirCanonical -and (Test-Path -LiteralPath $mainDbDirCanonical)) {
+        $dirProbePath = $mainDbDirCanonical
+        while ($dirProbePath) {
+            $dirProbe = $null
+            try {
+                $dirProbe = Get-Item -LiteralPath $dirProbePath -Force -ErrorAction Stop
+            }
+            catch {
+                throw "Refusing to purge: cannot inspect '$dirProbePath' in the incumbent database directory path ($($_.Exception.Message)) — its physical location cannot be proven. No files were deleted."
+            }
+            if (& $isReparse $dirProbe) {
+                throw "Refusing to purge: '$($dirProbe.FullName)' in the incumbent database directory path is a reparse point — its physical location cannot be proven. No files were deleted."
+            }
+            if (-not $dirProbe.Parent -or $dirProbe.Parent.FullName -eq $dirProbe.FullName) { break }
+            $dirProbePath = $dirProbe.Parent.FullName
+        }
+    }
+    if ($mainDbDirCanonical) { $incumbentForbidden += $mainDbDirCanonical }
+    if ($mainDbCanonical) { $incumbentForbidden += $mainDbCanonical }
+    foreach ($bad in $incumbentForbidden) {
+        $badCanonical = & $canon $bad
+        if (-not $badCanonical) { continue }
+        if ($canonicalTarget -eq $badCanonical) {
+            throw "Refusing to purge: '$canonicalTarget' IS an incumbent keeper location."
+        }
+        if ($badCanonical.StartsWith("$canonicalTarget\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to purge: '$canonicalTarget' is a parent of the incumbent location '$badCanonical'."
+        }
+        if ($canonicalTarget.StartsWith("$badCanonical\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to purge: '$canonicalTarget' is inside the incumbent location '$badCanonical' — purging it would hit incumbent data."
+        }
+    }
+}
+
+Write-Step 'Removing service'
+$service = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
+if ($service) {
+    Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction SilentlyContinue
+    # Guard the native call exactly like Register: a nonzero exit must not skip
+    # the verification below, and a launch error must not abort the uninstall.
+    $savedNativePref = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & sc.exe delete $script:CoworkerServiceName | Out-Null
+        $deleteExit = $LASTEXITCODE
+    }
+    catch {
+        Write-Host "WARNING: could not invoke sc.exe delete: $($_.Exception.Message)" -ForegroundColor Red
+        $deleteExit = -1
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $savedNativePref
+    }
+    if ($deleteExit -ne 0) {
+        Write-Host "WARNING: sc.exe delete exited $deleteExit for $script:CoworkerServiceName" -ForegroundColor Red
+    }
+}
+$stillThere = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
+if ($stillThere) {
+    throw "Service $script:CoworkerServiceName still exists after removal attempt (status $($stillThere.Status)). Resolve it in services.msc before deleting files."
+}
+
+Write-Step 'Removing firewall rule'
+# One shared predicate across Register and Uninstall — only delete when the
+# shape matches what this toolset creates, so a foreign same-named rule
+# survives the uninstall.
+$ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
+$rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+if ($rule) {
+    $owned = Test-CoworkerFirewallRuleOwned -Rule $rule -Port $script:CoworkerPort
+    if ($owned) {
+        $rule | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    }
+    else {
+        Write-Host "  rule $ruleName exists but its shape is foreign — leaving it untouched" -ForegroundColor DarkYellow
+    }
+}
+
+Write-Step 'Removing program files'
+if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
+    Remove-Item -LiteralPath $script:CoworkerAppRoot -Recurse -Force -ErrorAction Stop
+}
+
+if ($PurgeData) {
     Write-Host 'Purging coworker config and data (irreversible).' -ForegroundColor Yellow
-    Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force
+    Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force -ErrorAction Stop
 }
 else {
     Write-Host "Configuration and data preserved at $($script:CoworkerConfigRoot)" -ForegroundColor Green
