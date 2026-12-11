@@ -78,3 +78,40 @@ jobs:
             echo "prerelease=${prerelease}"
           } >> "${GITHUB_OUTPUT}"
           echo "Validated ${GITHUB_REF_NAME} on ${branch}; Homebrew formula: ${formula}"
+
+      # The Windows coworker bundle is assembled at this tag, and its scripts
+      # carry a functional KeeperVersion pin (the installer refuses a binary
+      # whose --version differs). A tagged commit that forgot to bump the pin
+      # would produce a bundle that can never install, so fail the whole
+      # release here — this job gates both the Docker and binary publishes.
+      - name: Require KeeperVersion pin to match the release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin_file=deploy/coworker/windows/CoworkerKeeper.Common.ps1
+          if [[ ! -f "${pin_file}" ]]; then
+            echo "${pin_file} is missing; the KeeperVersion pin cannot be verified." >&2
+            exit 1
+          fi
+
+          # Read line by line with any trailing CR stripped, so the match holds
+          # for LF and CRLF checkouts alike.
+          pin_pattern=$'^\\$script:KeeperVersion = \'([^\']+)\'$'
+          pins=()
+          while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%$'\r'}"
+            if [[ "${line}" =~ ${pin_pattern} ]]; then
+              pins+=("${BASH_REMATCH[1]}")
+            fi
+          done < "${pin_file}"
+
+          if [[ "${#pins[@]}" -ne 1 ]]; then
+            echo "Expected exactly one KeeperVersion pin in ${pin_file}, found ${#pins[@]}." >&2
+            exit 1
+          fi
+          if [[ "${pins[0]}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "KeeperVersion pin '${pins[0]}' does not match tag '${GITHUB_REF_NAME}'." >&2
+            echo "Bump \$script:KeeperVersion in ${pin_file} in the tagged commit." >&2
+            exit 1
+          fi
+          echo "KeeperVersion pin matches ${GITHUB_REF_NAME}."

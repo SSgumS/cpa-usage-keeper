@@ -4,14 +4,22 @@
 $script:CoworkerAppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker'
 $script:IncumbentAppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper'
 $script:CoworkerConfigRoot = 'C:\Users\saeids\.cpa-usage-keeper-coworker'
-# The keeper database lives in WORK_DIR, which is <config root>\data — the
-# config root itself stays read-only for the service account so the env file
-# inside it cannot be rewritten or deleted by the service. See the ACL layout
-# in Install-CoworkerKeeper.ps1.
-$script:CoworkerDataRoot = "$($script:CoworkerConfigRoot)\data"
+# WORK_DIR IS the config root: it holds only the database, logs, backups and
+# tmp — never secrets. The .env lives next to the exe in the app root, which
+# Program Files' default admin-only-write ACL already protects, so no custom
+# config-root lockdown exists to keep in sync.
 $script:CoworkerServiceName = 'CPAUsageKeeperCoworker'
+# The fixed managed script inventory: every capture, rollback, refresh and
+# uninstall decision uses THIS list — never a directory glob, so a stray file
+# in either folder can neither infiltrate a recovery point nor be destroyed.
+$script:CoworkerManagedScriptNames = @(
+    'CoworkerKeeper.Common.ps1', 'Install-CoworkerKeeper.ps1',
+    'Register-CoworkerKeeperService.ps1', 'Rollback-CoworkerKeeper.ps1',
+    'Test-CoworkerKeeperDeployment.ps1', 'Test-CreditManagerPricingGate.ps1',
+    'Uninstall-CoworkerKeeper.ps1', 'Update-CreditManagerDll.ps1',
+    'Upgrade-CoworkerKeeper.ps1'
+)
 $script:CoworkerPort = 8319
-$script:IncumbentKeeperHealthUrl = 'http://127.0.0.1:8318/healthz'
 # Both keepers derive health URLs from their effective config, not a hardcoded
 # root: the coworker inherits APP_BASE_PATH through the env file, and the
 # INCUMBENT has its own .env in the same format, which may itself carry a base
@@ -32,17 +40,17 @@ function Join-UrlPathSegments {
 }
 
 function Get-KeeperHealthUrl {
-    param([Parameter(Mandatory)] [string] $EnvFilePath, [int] $Port)
+    param([Parameter(Mandatory)] [string] $EnvFilePath, [int] $Port, [string] $ParserPath)
     $base = ''
     if (Test-Path -LiteralPath $EnvFilePath -PathType Leaf) {
         try {
-            $parsed = Read-DotenvText -Text ([System.Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($EnvFilePath)))
+            $entries = Read-DotenvEntries -EnvFilePath $EnvFilePath -ParserPath $ParserPath
             $baseKey = $null
-            foreach ($k in $parsed.Entries.Keys) {
+            foreach ($k in $entries.Keys) {
                 if ([string]::Equals($k, 'APP_BASE_PATH', [System.StringComparison]::OrdinalIgnoreCase)) { $baseKey = $k; break }
             }
             if ($baseKey) {
-                $base = ([string]$parsed.Entries[$baseKey]).Trim()
+                $base = ([string]$entries[$baseKey]).Trim()
                 # The keeper REJECTS a nonempty relative base path; silently
                 # prefixing '/' would probe a route it refuses to serve.
                 if ($base -and -not $base.StartsWith('/')) {
@@ -59,28 +67,24 @@ function Get-KeeperHealthUrl {
             }
         }
         catch {
+            # Only CONTENT parse failures fall back to a root probe — the env
+            # file being garbled is a downstream gate problem. Parser resolution
+            # or execution failures indicate a broken deployment tool and must
+            # surface as themselves, never as a misleading health failure.
+            if ($_.Exception.Message -notmatch 'env-file-parse|env-file-invalid|env-file-unreadable') {
+                throw
+            }
             $base = ''
         }
     }
     return "http://127.0.0.1:$Port$(Join-UrlPathSegments -BasePath $base -Suffix 'healthz')"
 }
 
-# CoworkerHealthUrl is only the pre-env default: when the inherited config
-# carries APP_BASE_PATH, every health endpoint lives under that prefix and a
-# root-level probe 404s on a perfectly healthy keeper. Get-CoworkerHealthUrls
-# derives the real ones from the deployed env wherever it exists.
-$script:CoworkerHealthUrl = "http://127.0.0.1:$($script:CoworkerPort)/healthz"
+# When the inherited config carries APP_BASE_PATH, every health endpoint
+# lives under that prefix and a root-level probe 404s on a perfectly healthy
+# keeper. Get-CoworkerHealthUrls derives the real ones from the deployed env
+# wherever it exists.
 $script:CoworkerServiceIdentity = "NT SERVICE\$($script:CoworkerServiceName)"
-# Handoff file Register writes to prove exactly what firewall action it took
-# (created / reconciled / none) — the caller must never infer it from a probe.
-# Computed lazily: $env:TEMP is a Windows assumption and can be unset when the
-# shared core is dot-sourced off-host (the test harnesses), and evaluating it
-# eagerly here would break every consumer.
-$script:CoworkerFwHandoffPath = Join-Path ([System.IO.Path]::GetTempPath()) 'coworker-firewall-handoff.txt'
-# Proof-written by Register only AFTER winsw.xml is exclusively created — its
-# presence is the ownership fact Install uses before deleting the XML on
-# unwind, so a foreign file that appeared mid-install is never removed.
-$script:CoworkerXmlHandoffPath = Join-Path ([System.IO.Path]::GetTempPath()) 'coworker-xml-created-handoff.txt'
 
 # ---------------------------------------------------------------------------
 # Durable install journal. Every in-memory ownership ledger (files, ACLs,
@@ -92,7 +96,10 @@ $script:CoworkerXmlHandoffPath = Join-Path ([System.IO.Path]::GetTempPath()) 'co
 # refuses to start and points at it: fail-closed recovery, never guessing.
 # ---------------------------------------------------------------------------
 function Get-CoworkerJournalPath {
-    return Join-Path $script:CoworkerConfigRoot 'install-journal.txt'
+    # The journal lives in the admin-controlled app root, not the service-
+    # writable WORK_DIR: a service account must never rewrite the only
+    # compensation record a crash recovery has.
+    return Join-Path $script:CoworkerAppRoot 'install-journal.txt'
 }
 
 function Start-CoworkerJournal {
@@ -111,7 +118,7 @@ function Start-CoworkerJournal {
     # describe (removing an empty dir is idempotent and documented). Any
     # mutation that carries operator data happens strictly AFTER a successful
     # journal create, so no data-bearing change can precede its own record.
-    New-Item -ItemType Directory -Force -Path $script:CoworkerConfigRoot | Out-Null
+    New-Item -ItemType Directory -Force -Path $script:CoworkerAppRoot | Out-Null
     # Exclusive create: a journal that already exists belongs to another
     # attempt (or a crash) and must never be silently overwritten.
     $fs = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -153,10 +160,19 @@ function Complete-CoworkerJournal {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
     [IO.File]::AppendAllText($path, "status=$Status`n", [System.Text.UTF8Encoding]::new($false))
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    # A surviving journal is the crash record — deleting it is only "complete"
+    # when it verifiably no longer exists. A silent failure here would leave
+    # status=completed behind and falsely accuse every later install.
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        throw "Journal $path could not be removed — delete it manually before the next operation; a leftover status=completed journal blocks retries."
+    }
 }
 
 # Pinned upstream artifacts. Hashes are verified at every install/upgrade;
 # a mismatch stops the deployment before anything is replaced.
+# Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
+# WinSWSha256 lines below (release-policy.yml, binary-release.yml): keep each as
+# a single `$script:Name = 'value'` line.
 $script:KeeperVersion = 'v2.1.3-beta03'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
@@ -167,7 +183,9 @@ $script:CreditManagerDownloadBase = "https://github.com/SSgumS/credit-manager/re
 # WinSW v3 = self-contained single-file .NET 8; runs on a vanilla Windows x64
 # machine with no .NET runtime installed, which is why it is the pinned asset.
 # Upstream publishes no checksums for v3 alphas, so this hash was computed from
-# the downloaded release asset and is the trust anchor for every install.
+# the downloaded release asset and is the trust anchor for every install. Release
+# CI bundles this exact asset into the Windows zip after re-checking it against
+# this pin, so the bundle lane and the download lane prove the same bytes.
 $script:WinSWVersion = 'v3.0.0-alpha.11'
 $script:WinSWFileName = 'WinSW-x64.exe'
 $script:WinSWSha256 = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
@@ -347,318 +365,11 @@ function Wait-HealthyEndpoint {
 }
 
 function Get-CoworkerEnvPath {
-    return Join-Path $script:CoworkerConfigRoot '.env'
-}
-
-# ---------------------------------------------------------------------------
-# godotenv-compatible parsing/writing.
-#
-# The keeper reads its env with godotenv v1.5.1, whose real grammar is wider
-# than the naive KEY=value split: `export ` prefix, whitespace around the
-# separator, `:` as an alternative separator, dotted/lowercase keys, single
-# and double quotes with different escaping, inline comments on unquoted
-# values only when preceded by whitespace, and $VAR/${VAR} expansion from
-# keys parsed earlier in the same file, last duplicate wins. Anything the
-# scripts write that does not match this grammar either corrupts credentials
-# (password containing ` #` or `$`) or silently loses overrides. These helpers
-# implement exactly that grammar so transform output round-trips.
-# ---------------------------------------------------------------------------
-
-# Byte-faithful port of godotenv v1.5.1's stream parser (parser.go). The
-# previous line-based implementation diverged in ways that corrupt real files:
-# keys are case-SENSITIVE in godotenv (Go maps) but PowerShell hashtables
-# collapse them; quoted values may span newlines; the expansion regex eats
-# unmatched braces and parens; the quote trim strips ALL leading/trailing
-# quote bytes regardless of escaping. Parsing on the UTF-8 bytes is safe
-# because every structural character in the grammar is ASCII and multi-byte
-# UTF-8 sequences never contain ASCII bytes.
-#
-# Returns: Entries = ordinal-casesensitive ordered map key -> value (last
-# duplicate wins, same as godotenv), Lines = ordered list of statements:
-# { Kind = 'entry', Key, Value } interleaved with { Kind = 'gap', Raw } —
-# gaps are the verbatim whitespace/comment text between statements so the
-# merge can round-trip trivia. Anything godotenv would reject throws here too.
-function Read-DotenvText {
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Text)
-    # godotenv normalizes CRLF globally before parsing — even inside quotes.
-    $normalized = $Text -replace "`r`n", "`n"
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalized)
-    $n = $bytes.Length
-
-    # godotenv's custom isSpace byte set: \t \v \f \r space 0x85 0xA0 — notably
-    # WITHOUT line feed. unicode.IsSpace (used for statement-start skipping)
-    # adds LF. Int comparisons throughout — never byte-cast a wide char.
-    $isSpaceNoLF = { param($i) $i -eq 9 -or $i -eq 11 -or $i -eq 12 -or $i -eq 13 -or $i -eq 32 -or $i -eq 0x85 -or $i -eq 0xA0 }
-    $isSpaceByte = { param($i) $i -eq 10 -or (& $isSpaceNoLF $i) }
-    $decode = { param($b, $s, $len) [System.Text.Encoding]::UTF8.GetString($b, $s, $len) }
-    # Trim custom-isSpace chars off both ends of a decoded string, matching
-    # godotenv's TrimFunc exactly — .NET's Trim() would also eat Unicode
-    # spaces godotenv keeps.
-    $trimCustom = { param($s)
-        $a = 0
-        $z = $s.Length - 1
-        while ($a -le $z -and (& $isSpaceNoLF ([int][char]$s[$a]))) { $a++ }
-        while ($z -ge $a -and (& $isSpaceNoLF ([int][char]$s[$z]))) { $z-- }
-        if ($z -lt $a) { return '' }
-        return $s.Substring($a, $z - $a + 1)
-    }
-
-    # Length of the whitespace sequence at a byte position per unicode.IsSpace
-    # (Go's statement-boundary whitespace test), or 0 when the bytes there are
-    # not whitespace. Single-byte cases use the byte table; multibyte UTF-8
-    # sequences are decoded and checked against the Unicode White Space
-    # category, because a leading U+00A0/U+2000/... must skip exactly like Go.
-    # .NET char.IsWhiteSpace covers the same table as Go's unicode.IsSpace.
-    $unicodeSpaceLen = { param($upos)
-        if ($upos -ge $n) { return 0 }
-        $b0 = $bytes[$upos]
-        if ($b0 -lt 0x80) {
-            if ((& $isSpaceByte $b0)) { return 1 }
-            return 0
-        }
-        $len = 0
-        if (($b0 -band 0xE0) -eq 0xC0) { $len = 2 }
-        elseif (($b0 -band 0xF0) -eq 0xE0) { $len = 3 }
-        elseif (($b0 -band 0xF8) -eq 0xF0) { $len = 4 }
-        else { return 0 }
-        if (($upos + $len) -gt $n) { return 0 }
-        $ch = [System.Text.Encoding]::UTF8.GetString($bytes, $upos, $len)[0]
-        if ([char]::IsWhiteSpace($ch)) { return $len }
-        return 0
-    }
-
-    # Decoded rune at a byte position: @{ Len = byte length; Code = code point }.
-    # godotenv's isSpace is a RUNE predicate used through bytes.TrimLeftFunc /
-    # IndexFunc, which decode UTF-8 — so U+00A0 (bytes C2 A0) trims as space
-    # there while a byte-wise test sees 0xC2 and does not. Every whitespace
-    # boundary must therefore compare code points, not bytes.
-    $runeAt = { param($rpos)
-        $b0 = $bytes[$rpos]
-        $len = 1
-        if (($b0 -band 0xE0) -eq 0xC0) { $len = 2 }
-        elseif (($b0 -band 0xF0) -eq 0xE0) { $len = 3 }
-        elseif (($b0 -band 0xF8) -eq 0xF0) { $len = 4 }
-        if (($rpos + $len) -gt $n) { $len = 1 }
-        $code = if ($len -eq 1) { [int]$b0 } else { [int][char]([System.Text.Encoding]::UTF8.GetString($bytes, $rpos, $len)[0]) }
-        return @{ Len = $len; Code = $code }
-    }
-    # godotenv's custom isSpace rune set: \t \v \f \r space 0x85 0xA0.
-    $isSpaceRune = { param($code) $code -eq 9 -or $code -eq 11 -or $code -eq 12 -or $code -eq 13 -or $code -eq 32 -or $code -eq 0x85 -or $code -eq 0xA0 }
-    # Byte position of the first non-(custom isSpace) rune at or after a pos.
-    $skipSpaceRunes = { param($spos)
-        while ($spos -lt $n) {
-            $r = & $runeAt $spos
-            if (-not (& $isSpaceRune $r.Code)) { break }
-            $spos += $r.Len
-        }
-        return $spos
-    }
-
-    $result = [ordered]@{
-        Entries = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
-        Lines   = [System.Collections.Generic.List[object]]::new()
-    }
-
-    $pos = 0
-    while ($true) {
-        # --- getStatementStart: skip unicode whitespace; skip comment lines ---
-        $start = $pos
-        while ($true) {
-            while ($start -lt $n) {
-                $ulen = (& $unicodeSpaceLen $start)
-                if ($ulen -eq 0) { break }
-                $start += $ulen
-            }
-            if ($start -ge $n) { $start = -1; break }
-            if ($bytes[$start] -ne 0x23) { break }  # '#'
-            $nl = $start
-            while ($nl -lt $n -and $bytes[$nl] -ne 10) { $nl++ }
-            if ($nl -ge $n) { $start = -1; break }
-            $start = $nl + 1
-        }
-        if ($start -lt 0) {
-            if ($pos -lt $n) {
-                $result.Lines.Add([pscustomobject]@{ Kind = 'gap'; Raw = (& $decode $bytes $pos ($n - $pos)) })
-            }
-            break
-        }
-        if ($start -gt $pos) {
-            $result.Lines.Add([pscustomobject]@{ Kind = 'gap'; Raw = (& $decode $bytes $pos ($start - $pos)) })
-        }
-
-        # --- locateKeyName ---
-        # rune-wise space skipping: godotenv uses bytes.TrimLeftFunc(src, isSpace),
-        # which decodes UTF-8 code points before testing.
-        $p = & $skipSpaceRunes $start
-        # strip lowercase 'export' exactly, only when followed by a space RUNE
-        if (($p + 6) -le $n -and (& $decode $bytes $p 6) -ceq 'export') {
-            if (($p + 6) -lt $n) {
-                $rAfter = & $runeAt ($p + 6)
-                if (& $isSpaceRune $rAfter.Code) {
-                    $p += 6
-                    $p = & $skipSpaceRunes $p
-                }
-            }
-        }
-        # godotenv errors "zero length string" when nothing remains after the
-        # export/space trimming — a file ending in a bare 'export ' statement
-        # is invalid there, not an empty-key entry.
-        if ($p -ge $n) { throw 'zero length string' }
-        $keyEnd = -1
-        $sepEnd = -1
-        $i = $p
-        while ($i -lt $n) {
-            $b = $bytes[$i]
-            if ((& $isSpaceNoLF $b)) { $i++; continue }
-            if ($b -eq 0x3D -or $b -eq 0x3A) {  # '=' ':'
-                $keyEnd = $i
-                $sepEnd = $i + 1
-                break
-            }
-            if ($b -eq 0x5F) { $i++; continue }  # '_'
-            $ch = [char]$b
-            if ([char]::IsLetter($ch) -or [char]::IsNumber($ch) -or $b -eq 0x2E) { $i++; continue }
-            # No source fragment: the surrounding text may be a credential.
-            throw "unexpected character '$([char]$b)' at byte offset $i in a variable name"
-        }
-        if ($keyEnd -ge 0) {
-            $key = (& $decode $bytes $p ($keyEnd - $p))
-            # godotenv trims trailing unicode whitespace off the key only.
-            $key = $key.TrimEnd()
-        }
-        else {
-            # No separator before EOF: godotenv yields the pathological empty
-            # key with the whole rest as its value. Bug-for-bug faithful.
-            $key = ''
-            $sepEnd = $p
-        }
-        $vp = if ($keyEnd -ge 0) { $sepEnd } else { $p }
-        # Rune-wise: bytes.TrimLeftFunc(src[offset:], isSpace) after the separator.
-        $vp = & $skipSpaceRunes $vp
-
-        # --- extractVarValue ---
-        $value = ''
-        $restPos = $vp
-        if ($vp -lt $n -and ($bytes[$vp] -eq 0x27 -or $bytes[$vp] -eq 0x22)) {  # '\'' '"'
-            $quote = $bytes[$vp]
-            $end = -1
-            for ($j = $vp + 1; $j -lt $n; $j++) {
-                if ($bytes[$j] -eq $quote -and $bytes[$j - 1] -ne 0x5C) { $end = $j; break }
-            }
-            if ($end -lt 0) {
-                # No source fragment, no key name: an unterminated quoted value
-                # is precisely the case where the quoted text is a password.
-                throw "unterminated quoted value starting at byte offset $vp"
-            }
-            # godotenv trims ALL leading/trailing quote bytes from the raw
-            # segment — escape-agnostic. A content-final escaped quote is eaten
-            # by this trim, which is why the writer must reject such values.
-            $lo = $vp
-            $hi = $end - 1
-            while ($lo -le $hi -and $bytes[$lo] -eq $quote) { $lo++ }
-            while ($hi -ge $lo -and $bytes[$hi] -eq $quote) { $hi-- }
-            $inner = if ($hi -ge $lo) { (& $decode $bytes $lo ($hi - $lo + 1)) } else { '' }
-            if ($quote -eq 0x22) {
-                $inner = Expand-DotenvEscapes -Value $inner
-                $value = Expand-DotenvValue -Value $inner -Entries $result.Entries
-            }
-            else {
-                $value = $inner
-            }
-            $restPos = $end + 1
-        }
-        else {
-            # Unquoted: to end of line, then strip the LAST whitespace-preceded
-            # hash scanning backward — 'foo # comment # more' keeps 'foo # comment'.
-            $eol = $vp
-            while ($eol -lt $n -and $bytes[$eol] -ne 10 -and $bytes[$eol] -ne 13) { $eol++ }
-            $line = if ($eol -gt $vp) { (& $decode $bytes $vp ($eol - $vp)) } else { '' }
-            $endOfVar = $line.Length
-            if ($endOfVar -gt 0) {
-                for ($k = $endOfVar - 1; $k -gt 0; $k--) {
-                    if ($line[$k] -eq '#') {
-                        if ((& $isSpaceNoLF ([int][char]$line[$k - 1]))) { $endOfVar = $k; break }
-                    }
-                }
-            }
-            $v = (& $trimCustom $line.Substring(0, $endOfVar))
-            $value = Expand-DotenvValue -Value $v -Entries $result.Entries
-            $restPos = $eol
-        }
-
-        $result.Entries[$key] = $value
-        $result.Lines.Add([pscustomobject]@{ Kind = 'entry'; Key = $key; Value = $value })
-        $pos = $restPos
-    }
-    return $result
-}
-
-# Mirrors godotenv's expandEscapes exactly, in its exact order. Pass 1 scans
-# NON-OVERLAPPING backslash pairs left to right (regex `\\.`) and translates
-# only lowercase \n and \r — comparisons must be case-SENSITIVE (-ceq) because
-# PowerShell -eq ignores case and would turn `\N` into a newline godotenv
-# never produces. Pass 2 (regex `\\([^$])`) strips the backslash before any
-# non-$ character in what remains — `\$` keeps its backslash so
-# expandVariables can still recognize it as an escaped dollar.
-function Expand-DotenvEscapes {
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Value)
-    $pass1 = [regex]::Replace($Value, '\\(.)', {
-        param($m)
-        $c = $m.Groups[1].Value
-        if ($c -ceq 'n') { return "`n" }
-        if ($c -ceq 'r') { return "`r" }
-        return $m.Value
-    })
-    return $pass1 -replace '\\([^$])', '$1'
-}
-
-# Faithful port of godotenv's expandVariables, regex included:
-#   (\\)?(\$)(\()?\{?([A-Z0-9_]+)?\}?
-# Consequences that look wrong but are correct: the brace and its close are
-# both optional, so '${A' expands and '$A}' eats the brace; the '(\()?' group
-# means '$(A)' EXPANDS (the upstream dead-code check never inhibits it); a
-# backslash-escaped match drops only the backslash and stays literal; unknown
-# keys expand to empty; lowercase/dotted names are outside the charset and
-# stay literal. Keys are compared ordinally — godotenv maps are case-sensitive.
-function Expand-DotenvValue {
-    param(
-        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Value,
-        [Parameter(Mandatory)] $Entries
-    )
-    return [regex]::Replace($Value, '(\\)?(\$)(\()?\{?([A-Z0-9_]+)?\}?', {
-        param($m)
-        if ($m.Groups[1].Success -and $m.Groups[1].Value -eq '\') {
-            return $m.Value.Substring(1)
-        }
-        $name = $m.Groups[4].Value
-        if ($name.Length -gt 0) {
-            if ($Entries.Contains($name)) { return [string]$Entries[$name] }
-            return ''
-        }
-        return $m.Value
-    })
-}
-
-# Emits a key in a form godotenv reads back as that same key. A key whose own
-# text begins with 'export' followed by whitespace would be re-stripped by
-# locateKeyName on reparse — 'export LABEL=v' reads back as key 'LABEL', a
-# silent rename of a valid inherited key. Prepending another 'export ' makes
-# the parser strip exactly one prefix and keep the real name.
-# True when a key begins with 'export' followed by one of godotenv's custom
-# isSpace bytes (tab, vtab, formfeed, CR, space, 0x85, 0xA0) — the exact
-# condition under which locateKeyName would strip the prefix on reparse.
-function Test-DotenvExportPrefix {
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Key)
-    if ($Key.Length -le 6) { return $false }
-    if (-not $Key.StartsWith('export', [System.StringComparison]::Ordinal)) { return $false }
-    $c = [int][char]$Key[6]
-    return ($c -eq 9 -or $c -eq 11 -or $c -eq 12 -or $c -eq 13 -or $c -eq 32 -or $c -eq 0x85 -or $c -eq 0xA0)
-}
-
-function Format-DotenvKeyForEmission {
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Key)
-    if (Test-DotenvExportPrefix -Key $Key) { return "export $Key" }
-    return $Key
+    # Beside the exe, exactly like the incumbent keeper: the service reads its
+    # own directory by default (no -env argument), and the parent Program
+    # Files directory is admin-only-writable, so the service can read but never
+    # rewrite or delete the credentials.
+    return Join-Path $script:CoworkerAppRoot '.env'
 }
 
 # godotenv v1.5.1's loadFile builds a Go map and applies it with os.Setenv in
@@ -721,88 +432,6 @@ function Get-DotenvInheritanceRisks {
     return $risks
 }
 
-# Serializes one value so godotenv reads back exactly the same string.
-# Single quotes are fully literal in godotenv and cannot contain a quote
-# character, so values with a single quote fall back to double-quoted with
-# the correct escapes; plain safe values stay bare for readability.
-function ConvertTo-DotenvValue {
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Value)
-    # Ordinal everywhere: PowerShell's culture-aware comparisons treat zero-width
-    # characters (U+200D, U+FEFF) as empty — a nonzero-length secret must never
-    # collapse into '' or falsely match a suffix check.
-    if ($Value.Length -eq 0) { return "''" }
-    # Bare-first, proven by round-trip: godotenv unquoted values keep interior
-    # whitespace (only the ends are trimmed), so `C:\Program Files\` is a
-    # perfectly valid bare value even though it contains spaces. Quoting when
-    # bare would do is not wrong, but REFUSING a valid bare value outright is.
-    # The proof is ordinal re-parse through the same grammar the keeper reads.
-    # Only newlines are excluded up front: an unquoted '#' is only a comment
-    # when preceded by whitespace, and the round-trip below proves whether a
-    # given spelling survives. Skipping '#' here would refuse `abc#def\` that
-    # both Go and this reader parse to identical bytes.
-    if (-not ($Value.Contains("`n") -or $Value.Contains("`r"))) {
-        # A failed bare PARSE is a failed candidate, not a writer failure —
-        # a value beginning with a quote character can be unparseable bare yet
-        # perfectly representable in quotes. Fall through instead of throwing.
-        try {
-            $reparsed = Read-DotenvText -Text "K=$Value"
-            if ([string]::Equals([string]$reparsed.Entries['K'], $Value, [System.StringComparison]::Ordinal)) {
-                return $Value
-            }
-        }
-        catch {
-            # bare candidate unparseable — fall through to quoted serialization
-        }
-    }
-    # godotenv's quote-terminator scan treats ANY quote preceded by a backslash
-    # as escaped — it does not understand that \\ is an escaped backslash. A
-    # value ending in '\' therefore makes godotenv skip the closing quote and
-    # corrupt every following line of the env file. There is no serialization
-    # that survives this; reject loudly instead of corrupting the file.
-    if ($Value.EndsWith('\', [System.StringComparison]::Ordinal)) {
-        throw "Cannot serialize env value ending in a backslash: godotenv would misparse the closing quote. Change the value (e.g. remove the trailing backslash)."
-    }
-    # Single quotes are the preferred path when the value contains no single
-    # quote AND no carriage return: content is fully literal and godotenv's
-    # stream parser carries a bare LF inside quotes fine. A CR is different —
-    # godotenv normalizes every CRLF pair to LF before parsing, so a literal
-    # CRLF inside single quotes silently becomes LF and the value changes
-    # bytes on reparse. Such values take the double-quoted path, where \r is
-    # escaped to two ASCII bytes and survives normalization untouched.
-    if (-not $Value.Contains("'") -and -not $Value.Contains("`r")) {
-        return "'" + $Value + "'"
-    }
-    # A value ending in a double quote is NOT automatically unrepresentable:
-    # godotenv trims trailing quote bytes off the raw segment, but if the final
-    # escaped quote is followed by an expansion that yields nothing, the trim
-    # stops on the expansion text and the quote survives. Emit that form and
-    # PROVE it by re-parsing — so a key that happens to define the pad name
-    # cannot silently corrupt the value.
-    if ($Value.EndsWith('"', [System.StringComparison]::Ordinal)) {
-        $escapedQ = $Value -replace '\\', '\\' -replace '\$', '\$'
-        $escapedQ = $escapedQ -replace '"', '\"' -replace "`n", '\n' -replace "`r", '\r'
-        $pad = '__COWORKER_EMPTY_PAD__'
-        $candidate = '"' + $escapedQ + '${' + $pad + '}"'
-        try {
-            $rp = Read-DotenvText -Text "K=$candidate"
-            if ([string]::Equals([string]$rp.Entries['K'], $Value, [System.StringComparison]::Ordinal)) {
-                return $candidate
-            }
-        }
-        catch {
-            # fall through to the loud rejection below
-        }
-        throw "Cannot serialize env value ending in a double quote: no byte-exact spelling survived re-parsing (the pad key may be defined in this env). Change the value."
-    }
-    # Escape order matters: backslashes first, then the rest, or the escapes
-    # themselves get re-escaped. $ must be neutralized inside double quotes or
-    # godotenv expands it. Literal newlines are escaped here because the
-    # double-quoted form is the fallback — single quotes carry them raw.
-    $escaped = $Value -replace '\\', '\\' -replace '\$', '\$'
-    $escaped = $escaped -replace '"', '\"' -replace "`n", '\n' -replace "`r", '\r'
-    return '"' + $escaped + '"'
-}
-
 # Writes text as UTF-8 without BOM. godotenv v1.5.1 has no BOM handling: BOM
 # bytes corrupt the first key and the keeper refuses to start. WinSW's XML
 # reader is fine either way, but one writer keeps this uniform.
@@ -853,11 +482,12 @@ function ConvertTo-GoCleanPath {
 }
 
 function Get-CoworkerHealthUrls {
+    param([string] $ParserPath)
     $base = ''
     $envPath = Get-CoworkerEnvPath
     if (Test-Path -LiteralPath $envPath -PathType Leaf) {
         try {
-            $entries = Read-CoworkerEnv
+            $entries = Read-CoworkerEnv -ParserPath $ParserPath
             # Case-insensitive lookup: godotenv keys are case-sensitive in the
             # FILE, but Windows environment variables are not — the keeper
             # reads APP_BASE_PATH from the process env, where any case spelling
@@ -882,8 +512,14 @@ function Get-CoworkerHealthUrls {
             }
         }
         catch {
-            # Unparseable env: fall back to root URLs — the deployment gate
-            # will surface the real problem downstream.
+            # Same contract as Get-KeeperHealthUrl: only CONTENT parse failures
+            # fall back to root URLs. Parser resolution/hash/exec failures are a
+            # tampered or broken deployment tool and must surface as themselves
+            # — a rollback lane interpreting them as "unhealthy keeper" would
+            # undo a perfectly good deployment.
+            if ($_.Exception.Message -notmatch 'env-file-parse|env-file-invalid|env-file-unreadable') {
+                throw
+            }
             $base = ''
         }
     }
@@ -894,21 +530,472 @@ function Get-CoworkerHealthUrls {
     }
 }
 
-# Legacy reader used by the deployment gates; replaced by Read-DotenvText but
-# kept as a thin wrapper so every consumer shares exactly one grammar.
+# Reads a dotenv file through the bundled Go parser and returns the entries as
+# an ordinal (case-sensitive) dictionary — the same shape the retired parser
+# produced, so consumers need no case handling of their own. Parse failure is
+# never a silent empty map: the caller decides what absence means, but a file
+# that exists and does not parse is always an error.
+function Read-DotenvEntries {
+    param(
+        [Parameter(Mandatory)] [string] $EnvFilePath,
+        [string] $ParserPath
+    )
+    $result = Invoke-CoworkerDeployParser -Command 'dotenv' -File $EnvFilePath -ParserPath $ParserPath
+    $entries = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    foreach ($e in @($result.entries)) {
+        if (-not $entries.ContainsKey([string]$e.key)) {
+            $entries[[string]$e.key] = [string]$e.value
+        }
+    }
+    return $entries
+}
+
+# Legacy reader used by the deployment gates — thin wrapper so every consumer
+# shares exactly one parse path: the bundled Go helper.
 function Read-CoworkerEnv {
+    param([string] $ParserPath)
     $path = Get-CoworkerEnvPath
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Coworker env file not found at $path — install first."
     }
-    # Strict bytes-level read, same policy as the installer: ReadAllText strips
-    # a UTF-8 BOM and substitutes U+FFFD for malformed sequences, so a file
-    # godotenv REJECTS would be silently accepted here and the gate would
-    # validate a different value than the keeper reads.
-    $parsed = Read-DotenvText -Text ([System.Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($path)))
-    # godotenv keys are case-sensitive; a plain @{} hashtable would collapse
-    # case-distinct keys, so consumers get the ordinal dictionary itself.
-    return $parsed.Entries
+    return ,(Read-DotenvEntries -EnvFilePath $path -ParserPath $ParserPath)
+}
+
+# ---------------------------------------------------------------------------
+# Deployment parser boundary.
+#
+# Every .env, CPA command-line, or CPA config.yaml read goes through the
+# coworker-deploy-parser Go helper (cmd/coworker-deploy-parser) — never a
+# hand-written PowerShell grammar. One function owns BOTH resolution (where the
+# binary comes from) and invocation (how it is run), so no caller can invent its
+# own fallback.
+#
+# Trust model: no digest is hardcoded. Release CI builds the parser and ships it
+# in the Windows zip's coworker-deploy\ folder, so it is trusted through that
+# zip's row in the release checksums.txt — the same chain
+# Assert-KeeperZipVerified applies to the keeper zip. An explicit -ParserPath
+# can additionally be hash-checked with -ParserSha256.
+#
+# Resolution order (no download lane):
+#   1. explicit -ParserPath (offline administration)
+#   2. the bundle copy beside these scripts — before the installed copy because
+#      the folder being run is the authoritative generation, and the INSTALLED
+#      parser is the one an upgrade is replacing
+#   3. the installed copy in the app root
+# scripts/build-coworker-deploy-parser.sh confirms the parser source still builds.
+# ---------------------------------------------------------------------------
+
+function Resolve-CoworkerDeployParser {
+    param(
+        [string] $ParserPath,
+        [string] $ParserSha256
+    )
+    if ($ParserSha256 -and -not $ParserPath) {
+        throw '-ParserSha256 verifies an explicit -ParserPath and cannot be used without one.'
+    }
+    if ($ParserPath) {
+        if (-not (Test-Path -LiteralPath $ParserPath -PathType Leaf)) {
+            throw "Deployment parser not found at $ParserPath (explicit path)"
+        }
+        # The native launcher does not use PowerShell's relative path resolution.
+        $resolvedPath = Convert-Path -LiteralPath $ParserPath -ErrorAction Stop
+        if ($ParserSha256) {
+            Test-FileHash -Path $resolvedPath -ExpectedSha256 $ParserSha256 -Label 'coworker-deploy-parser'
+        }
+        return $resolvedPath
+    }
+
+    $searched = @()
+    if ($PSScriptRoot) {
+        $searched += (Join-Path $PSScriptRoot 'coworker-deploy-parser.exe')
+    }
+    $searched += (Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe')
+    # Running from the install folder makes both paths identical; one probe is
+    # enough and the not-found message must not list the same path twice.
+    $searched = @($searched | Select-Object -Unique)
+    foreach ($candidate in $searched) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+
+    $lookedAt = ($searched | ForEach-Object { "  $_" }) -join "`n"
+    throw @"
+Deployment parser (coworker-deploy-parser.exe) not found. Looked at:
+$lookedAt
+Fix one of:
+  1. Run these scripts from the coworker-deploy\ folder of the Windows release zip (it ships the parser beside the scripts), or
+  2. Restore coworker-deploy-parser.exe into the install folder ($($script:CoworkerAppRoot)) from that zip, or
+  3. Pass -ParserPath <exe> (Install-CoworkerKeeper.ps1 also accepts -ParserSha256 to hash-check it).
+"@
+}
+
+# Parser requests may carry secrets, so pass them only on stdin, not
+# on the command line or in logs.
+function Invoke-CoworkerDeployParser {
+    param(
+        [Parameter(Mandatory)] [ValidateSet('dotenv', 'dotenv-derive', 'cpa-command', 'yaml-plugins-dir')] [string] $Command,
+        [string] $File,
+        [object] $Request,
+        [string] $ParserPath
+    )
+    $exe = Resolve-CoworkerDeployParser -ParserPath $ParserPath
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exe
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.ArgumentList.Add($Command)
+    if ($File) {
+        $psi.ArgumentList.Add('--file')
+        $psi.ArgumentList.Add($File)
+    }
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    # Async drains start BEFORE the stdin write: a child that never reads its
+    # stdin would otherwise stall the write outside the timeout bound.
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    if ($null -ne $Request) {
+        $json = if ($Request -is [string]) { $Request } else { $Request | ConvertTo-Json -Compress -Depth 8 }
+        # Async write, then a bounded wait: Close() flushes synchronously and
+        # would block outside the 30s bound on a child that never reads. The
+        # payload is small, so an incomplete write within 5s means a hung
+        # child, which the kill path below handles.
+        $writeTask = $proc.StandardInput.WriteAsync($json)
+        [void]$writeTask.Wait(5000)
+    }
+    try { $proc.StandardInput.Close() } catch { }
+    if (-not $proc.WaitForExit(30000)) {
+        try { $proc.Kill() } catch { }
+        throw "coworker-deploy-parser $Command did not exit within 30s"
+    }
+    $out = $outTask.GetAwaiter().GetResult()
+    $errText = $errTask.GetAwaiter().GetResult()
+    if ($proc.ExitCode -ne 0) {
+        # stderr carries only a fixed diagnostic category by design — safe to
+        # include; stdout is empty on failure.
+        throw "coworker-deploy-parser $Command failed (exit $($proc.ExitCode)): $errText"
+    }
+    if (-not $out.Trim()) {
+        throw "coworker-deploy-parser $Command produced no output"
+    }
+    try {
+        return ($out | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch {
+        throw "coworker-deploy-parser $Command returned malformed JSON"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Atomic protected env publish.
+#
+# The defect this fixes: the old flow wrote secret bytes into a staging file
+# and only THEN locked its DACL — the plaintext sat under the inherited
+# (possibly permissive) descriptor in between — and published through
+# Move-Item -Force, whose PowerShell provider may delete the destination
+# first, so a failure mid-move strands either nothing or the wrong bytes.
+# Here the staging file never exists without its final DACL: .NET's
+# FileSystemAclExtensions.Create applies the security descriptor AT creation,
+# before one byte of secret is written. Publish is a single .NET File.Move in
+# the same directory (a rename, not a copy), so the target path either shows
+# the old bytes or the new protected bytes — never a half-written secret and
+# never nothing.
+# ---------------------------------------------------------------------------
+
+# Builds the standard env-file security descriptor: SYSTEM and Administrators
+# full control, the service identity read-only, nothing inherited.
+function New-CoworkerEnvFileSecurity {
+    $sec = [System.Security.AccessControl.FileSecurity]::new()
+    $sec.SetAccessRuleProtection($true, $false)
+    # Well-known SIDs, not localized names: 'NT AUTHORITY\SYSTEM' is
+    # 'NT-AUTORITÄT\SYSTEM' on a German Windows and the throw would land
+    # mid-install with secrets half-written. SIDs are language-independent.
+    foreach ($grant in @(
+        @{ Identity = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'); Rights = 'FullControl' },
+        @{ Identity = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'); Rights = 'FullControl' },
+        @{ Identity = $script:CoworkerServiceIdentity; Rights = 'Read' }
+    )) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $grant.Identity, $grant.Rights, 'None', 'None', 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    return ,$sec
+}
+
+# Publishes rendered env text to TargetPath with no unprotected instant.
+# Replacement lane: the old bytes are copied to a unique protected backup
+# BEFORE the rename, and the pair is recorded in PreservedPairs so the unwind
+# restores them. Create lane: the final path is claimed only by the rename.
+function Publish-CoworkerEnv {
+    param(
+        [Parameter(Mandatory)] [string] $TargetPath,
+        [Parameter(Mandatory)] [string] $EnvText,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.List[object]] $PreservedPairs,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.List[string]] $CreatedFiles
+    )
+    $targetExists = Test-Path -LiteralPath $TargetPath -PathType Leaf
+    $stage = "$TargetPath.staging-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    # The staging file carries the fresh secret from the moment of creation
+    # until the rename consumes it. NO failure lane may leave it behind, and
+    # it is invisible to the unwind (not in CreatedFiles/PreservedPairs) —
+    # hence one finally covering the whole publish, not just the rename.
+    try {
+        $sec = New-CoworkerEnvFileSecurity
+        # CreateNew + the DACL in one call: the file exists ONLY under its final
+        # protection, and a name collision fails rather than clobbering.
+        $fs = [System.IO.FileSystemAclExtensions]::Create(
+            [System.IO.FileInfo]::new($stage),
+            [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None,
+            4096,
+            [System.IO.FileOptions]::None,
+            $sec)
+        try {
+            $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($EnvText)
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)  # to disk before the rename — not just the OS cache
+        }
+        finally { $fs.Close() }
+        # Breadcrumb only: the finally below removes the stage on EVERY path,
+        # so crash recovery must never be pointed at it as a recovery source.
+        Add-CoworkerJournalEntry "env-stage-attempted=$stage"
+
+        if ($targetExists) {
+            # Preserve prior bytes into an equally protected file BEFORE
+            # touching the live one: the unwind must never re-publish plaintext
+            # credentials under a permissive inherited descriptor.
+            $backup = "$TargetPath.preserved-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            $bsec = New-CoworkerEnvFileSecurity
+            $bytes = [IO.File]::ReadAllBytes($TargetPath)
+            $bfs = [System.IO.FileSystemAclExtensions]::Create(
+                [System.IO.FileInfo]::new($backup),
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None,
+                4096,
+                [System.IO.FileOptions]::None,
+                $bsec)
+            try {
+                $bfs.Write($bytes, 0, $bytes.Length)
+                $bfs.Flush($true)
+            }
+            finally { $bfs.Close() }
+            # Tracked only once the backup is durable: a Create/Write failure
+            # must not leave a ledger record pointing at a truncated copy that
+            # the unwind would then present as a valid recovery source.
+            $PreservedPairs.Add([pscustomobject]@{ Target = $TargetPath; Backup = $backup; Sddl = $null; IsEnv = $true })
+            # The prior DACL travels with the pair: restoration must bring back
+            # the operator's descriptor, not the stricter one this attempt
+            # invented.
+            $priorSddl = (Get-Acl -LiteralPath $TargetPath).Sddl
+            # The record exists (created above); attach the descriptor now that
+            # it is readable.
+            foreach ($tracked in @($PreservedPairs)) {
+                if ($tracked -and $tracked.Backup -eq $backup) { $tracked.Sddl = $priorSddl }
+            }
+            # The prior descriptor is the operator's security posture — crash
+            # recovery must restore it, and memory dies with the process.
+            Add-CoworkerJournalEntry "env-replace=$TargetPath|backup=$backup|sddl=$priorSddl"
+        }
+
+        # One same-directory rename. overwrite=$true is legitimate ONLY in the
+        # recorded-replacement lane — every other overwrite would be foreign.
+        [IO.File]::Move($stage, $TargetPath, $targetExists)
+        if (-not $targetExists) {
+            $CreatedFiles.Add($TargetPath)
+            Add-CoworkerJournalEntry "env-create=$TargetPath"
+        }
+    }
+    finally {
+        # After a successful move the stage no longer exists — this is a no-op.
+        Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Proven-delta directory grants.
+#
+# .NET's AddAccessRule merges same-SID Allow ACEs that share inheritance flags
+# by OR-ing their masks, so "undo what we added" can never be derived from the
+# shape of the result — a pre-existing grant may have absorbed the addition.
+# These two functions therefore record, per SID, the EXACT explicit Allow ACEs
+# before the change and the expected set after it, and undo only when the live
+# DACL still matches that expected set exactly. Anything else is ambiguous and
+# left alone: removing an ACE merely because it looks like ours is how
+# pre-existing operator grants die.
+# ---------------------------------------------------------------------------
+
+# Captures the explicit (non-inherited) Allow ACEs of one SID on a path as
+# comparable records: rights (with Synchronize masked off, since .NET adds it
+# to every ACE it writes), inheritance, propagation.
+function Get-CoworkerSidAclState {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Sid
+    )
+    $syncBit = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
+    $acl = Get-Acl -LiteralPath $Path
+    $records = @()
+    foreach ($ace in @($acl.Access)) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        if ($ace.IsInherited) { continue }
+        try {
+            $aceSid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        catch { continue }
+        if ($aceSid -ne $Sid) { continue }
+        $records += [pscustomobject]@{
+            Rights      = ([int]$ace.FileSystemRights -band (-bnot $syncBit))
+            Inheritance = [int]$ace.InheritanceFlags
+            Propagation = [int]$ace.PropagationFlags
+        }
+    }
+    return ,@($records | Sort-Object Rights, Inheritance, Propagation)
+}
+
+# Adds one additive inheritable grant for the service identity on a directory,
+# recording the before/expected-after state into the caller's snapshot list.
+# If coverage already exists (an ACE that already grants at least the wanted
+# rights with the same inheritance), this is a no-op with no mutation record.
+function Grant-CoworkerDirectoryAccess {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [ValidateSet('Modify', 'ReadAndExecute', 'Read')] [string] $Rights,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.List[object]] $AclSnapshots
+    )
+    $sid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $wantRights = [int][System.Security.AccessControl.FileSystemRights]::$Rights
+    $syncBit = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+
+    $before = Get-CoworkerSidAclState -Path $Path -Sid $sid
+    # Coverage test: an explicit Allow for this SID that already includes every
+    # wanted right bit with full container+object inheritance makes this a no-op.
+    $covered = $false
+    foreach ($rec in $before) {
+        # InheritanceFlags say where the ACE applies; PropagationFlags say
+        # whether it applies HERE at all. An InheritOnly-propagated ACE covers
+        # children but grants nothing on this directory — it must not count.
+        if (($rec.Rights -band $wantRights) -eq ($wantRights -band (-bnot $syncBit)) -and
+            ($rec.Inheritance -band [int]$inherit) -eq [int]$inherit -and
+            $rec.Propagation -eq [int][System.Security.AccessControl.PropagationFlags]::None) {
+            $covered = $true
+            break
+        }
+    }
+    if ($covered) {
+        Write-Host "  suitable grant for the service identity already present on $Path — no-op" -ForegroundColor DarkYellow
+        return
+    }
+
+    $acl = Get-Acl -LiteralPath $Path
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $script:CoworkerServiceIdentity, $Rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+
+    # Proven-delta record: the undo may run only while the live DACL still
+    # shows exactly these before/after states for this SID.
+    $after = Get-CoworkerSidAclState -Path $Path -Sid $sid
+    $AclSnapshots.Add([pscustomobject]@{
+        Path        = $Path
+        GrantSid    = $sid
+        BeforeAces  = $before
+        AfterAces   = $after
+        Rights      = $Rights
+    })
+    Add-CoworkerJournalEntry "grant-added=$Path|rights=$Rights"
+}
+
+# Compares two sorted ACE-record sets for exact equality.
+function Test-CoworkerAclStateEqual {
+    param($A, $B)
+    $aa = @($A); $bb = @($B)
+    if ($aa.Count -ne $bb.Count) { return $false }
+    for ($i = 0; $i -lt $aa.Count; $i++) {
+        if ($aa[$i].Rights -ne $bb[$i].Rights -or
+            $aa[$i].Inheritance -ne $bb[$i].Inheritance -or
+            $aa[$i].Propagation -ne $bb[$i].Propagation) { return $false }
+    }
+    return $true
+}
+
+# Reverses exactly one proven grant delta. Three live states are safe to act
+# on: the before-state (someone already undid it — nothing to do) and the
+# after-state (undo the exact difference). ANY other state means intervening
+# edits we cannot reason about — leave the DACL untouched and report.
+# Returns $true when the path needs no further attention, $false on ambiguity.
+function Undo-CoworkerDirectoryGrant {
+    param(
+        [Parameter(Mandatory)] $Snapshot
+    )
+    $live = Get-CoworkerSidAclState -Path $Snapshot.Path -Sid $Snapshot.GrantSid
+    if (Test-CoworkerAclStateEqual -A $live -B $Snapshot.BeforeAces) {
+        return $true  # already back at the pre-install state
+    }
+    if (-not (Test-CoworkerAclStateEqual -A $live -B $Snapshot.AfterAces)) {
+        return $false  # intervening edits — ambiguity, leave alone
+    }
+    # Reverse the exact delta: remove every ACE in After that is not in Before,
+    # and restore any Before ACE whose mask was merged (widened) by the grant.
+    $syncBit = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
+    $acl = Get-Acl -LiteralPath $Snapshot.Path
+    # Exact-removal pass: ACEs present in After but absent from Before.
+    foreach ($afterAce in @($Snapshot.AfterAces)) {
+        $stillInBefore = $false
+        foreach ($beforeAce in @($Snapshot.BeforeAces)) {
+            if ($beforeAce.Rights -eq $afterAce.Rights -and
+                $beforeAce.Inheritance -eq $afterAce.Inheritance -and
+                $beforeAce.Propagation -eq $afterAce.Propagation) { $stillInBefore = $true; break }
+        }
+        if ($stillInBefore) { continue }
+        # Find the matching live ACE and remove exactly it.
+        foreach ($ace in @($acl.Access)) {
+            if ($ace.AccessControlType -ne 'Allow' -or $ace.IsInherited) { continue }
+            try {
+                $aceSid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            }
+            catch { continue }
+            if ($aceSid -ne $Snapshot.GrantSid) { continue }
+            $rightsNoSync = [int]$ace.FileSystemRights -band (-bnot $syncBit)
+            if ($rightsNoSync -eq $afterAce.Rights -and
+                [int]$ace.InheritanceFlags -eq $afterAce.Inheritance -and
+                [int]$ace.PropagationFlags -eq $afterAce.Propagation) {
+                [void]$acl.RemoveAccessRule($ace)
+                break
+            }
+        }
+    }
+    # Restore pass: a Before ACE whose mask was widened by merging must come
+    # back at its original mask. If the merge target survived removal above,
+    # re-add the original shape — .NET re-merges masks on add, so this only
+    # runs after the widened ACE was removed.
+    foreach ($beforeAce in @($Snapshot.BeforeAces)) {
+        $presentExact = $false
+        foreach ($afterAce in @($Snapshot.AfterAces)) {
+            if ($beforeAce.Rights -eq $afterAce.Rights -and
+                $beforeAce.Inheritance -eq $afterAce.Inheritance -and
+                $beforeAce.Propagation -eq $afterAce.Propagation) { $presentExact = $true; break }
+        }
+        if ($presentExact) { continue }
+        $inheritFlags = [System.Security.AccessControl.InheritanceFlags]$beforeAce.Inheritance
+        $propFlags = [System.Security.AccessControl.PropagationFlags]$beforeAce.Propagation
+        $restored = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $script:CoworkerServiceIdentity, [System.Security.AccessControl.FileSystemRights]$beforeAce.Rights, $inheritFlags, $propFlags, 'Allow')
+        [void]$acl.AddAccessRule($restored)
+    }
+    Set-Acl -LiteralPath $Snapshot.Path -AclObject $acl -ErrorAction Stop
+    # Verify, never assume: the live state must now equal the before-state.
+    $final = Get-CoworkerSidAclState -Path $Snapshot.Path -Sid $Snapshot.GrantSid
+    return (Test-CoworkerAclStateEqual -A $final -B $Snapshot.BeforeAces)
 }
 
 # ---------------------------------------------------------------------------
@@ -922,6 +1009,89 @@ function Read-CoworkerEnv {
 # breaks the whole LAN-visible design. Register and Test share this one
 # implementation so the writer and the gate can never diverge.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# SCM existence probe.
+#
+# The defect this fixes (#2/#3): cleanup lanes used Get-Service with errors
+# suppressed, so "the service does not exist" and "I could not find out" both
+# produced $null — and the null either authorized deletion of a live service's
+# files or blocked a legitimate retry. The probe answers exactly one question
+# with exit codes, never localized text: sc.exe query exit 0 means present,
+# exit 1060 means definitively absent, and EVERYTHING else (access denied 5,
+# RPC failure 1722, launch failure, any other code) is an error — indeterminate
+# must never silently read as absent.
+# ---------------------------------------------------------------------------
+
+# Returns 'Present', 'Absent', or 'PendingDeletion' (sc 1072 — a delete is in
+# flight and the service may still be running). Any other code throws.
+# Translates a CIM StartMode (+ DelayedAutoStart) into the sc.exe start=
+# token. One implementation for every lane: Install's commit, Upgrade's
+# restore, Rollback's restore and Register's repair each used to carry their
+# own copy, and a divergence there silently mis-restores a service's boot
+# policy. Returns $null for an unknown mode so callers decide how loudly to
+# complain.
+function ConvertTo-ScStartMode {
+    param([string] $Mode, [bool] $DelayedAuto)
+    switch ($Mode) {
+        'Auto' { if ($DelayedAuto) { return 'delayed-auto' } else { return 'auto' } }
+        'Manual' { return 'demand' }
+        'Disabled' { return 'disabled' }
+        default { return $null }
+    }
+}
+
+# Applies an sc.exe start= value. Throws on nonzero exit — callers that need
+# best-effort behavior wrap this in their own try/catch.
+function Set-CoworkerServiceStartMode {
+    param([Parameter(Mandatory)] [string] $ScStartMode)
+    $saved = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & sc.exe config $script:CoworkerServiceName start= $ScStartMode | Out-Null
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $saved
+    }
+    if ($code -ne 0) {
+        throw "sc.exe config start= $ScStartMode failed with exit code $code — set the service startup type manually in services.msc."
+    }
+}
+
+function Test-CoworkerServicePresence {
+    $savedPref = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & sc.exe query $script:CoworkerServiceName | Out-Null
+        $code = $LASTEXITCODE
+    }
+    catch {
+        throw "SCM probe for $($script:CoworkerServiceName) could not run: $($_.Exception.Message)"
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $savedPref
+    }
+    if ($code -eq 0) { return 'Present' }
+    if ($code -eq 1060) { return 'Absent' }
+    if ($code -eq 1072) { return 'PendingDeletion' }
+    throw "SCM probe for $($script:CoworkerServiceName) returned exit code $code — service state is indeterminate; refusing to treat it as absent."
+}
+
+# Bounded wait for definitive absence after a delete. sc.exe marks services
+# for deletion while handles remain open — a successful delete call is NOT
+# proof the service is gone. Throws on timeout or indeterminate probe.
+function Wait-CoworkerServiceAbsent {
+    param([int] $TimeoutSeconds = 20)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        # PendingDeletion (1072) is not absence — the service still exists
+        # until the last handle closes — but it IS progress: keep polling.
+        if ((Test-CoworkerServicePresence) -eq 'Absent') { return }
+        Start-Sleep -Milliseconds 600
+    }
+    throw "Service $($script:CoworkerServiceName) was not definitively absent within ${TimeoutSeconds}s — it may be marked-for-deletion with open handles or still stopping."
+}
 
 # Returns $true when the active firewall state already allows inbound TCP to
 # the coworker port from the declared remote scope — whether by a pre-existing

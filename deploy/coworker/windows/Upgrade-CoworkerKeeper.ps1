@@ -22,7 +22,8 @@
 [CmdletBinding()]
 param(
     [string] $KeeperZipPath,
-    [string] $KeeperSha256
+    [string] $KeeperSha256,
+    [string] $ParserPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,35 @@ Assert-Administrator
 $targetExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
 if (-not (Test-Path -LiteralPath $targetExe)) {
     throw 'Coworker keeper is not installed — use Install-CoworkerKeeper.ps1'
+}
+
+# Layout migration is deliberately NOT automated (§ plan out-of-scope), but the
+# detector must key on EVIDENCE OF THE OLD CONTRACT, not on stray files: a
+# legacy uninstall preserves the config-root .env and data\app.db by design,
+# so a mere existence test would refuse forever while its own advice (reinstall)
+# cannot satisfy it. The authoritative signal is the installed winsw.xml: the
+# old generation passed `-env <config root>\.env` and set <workingdirectory> to
+# the config root; this generation passes no -env and works from the app root.
+$installedXml = Join-Path $script:CoworkerAppRoot 'winsw.xml'
+if (Test-Path -LiteralPath $installedXml -PathType Leaf) {
+    $xmlText = [IO.File]::ReadAllText($installedXml)
+    $legacyEnvArg = $xmlText -match '-env\s+"?[^"<]*\.cpa-usage-keeper-coworker[\\/]\.env'
+    $legacyWorkDir = $xmlText -match '<workingdirectory>[^<]*\.cpa-usage-keeper-coworker[\\/]?</workingdirectory>'
+    if ($legacyEnvArg -or $legacyWorkDir) {
+        throw @"
+This installation uses the PRE-MIGRATION layout (winsw.xml still passes -env and
+runs from the config root) and cannot be upgraded in place:
+  Nothing was changed. Choose one:
+  1. Uninstall-CoworkerKeeper.ps1  (no -PurgeData), delete the stale
+     $($script:CoworkerConfigRoot)\.env and $($script:CoworkerConfigRoot)\data yourself
+     (or move data\app.db to $($script:CoworkerConfigRoot)\app.db first to keep the
+     database), then run Install-CoworkerKeeper.ps1 — Install adopts an existing
+     app.db in the config root.
+  2. Migrate manually: copy the old .env next to the exe, move data\app.db
+     (+ -wal/-shm) into the config root, rewrite winsw.xml (drop the -env
+     argument, set <workingdirectory> to the app root), then re-run this script.
+"@
+    }
 }
 
 Write-Step 'Resolving and verifying new package'
@@ -50,13 +80,16 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 try {
     Expand-Archive -LiteralPath $KeeperZipPath -DestinationPath $stageDir -Force
     $stagedExe = Get-ChildItem -Path $stageDir -Recurse -Filter 'cpa-usage-keeper.exe' | Select-Object -First 1
-    if (-not $stagedExe) { throw 'cpa-usage-keeper.exe missing inside the release zip' }
+    if (-not $stagedExe) {
+        throw 'cpa-usage-keeper.exe missing inside the release zip'
+    }
     $stagedVersion = (& $stagedExe.FullName --version 2>&1 | Out-String).Trim()
-    # Exit code matters as much as output: stderr is merged above, so a crashing
-    # binary's diagnostic would otherwise pass a bare non-empty check.
-    if ($LASTEXITCODE -ne 0) { throw "staged binary --version exited $LASTEXITCODE — the verified zip does not prove this host can run it" }
-    Write-Host "  staged version: $stagedVersion"
-    if (-not $stagedVersion) { throw 'staged binary produced no version output' }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Staged binary --version exited $LASTEXITCODE — the verified zip does not prove this host can run it"
+    }
+    if ($stagedVersion -cne $script:KeeperVersion) {
+        throw "Staged binary --version '$stagedVersion' does not match the pinned $($script:KeeperVersion)"
+    }
 }
 catch {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -69,27 +102,129 @@ catch {
 # unrecoverable changes outside every recovery point. The refresh moves to the
 # post-gate commit where it is backed up into the recovery point.
 
-Write-Step 'Stopping service before capturing recovery point'
+Write-Step 'Disabling service before capturing recovery point'
+# Disable BEFORE stop (#4): a Stopped observation alone does not cancel queued
+# restart actions — the SCM recovery configuration can bring the keeper back
+# up mid-snapshot, which is exactly how a torn WAL set is produced. The
+# original start mode is recorded and only ever restored once a complete,
+# verified generation is safe to run.
+$originalStartMode = $null
+$originalDelayedAuto = $false
+# sc.exe start= takes auto|demand|disabled|delayed-auto; CIM reports
+# Auto|Manual|Disabled plus a separate DelayedAutoStart bit. Mapping one to
+# the other inline is how 'manual' (invalid) reaches sc.exe — one helper does
+# the translation and every restore path uses it.
+function Restore-CoworkerStartMode {
+    param([string] $Mode, [bool] $DelayedAuto)
+    if (-not $Mode) { return }
+    $scMode = ConvertTo-ScStartMode -Mode $Mode -DelayedAuto $DelayedAuto
+    if (-not $scMode) { throw "Unsupported original service start mode '$Mode' — restore it manually in services.msc." }
+    Set-CoworkerServiceStartMode -ScStartMode $scMode
+}
+
+# Best-effort variant for compensation lanes: a failed restore must WARN and
+# attach to the compensation-incomplete record, never throw over — throwing
+# here would mask the original error that started the unwind.
+function Restore-CoworkerStartModeQuietly {
+    param([string] $Mode, [bool] $DelayedAuto)
+    if (-not $Mode) { return }
+    try {
+        Restore-CoworkerStartMode -Mode $Mode -DelayedAuto $DelayedAuto
+    }
+    catch {
+        Write-Host "WARNING: could not restore the service start mode ($($_.Exception.Message)) — set it manually in services.msc." -ForegroundColor Red
+    }
+}
+
+# Exit-code probe first: a NULL CIM result otherwise means both "no service"
+# and "could not read the service", and the unreadable case would silently
+# skip the disable guard with queued restarts still armed.
+$upgradePresence = Test-CoworkerServicePresence
+if ($upgradePresence -eq 'PendingDeletion') {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw "Service $($script:CoworkerServiceName) is marked for deletion — it still exists and may be running. Wait for the deletion to complete in services.msc before upgrading."
+}
+if ($upgradePresence -ne 'Present') {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw "Service $($script:CoworkerServiceName) is not present — nothing to upgrade. Install first."
+}
+$svcWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
+if (-not $svcWmi) {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw "Service $($script:CoworkerServiceName) is present but its configuration is unreadable — cannot capture the start mode; refusing to proceed."
+}
+if ($svcWmi) {
+    $originalStartMode = $svcWmi.StartMode
+    $originalDelayedAuto = [bool]$svcWmi.DelayedAutoStart
+    if ($originalStartMode -eq 'Disabled') {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "Service $($script:CoworkerServiceName) is already disabled — it was left that way deliberately. Enable it before upgrading."
+    }
+    $savedPrefDisable = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        & sc.exe config $script:CoworkerServiceName start= disabled | Out-Null
+        $disableCode = $LASTEXITCODE
+    }
+    catch {
+        $disableCode = -1
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $savedPrefDisable
+    }
+    if ($disableCode -ne 0) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "Could not disable the service before upgrade (sc.exe config exit code $disableCode) — refusing to proceed with restart still configured."
+    }
+    # Null CIM is verification FAILURE, not success: the whole point is to
+    # prove restarts cannot be queued before the database is snapshotted, and
+    # an unreadable state proves nothing.
+    $svcAfterDisable = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
+    if (-not $svcAfterDisable) {
+        if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "Service start mode unreadable after disabling — cannot verify the disable took effect; refusing to snapshot."
+    }
+    if ($svcAfterDisable.StartMode -ne 'Disabled') {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "Service start mode verified as '$($svcAfterDisable.StartMode)' after disabling — refusing to snapshot under a possible queued restart."
+    }
+}
 try {
     Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction Stop
 }
 catch {
+    # Restore the start mode we changed: a failed upgrade must not leave the
+    # service disabled at boot. Quiet variant — a failed restore must never
+    # mask the original stop error.
+    if ($originalStartMode) {
+        Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
+    }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw "Service stop failed: $($_.Exception.Message) — refusing to snapshot a database whose writer may still be running."
 }
-# Prove the writer stopped with POSITIVE evidence: SCM must report Stopped, or
-# the service must be verifiably absent. A swallowed lookup failure is
-# indeterminate, not proof — snapshotting a possibly-live database yields a
-# torn set whose WAL frames may never be recoverable.
-$svcErr = $null
-$svc = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue -ErrorVariable svcErr
-if ($svcErr -and @($svcErr).Count -gt 0) {
-    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    throw "Could not query service state ($(@($svcErr)[0])) — cannot prove the writer stopped; refusing to snapshot a possibly live database."
+# Prove the writer stopped: the service must report Stopped or be definitively
+# absent. The SCM probe separates "absent" from "unreadable"; an indeterminate
+# answer refuses the snapshot.
+$svcState = $null
+try {
+    $presenceGate = Test-CoworkerServicePresence
+    if ($presenceGate -eq 'PendingDeletion') {
+        throw "service is marked for deletion — it may still be running; cannot prove the writer stopped."
+    }
+    if ($presenceGate -eq 'Present') {
+        $svcState = Get-Service -Name $script:CoworkerServiceName -ErrorAction Stop
+    }
 }
-if ($svc -and $svc.Status -ne 'Stopped') {
+catch {
+    if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    throw "Service still reports $($svc.Status) after stop — refusing to snapshot a live database."
+    throw "Could not establish service state ($($_.Exception.Message)) — cannot prove the writer stopped; refusing to snapshot a possibly live database."
+}
+if ($svcState -and $svcState.Status -ne 'Stopped') {
+    if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw "Service still reports $($svcState.Status) after stop — refusing to snapshot a live database."
 }
 
 Write-Step 'Capturing recovery point'
@@ -116,10 +251,38 @@ try {
     $currentVersion = (& $targetExe --version 2>&1 | Out-String).Trim()
     Write-Utf8NoBom -Path (Join-Path $stagingDir 'version.txt') -Text ($currentVersion + "`n")
 
+    # Capture the retiring script generation INTO the recovery point (#6):
+    # rollback must return the exact scripts matching the binary it restores,
+    # or the deployment gate's version pin comes from the wrong generation.
+    # All nine installed scripts are required — an incomplete set can never
+    # silently perform a binary-only rollback.
+    $scriptsBackupDir = Join-Path $stagingDir 'scripts-backup'
+    New-Item -ItemType Directory -Force -Path $scriptsBackupDir | Out-Null
+    $scriptNames = $script:CoworkerManagedScriptNames
+    foreach ($name in $scriptNames) {
+        $installedScript = Join-Path $script:CoworkerAppRoot $name
+        if (-not (Test-Path -LiteralPath $installedScript -PathType Leaf)) {
+            throw "installed script $name missing from $($script:CoworkerAppRoot) — the recovery point would be incomplete; refusing to capture."
+        }
+        Copy-Item -LiteralPath $installedScript -Destination (Join-Path $scriptsBackupDir $name) -Force -ErrorAction Stop
+    }
+    Write-Utf8NoBom -Path (Join-Path $scriptsBackupDir 'scripts-backup.txt') -Text (
+        "replaced=$($scriptNames -join ',')`nabsent=`n")
+
+    # The deployment parser belongs to the script generation: a rollback must
+    # restore the parser that shipped with the retiring scripts, or the old
+    # generation runs against a binary it was never built with.
+    $installedParser = Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe'
+    $script:upgradeHadParser = $false
+    if (Test-Path -LiteralPath $installedParser -PathType Leaf) {
+        Copy-Item -LiteralPath $installedParser -Destination (Join-Path $stagingDir 'coworker-deploy-parser.exe') -Force -ErrorAction Stop
+        $script:upgradeHadParser = $true
+    }
+
     # Database snapshot as ONE set: main db plus WAL/SHM sidecars, copied together
     # while the writer is verifiably stopped. A bare app.db copy in WAL mode is a
     # torn snapshot — committed frames can live only in the -wal file.
-    $dbPath = Join-Path $script:CoworkerDataRoot 'app.db'
+    $dbPath = Join-Path $script:CoworkerConfigRoot 'app.db'
     if (Test-Path -LiteralPath $dbPath -PathType Leaf) {
         foreach ($part in @(
             @{ Source = $dbPath; Dest = 'app.db.backup' },
@@ -142,6 +305,10 @@ try {
     # exists when the whole set was captured. A legitimately absent -wal/-shm
     # (clean close) is simply not listed.
     $manifestMembers = @('cpa-usage-keeper.exe', 'version.txt')
+    if ($script:upgradeHadParser) { $manifestMembers += 'coworker-deploy-parser.exe' }
+    # Declaration that scripts-backup\ is part of this point — rollback keys on
+    # it to distinguish a torn generation from a legacy point.
+    $manifestMembers += 'scripts-complete'
     foreach ($memberFile in @('app.db.backup', 'app.db.backup-wal', 'app.db.backup-shm')) {
         if (Test-Path -LiteralPath (Join-Path $stagingDir $memberFile) -PathType Leaf) {
             $manifestMembers += $memberFile
@@ -160,6 +327,7 @@ catch {
     Write-Host "Recovery-point capture failed: $captureError" -ForegroundColor Yellow
     Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host 'Nothing was swapped — restarting the unchanged binary.' -ForegroundColor Yellow
+    Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
     try {
         Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
     }
@@ -168,7 +336,13 @@ catch {
         throw "Capture failed AND the unchanged service could not be restarted ($($_.Exception.Message)) — the service is stopped; start it manually. Original error: $captureError"
     }
     # SCM-reported start is not readiness — verify the unchanged binary serves.
-    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls).Readyz -Label 'coworker keeper readiness after capture-failure restart' -TimeoutSeconds 45
+    # A readiness timeout is reported, never thrown over the original error.
+    try {
+        Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz -Label 'coworker keeper readiness after capture-failure restart' -TimeoutSeconds 45
+    }
+    catch {
+        Write-Host "WARNING: the unchanged service restarted but did not reach readiness: $($_.Exception.Message)" -ForegroundColor Red
+    }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw
 }
@@ -181,6 +355,7 @@ catch {
     $copyError = $_.Exception.Message
     Write-Host "Binary copy failed — restoring previous binary" -ForegroundColor Yellow
     Copy-Item -LiteralPath (Join-Path $recoveryDir 'cpa-usage-keeper.exe') -Destination $targetExe -Force
+    Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
     try {
         Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
     }
@@ -189,7 +364,12 @@ catch {
         throw "Binary copy failed AND the service could not be restarted ($($_.Exception.Message)) — the service is stopped with the previous binary in place; start it manually. Original error: $copyError"
     }
     # Same readiness requirement as the capture-failure path: "Running" is not "serving".
-    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls).Readyz -Label 'coworker keeper readiness after copy-failure restart' -TimeoutSeconds 45
+    try {
+        Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz -Label 'coworker keeper readiness after copy-failure restart' -TimeoutSeconds 45
+    }
+    catch {
+        Write-Host "WARNING: the unchanged service restarted but did not reach readiness: $($_.Exception.Message)" -ForegroundColor Red
+    }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw
 }
@@ -197,6 +377,13 @@ Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Step 'Restarting and verifying'
 try {
+    # Re-enable BEFORE starting: a disabled service refuses Start-Service (SCM
+    # error 1058). The file swap is complete at this point, so a crash-restart
+    # is ordinary recovery behavior, not the mid-write resurrection the
+    # disable guard exists to prevent. INSIDE the try: a failed restore must
+    # reach the same rollback lane as a failed start — the new binary is
+    # already in place either way.
+    Restore-CoworkerStartMode -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
     Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
 }
 catch {
@@ -206,11 +393,17 @@ catch {
     # Use the updater's OWN rollback script, not the installed one: it ships the
     # script generation matching the recovery-point format this upgrade wrote.
     Write-Host "Service failed to start — invoking rollback" -ForegroundColor Yellow
+    # The service may still be Disabled here (restore threw inside the try).
+    # Rollback re-disables anyway; pass the mode this upgrade captured so the
+    # restored generation ends with the operator's original startup policy,
+    # and so rollback never treats our own disable as a pre-existing refusal.
     if ($dbBackedUp) {
-        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir -RestoreDatabase
+        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir -RestoreDatabase `
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
     }
     else {
-        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir
+        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir `
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
     }
     throw "Upgrade failed to start the service and was rolled back."
 }
@@ -222,7 +415,7 @@ try {
     # any recovery point. Running the new gates from here lets the refresh move
     # to the post-gate commit where it can be backed up properly. The staged
     # version is still passed explicitly for the same reason as before.
-    & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') -ExpectedVersion $stagedVersion
+    & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') -ExpectedVersion $stagedVersion -ParserPath $ParserPath
     if ($LASTEXITCODE -ne 0) { $gatesFailed = $true }
 }
 catch {
@@ -231,10 +424,12 @@ catch {
 if ($gatesFailed) {
     Write-Host "Post-upgrade gates failed — invoking rollback" -ForegroundColor Yellow
     if ($dbBackedUp) {
-        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir -RestoreDatabase
+        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir -RestoreDatabase `
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
     }
     else {
-        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir
+        & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir `
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
     }
     throw "Upgrade failed and was rolled back."
 }
@@ -248,32 +443,38 @@ if ($PSScriptRoot -eq $script:CoworkerAppRoot) {
     Write-Host '  running from the installed folder — script refresh skipped' -ForegroundColor DarkYellow
 }
 else {
-    # Transactional refresh: back up EVERY present target first, record which
-    # targets were absent, then copy. Any copy failure restores the backups and
-    # removes what this attempt newly created, so a failed refresh cannot leave
-    # a mixed script generation behind.
+    # Transactional refresh against the capture-time backup: the recovery point
+    # already holds the complete retiring generation (all nine scripts), so the
+    # copy failure lane restores FROM THAT backup — never a second, possibly
+    # inconsistent copy taken after downtime.
     $scriptsBackupDir = Join-Path $recoveryDir 'scripts-backup'
-    New-Item -ItemType Directory -Force -Path $scriptsBackupDir | Out-Null
-    $newScripts = Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1'
-    $backedUp = @()
-    $originallyAbsent = @()
-    foreach ($script in $newScripts) {
-        $target = Join-Path $script:CoworkerAppRoot $script.Name
-        if (Test-Path -LiteralPath $target -PathType Leaf) {
-            Copy-Item -LiteralPath $target -Destination (Join-Path $scriptsBackupDir $script.Name) -Force -ErrorAction Stop
-            $backedUp += $script.Name
-        }
-        else {
-            $originallyAbsent += $script.Name
-        }
-    }
-    # Both inventories recorded so a rollback can restore AND remove correctly.
-    Write-Utf8NoBom -Path (Join-Path $scriptsBackupDir 'scripts-backup.txt') -Text (
-        "replaced=$($backedUp -join ',')`nabsent=$($originallyAbsent -join ',')`n")
+    # Fixed inventory, never a glob: a stray file in the deployment folder
+    # must not infiltrate the install where no capture/restore/removal knows it.
+    $newScripts = @($script:CoworkerManagedScriptNames | ForEach-Object {
+        $p = Join-Path $PSScriptRoot $_
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "deployment folder is missing $_ — refusing a partial script refresh." }
+        Get-Item -LiteralPath $p
+    })
+    # Restore/removal lanes are driven by the fixed nine-script inventory, not
+    # by whatever happens to sit in either folder.
+    $fixedScriptNames = $script:CoworkerManagedScriptNames
+    $backedUp = @($fixedScriptNames | Where-Object { Test-Path -LiteralPath (Join-Path $scriptsBackupDir $_) -PathType Leaf })
+    $originallyAbsent = @($fixedScriptNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot $_) -PathType Leaf) })
     $refreshFailed = $false
+    $bundleParser = Join-Path $PSScriptRoot 'coworker-deploy-parser.exe'
+    $script:upgradeSwappedParser = $false
     try {
         foreach ($script in $newScripts) {
             Copy-Item -LiteralPath $script.FullName -Destination (Join-Path $script:CoworkerAppRoot $script.Name) -Force -ErrorAction Stop
+        }
+        # Parser travels with the generation: a bundle that ships one swaps it
+        # in the same transaction, so the new scripts always run against the
+        # parser built with them. Recovery already captured the retiring one.
+        if (Test-Path -LiteralPath $bundleParser -PathType Leaf) {
+            # Flag BEFORE the copy: Copy-Item is not atomic, and a truncated
+            # parser must be reverted exactly like a script that half-copied.
+            $script:upgradeSwappedParser = $true
+            Copy-Item -LiteralPath $bundleParser -Destination (Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe') -Force -ErrorAction Stop
         }
     }
     catch {
@@ -304,10 +505,35 @@ else {
                 $restoreIncomplete = $true
             }
         }
+        if ($script:upgradeSwappedParser) {
+            # Restore the parser alongside the old scripts so they get the
+            # command and response format they were built for.
+            $capturedParser = Join-Path $recoveryDir 'coworker-deploy-parser.exe'
+            $liveParserPath = Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe'
+            if (Test-Path -LiteralPath $capturedParser -PathType Leaf) {
+                try {
+                    Copy-Item -LiteralPath $capturedParser -Destination $liveParserPath -Force -ErrorAction Stop
+                }
+                catch {
+                    Write-Host "WARNING: could not restore the previous parser — the original is kept at $capturedParser." -ForegroundColor Red
+                    $restoreIncomplete = $true
+                }
+            }
+            else {
+                # Restore the prior absence of a local parser rather than
+                # silently changing which parser the old scripts resolve.
+                Remove-Item -LiteralPath $liveParserPath -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $liveParserPath) {
+                    Write-Host "WARNING: could not remove the introduced parser during reversion — remove it manually." -ForegroundColor Red
+                    $restoreIncomplete = $true
+                }
+            }
+        }
         if ($restoreIncomplete) {
             throw "Upgrade committed the binary and database but the script refresh FAILED and could not be fully reverted — the installed script set is MIXED. Backups and inventories are at $scriptsBackupDir; reconcile before running the keeper. Original refresh error: $($refreshError)"
         }
         Write-Host 'Script refresh failed; previous generation verified restored.' -ForegroundColor Yellow
+        throw "Upgrade committed the binary but the script refresh failed and was reverted — the installed script set matches the OLD binary while the NEW binary is in place. Re-run the script refresh manually or reinstall scripts from the deployment folder. Original refresh error: $refreshError"
     }
 }
 

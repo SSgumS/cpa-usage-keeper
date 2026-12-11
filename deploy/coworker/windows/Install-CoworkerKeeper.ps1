@@ -22,8 +22,18 @@
     checksums.txt from the release and verifies automatically.
 
 .PARAMETER WinSWPath
-    Optional pre-downloaded WinSW-x64.exe. When omitted the script downloads
-    the pinned release and verifies its pinned hash.
+    Optional explicit WinSW-x64.exe; always checked against the pinned hash.
+    When omitted, the copy beside these scripts (shipped in the release zip's
+    coworker-deploy folder) is used if present; otherwise the pinned release is
+    downloaded. Every lane verifies the same pinned hash.
+
+.PARAMETER ParserPath
+    Optional explicit coworker-deploy-parser.exe. When omitted, the copy beside
+    these scripts is used.
+
+.PARAMETER ParserSha256
+    Optional SHA256 of the explicit -ParserPath. The bundled parser needs none:
+    it is trusted through the release zip's checksum.
 
 .PARAMETER MainSqlitePath
     Absolute path of the incumbent keeper app.db (read-only source). Defaults
@@ -52,6 +62,8 @@ param(
     [string] $KeeperZipPath,
     [string] $KeeperSha256,
     [string] $WinSWPath,
+    [string] $ParserPath,
+    [string] $ParserSha256,
     [string] $MainSqlitePath,
     [Parameter(Mandatory)] [string] $ManagementKey,
     [Parameter(Mandatory)] [string] $LoginPassword,
@@ -82,8 +94,12 @@ Assert-NoCoworkerJournal
 if (Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe')) {
     throw "Coworker keeper already installed at $script:CoworkerAppRoot. Use Upgrade-CoworkerKeeper.ps1 or Uninstall first."
 }
-if (Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue) {
-    throw "Service $script:CoworkerServiceName already exists. Use Upgrade-CoworkerKeeper.ps1 or uninstall first."
+# Probe by exit code: an indeterminate SCM answer (access denied, RPC failure)
+# must fail the preflight loudly, never read as "no service" and let the
+# install collide with a live registration. PendingDeletion also blocks — a
+# service mid-deletion is neither safely absent nor cleanly present.
+if ((Test-CoworkerServicePresence) -ne 'Absent') {
+    throw "Service $script:CoworkerServiceName already exists (or is mid-deletion). Use Upgrade-CoworkerKeeper.ps1 or uninstall first; if a deletion is in flight, wait for it to complete."
 }
 
 $incumbentEnvPath = Join-Path $script:IncumbentAppRoot '.env'
@@ -116,7 +132,7 @@ if (($MainSqlitePath -replace '/', '\') -notmatch '^[A-Za-z]:\\' -and ($MainSqli
     throw "MainSqlitePath '$MainSqlitePath' must be a fully qualified absolute path (drive letter or UNC) — Go's filepath.IsAbs treats root-relative and drive-relative spellings as relative, and the keeper would resolve them against a different directory than this installer."
 }
 $canonMain = ([IO.Path]::GetFullPath(($MainSqlitePath -replace '/', '\'))).TrimEnd('\')
-$canonSelf = ([IO.Path]::GetFullPath((Join-Path $script:CoworkerDataRoot 'app.db'))).TrimEnd('\')
+$canonSelf = ([IO.Path]::GetFullPath((Join-Path $script:CoworkerConfigRoot 'app.db'))).TrimEnd('\')
 if ($canonMain -ieq $canonSelf) {
     throw "MainSqlitePath '$MainSqlitePath' IS the coworker's own database — the keeper refuses that selection. Point at the incumbent keeper's app.db."
 }
@@ -130,6 +146,14 @@ if (Test-Path -LiteralPath $canonSelf -PathType Leaf) {
         $selfItem = Get-Item -LiteralPath $canonSelf -Force -ErrorAction Stop
         if ($mainItem.LinkType -or ($mainItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "MainSqlitePath '$MainSqlitePath' is a link or reparse point — refusing to sync from an indirection that may resolve to the coworker database."
+        }
+        # An 8.3 short-name alias has NO LinkType, and Get-Item resolves the
+        # alias to the long name — so the resolved FullName comparison is what
+        # catches it. Any residual hard-link case the string check misses is
+        # re-checked by the keeper itself at startup (os.SameFile), before any
+        # sync write happens; the failure there is loud, not silent.
+        if ([string]::Equals($mainItem.FullName, $selfItem.FullName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "MainSqlitePath '$MainSqlitePath' resolves to the SAME FILE as the coworker database (8.3 alias). Point at the incumbent keeper's app.db."
         }
     }
     catch [System.Management.Automation.ItemNotFoundException] { }
@@ -148,14 +172,16 @@ if ($LoginPassword.Trim() -ceq 'replace-with-your-login-password') {
     throw 'LoginPassword is the public example value "replace-with-your-login-password" — the keeper trims and rejects it on boot. Supply a real password.'
 }
 
-# Parse the incumbent env up front — an unparseable file must fail before any
-# mutation, and the parse result is reused by the transform below.
-# Strict bytes-level read: BOM bytes must reach the parser (godotenv rejects
-# them as key garbage — silently stripping them would accept a file the keeper
-# itself refuses), and invalid UTF-8 must throw rather than degrade into
-# replacement characters that corrupt secrets.
-$incumbentParsed = Read-DotenvText -Text ([System.Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($incumbentEnvPath)))
-Assert-DotenvNoCaseCollisions -Parsed $incumbentParsed -Source $incumbentEnvPath
+# Resolve (and, for an explicit -ParserPath, hash-check) the parser BEFORE its
+# first execution; a bad -ParserSha256 also fails here, not after the first
+# mutation.
+Resolve-CoworkerDeployParser -ParserPath $ParserPath -ParserSha256 $ParserSha256 | Out-Null
+
+# Parse the incumbent env up front through the bundled Go parser — an
+# unparseable file must fail before any mutation. The helper uses the real
+# godotenv library, so what is validated here is exactly what the keeper reads.
+$incumbentEntries = Read-DotenvEntries -EnvFilePath $incumbentEnvPath -ParserPath $ParserPath
+Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $incumbentEntries }) -Source $incumbentEnvPath
 
 $foreignListener = Get-NetTCPConnection -LocalPort $script:CoworkerPort -State Listen -ErrorAction SilentlyContinue
 if ($foreignListener) {
@@ -189,16 +215,20 @@ else {
 }
 
 Write-Step 'Preparing WinSW wrapper'
-$resolvedWinSW = $WinSWPath
-if (-not $resolvedWinSW) {
+# Lane order mirrors the parser: explicit -WinSWPath, then the copy beside these
+# scripts (the release zip ships it), then the pinned download. Every lane is
+# proved against the same pin, and a bundled copy that fails it is fatal rather
+# than a silent fall-through to the network. $PSScriptRoot is this script's own
+# folder, so the bundle lane does not depend on the install target.
+$bundledWinSW = Join-Path $PSScriptRoot $script:WinSWFileName
+if (-not $WinSWPath -and -not (Test-Path -LiteralPath $bundledWinSW -PathType Leaf)) {
     $resolvedWinSW = Join-Path $env:TEMP $script:WinSWFileName
-}
-if ($WinSWPath) {
-    Test-FileHash -Path $resolvedWinSW -ExpectedSha256 $script:WinSWSha256 -Label 'WinSW wrapper'
-}
-else {
     Save-VerifiedDownload -Url $script:WinSWDownloadUrl -Path $resolvedWinSW -Label 'WinSW wrapper' `
         -Verify { Test-FileHash -Path $resolvedWinSW -ExpectedSha256 $script:WinSWSha256 -Label 'WinSW wrapper' } | Out-Null
+}
+else {
+    $resolvedWinSW = if ($WinSWPath) { $WinSWPath } else { $bundledWinSW }
+    Test-FileHash -Path $resolvedWinSW -ExpectedSha256 $script:WinSWSha256 -Label 'WinSW wrapper'
 }
 
 Write-Step 'Extracting and verifying the keeper binary before touching the system'
@@ -231,18 +261,16 @@ catch {
 
 Write-Step 'Rendering the coworker env in memory before touching the system'
 # The incumbent keeper's .env is the canonical format; the coworker env must
-# never drift into its own dialect. The file is parsed with godotenv
-# semantics, comments and blank lines carry over verbatim, entry lines are
-# re-emitted in canonical KEY=value form (duplicate keys collapse to the
-# godotenv-correct last-wins value), the coworker overrides are applied to
-# the parsed map, and coworker-only keys are appended in one marked block.
-# Rendering happens here because ConvertTo-DotenvValue rejects unrepresentable
-# values loudly — that rejection must fire before ANY mutation, not after the
+# never drift into its own dialect. The Go helper parses it with the real
+# godotenv library, applies the overrides and coworker-only keys, and re-emits
+# every value in a spelling the same library reparses byte-exactly.
+# Rendering happens here because the helper rejects unrepresentable values
+# loudly — that rejection must fire before ANY mutation, not after the
 # service entry exists.
 $overrides = [ordered]@{
     'APP_HOST'                        = '0.0.0.0'
     'APP_PORT'                        = "$($script:CoworkerPort)"
-    'WORK_DIR'                        = ($script:CoworkerDataRoot -replace '\\', '/')
+    'WORK_DIR'                        = ($script:CoworkerConfigRoot -replace '\\', '/')
     'TLS_ENABLED'                     = 'false'
     'AUTH_ENABLED'                    = 'true'
     'LOGIN_PASSWORD'                  = $LoginPassword
@@ -267,8 +295,6 @@ $coworkerOnly = [ordered]@{
     'CONNECTED_ACCOUNTS_MAX_ACCOUNTS' = '2000'
 }
 
-$entries = $incumbentParsed.Entries
-
 # Inheritance is intentional (the coworker env is derived from the incumbent's),
 # but a crossed auth/proxy/secret setting becomes ACTIVE in a second process
 # serving other users. None of these block — they may be exactly what is
@@ -277,11 +303,11 @@ $entries = $incumbentParsed.Entries
 $overrideKeysForReport = @($overrides.Keys) + @($coworkerOnly.Keys)
 # Count only overrides that actually existed in the incumbent file — the rest
 # are new keys, not replacements.
-$overriddenCountForReport = @($overrideKeysForReport | Where-Object { $incumbentParsed.Entries.Contains($_) }).Count
-$inheritanceRisks = Get-DotenvInheritanceRisks -Parsed $incumbentParsed -OverriddenKeys $overrideKeysForReport
+$overriddenCountForReport = @($overrideKeysForReport | Where-Object { $incumbentEntries.ContainsKey($_) }).Count
+$inheritanceRisks = Get-DotenvInheritanceRisks -Parsed ([pscustomobject]@{ Entries = $incumbentEntries }) -OverriddenKeys $overrideKeysForReport
 if ($inheritanceRisks.Count -gt 0) {
     Write-Host ''
-    Write-Host "  Inherited env: $($incumbentParsed.Entries.Count) keys, $overriddenCountForReport overridden" -ForegroundColor DarkYellow
+    Write-Host "  Inherited env: $($incumbentEntries.Count) keys, $overriddenCountForReport overridden" -ForegroundColor DarkYellow
     foreach ($risk in $inheritanceRisks) {
         Write-Host ("  RISK  inherited {0,-34} {1}" -f $risk.Key, $risk.Category) -ForegroundColor DarkYellow
     }
@@ -289,79 +315,18 @@ if ($inheritanceRisks.Count -gt 0) {
     Write-Host ''
 }
 
-# Applying overrides must REPLACE any case-variant spelling, not add a second
-# key beside it. An incumbent holding 'app_port' would otherwise keep it
-# while 'APP_PORT' is added — and on Windows those are the same variable,
-# resolved nondeterministically by godotenv.Overload's random map order. The
-# same reasoning covers every fixed key, so each canonical key evicts its
-# case-insensitive twins first.
-$canonicalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-foreach ($key in $overrides.Keys) { [void]$canonicalKeys.Add($key) }
-foreach ($key in $coworkerOnly.Keys) { [void]$canonicalKeys.Add($key) }
-# Spellings evicted in favour of a canonical key. The emission pass must skip
-# these entirely: their value is gone from $entries, and marking them emitted
-# would prevent the canonical key from being written at all.
-$evictedKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-foreach ($existing in @($entries.Keys)) {
-    if ($canonicalKeys.Contains($existing)) { continue }
-    foreach ($canonical in $canonicalKeys) {
-        if ([string]::Equals($existing, $canonical, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $entries.Remove($existing)
-            [void]$evictedKeys.Add($existing)
-            break
-        }
-    }
+# The derive merge and emission happen inside the Go parser: canonical-case
+# overrides evict differently cased spellings, values serialize through a
+# spelling godotenv itself reparses byte-exactly (proved against the real
+# library, not a hand-written grammar), and the whole emitted document is
+# reparsed and compared before it is returned. An unrepresentable value
+# fails HERE in preflight — before any mutation — with the value unexposed.
+$deriveRequest = @{
+    overrides    = $overrides
+    coworkerOnly = $coworkerOnly
 }
-foreach ($key in $overrides.Keys) {
-    $entries[$key] = $overrides[$key]
-}
-foreach ($key in $coworkerOnly.Keys) {
-    $entries[$key] = $coworkerOnly[$key]
-}
-
-# Validate the FINAL rendered map, not just the input: the eviction above is
-# supposed to make collisions impossible, but a bug there must fail here in
-# memory rather than produce an env the keeper resolves at random.
-Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $entries }) -Source 'rendered coworker env'
-
-# Emission is concatenation, not line-joining: gap items already carry
-# their original newlines verbatim, and each canonical entry supplies its
-# own. Keys are tracked ordinally — godotenv keys are case-sensitive, so a
-# case-insensitive emitted-set would silently drop a distinct lowercase key.
-$envOut = [System.Text.StringBuilder]::new()
-$emittedKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-foreach ($item in $incumbentParsed.Lines) {
-    if ($item.Kind -eq 'entry') {
-        # An evicted case-variant spelling is dropped here; its canonical key
-        # is written by the appended block with the override value.
-        if ($evictedKeys.Contains($item.Key)) { continue }
-        # First occurrence position emits the final (last-wins) value;
-        # later duplicates of the same key are dropped — same result
-        # godotenv would compute, but visible in the file.
-        if ($emittedKeys.Contains($item.Key)) { continue }
-        [void]$emittedKeys.Add($item.Key)
-        [void]$envOut.Append("$((Format-DotenvKeyForEmission $item.Key))=$(ConvertTo-DotenvValue $entries[$item.Key])`n")
-    }
-    else {
-        [void]$envOut.Append($item.Raw)
-    }
-}
-$appended = [System.Collections.Generic.List[string]]::new()
-foreach ($key in $entries.Keys) {
-    if (-not $emittedKeys.Contains($key)) {
-        $appended.Add("$((Format-DotenvKeyForEmission $key))=$(ConvertTo-DotenvValue $entries[$key])")
-    }
-}
-if ($appended.Count -gt 0) {
-    if ($envOut.Length -gt 0 -and -not $envOut.ToString().EndsWith("`n")) {
-        [void]$envOut.Append("`n")
-    }
-    [void]$envOut.Append("`n# =============================================================================`n")
-    [void]$envOut.Append("# Coworker-specific settings — appended by Install-CoworkerKeeper.ps1`n")
-    [void]$envOut.Append("# =============================================================================`n")
-    foreach ($a in $appended) { [void]$envOut.Append("$a`n") }
-}
-$envText = $envOut.ToString()
+$derived = Invoke-CoworkerDeployParser -Command 'dotenv-derive' -File $incumbentEnvPath -Request $deriveRequest -ParserPath $ParserPath
+$envText = [string]$derived.text
 
 # ---------------------------------------------------------------------------
 # Phase 1 — mutations begin. Every artifact is ownership-tracked at the moment
@@ -386,10 +351,8 @@ try {
     foreach ($dir in @(
         $script:CoworkerAppRoot,
         $script:CoworkerConfigRoot,
-        $script:CoworkerDataRoot,
         (Join-Path $script:CoworkerConfigRoot 'logs'),
         (Join-Path $script:CoworkerConfigRoot 'backups'),
-        (Join-Path $script:CoworkerConfigRoot 'tmp'),
         (Join-Path $script:CoworkerAppRoot 'versions')
     )) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -400,10 +363,12 @@ try {
     # resolves through the LSA once the SCM entry exists, and every ACL grant
     # below names that account. The service is therefore registered STOPPED
     # before any hardening — files need not exist yet in this phase.
-    # Phase 0 proved no service with this name existed, so anything present
-    # after this point originates here — mark ownership BEFORE the call because
-    # a partial registration still belongs to this attempt.
-    $attemptCreatedService = $true
+    # Ownership is proven ONLY by Register's own receipt, never pre-claimed:
+    # if a foreign service appears in the probe/create race window, Register
+    # refuses before creating anything — and a pre-claimed flag here would
+    # make the unwind sc.exe delete THAT FOREIGN SERVICE. A failed create
+    # means nothing of ours exists; a succeeded create is recorded in txState
+    # the moment it happens.
     # The shared transaction state is created HERE, before the first Register
     # call, and passed to BOTH phases — Install is the sole compensation owner
     # and must see every claim Register makes, even ones made before a throw.
@@ -412,93 +377,25 @@ try {
     if ($txState['ServiceCreated']) { $attemptCreatedService = $true }
     $serviceRegistered = $true
 
-    Write-Step 'Hardening directory ACLs before any secret is written'
-    # Snapshot the original ACL of every path BEFORE touching it. Set-Acl is
-    # itself a mutation: a failure after one of these calls must restore the
-    # original security descriptor, not leave the hardened one half-applied
-    # and call it success. Entries are (path, securityDescriptorSddl) pairs in
-    # application order; the unwind restores in reverse.
-    $captureAcl = {
-        param($path)
-        if (Test-Path -LiteralPath $path) {
-            $sddl = (Get-Acl -LiteralPath $path).Sddl
-            $aclSnapshots.Add([pscustomobject]@{
-                Path = $path
-                Sddl = $sddl
-            })
-            # Durable copy of the compensation data: if the process dies before
-            # the ACL is changed, the next run gets this refusal anyway; if it
-            # dies AFTER, this line is the only record of the original SDDL.
-            Add-CoworkerJournalEntry "acl-snapshot=$path|$sddl"
-        }
-    }
-    # Layout: the config ROOT is read+execute-only for the service identity so
-    # the .env inside it can never be rewritten or deleted by the service.
-    # WORK_DIR points at data\ (service-writable) because SQLite creates the
-    # -wal/-shm sidecars next to app.db. logs/backups/tmp are writable too.
+    Write-Step 'Granting directory access before any secret is written'
+    # Additive grants only: nothing is removed or rewritten, so the undo is a
+    # proven-delta reversal (see Grant-CoworkerDirectoryAccess), never a whole-
+    # DACL replay that could clobber intervening administrator edits.
+    Grant-CoworkerDirectoryAccess -Path $script:CoworkerConfigRoot -Rights 'Modify' -AclSnapshots $aclSnapshots
     foreach ($writableDir in @(
-        $script:CoworkerDataRoot,
         (Join-Path $script:CoworkerConfigRoot 'logs'),
-        (Join-Path $script:CoworkerConfigRoot 'backups'),
-        (Join-Path $script:CoworkerConfigRoot 'tmp')
+        (Join-Path $script:CoworkerConfigRoot 'backups')
     )) {
-        & $captureAcl $writableDir
+        Grant-CoworkerDirectoryAccess -Path $writableDir -Rights 'Modify' -AclSnapshots $aclSnapshots
     }
-    & $captureAcl $script:CoworkerConfigRoot
-    & $captureAcl $script:CoworkerAppRoot
-
-    foreach ($writableDir in @(
-        $script:CoworkerDataRoot,
-        (Join-Path $script:CoworkerConfigRoot 'logs'),
-        (Join-Path $script:CoworkerConfigRoot 'backups'),
-        (Join-Path $script:CoworkerConfigRoot 'tmp')
-    )) {
-        $wacl = Get-Acl -LiteralPath $writableDir
-        $wacl.SetAccessRuleProtection($true, $false)
-        $wacl.Access | ForEach-Object { $wacl.RemoveAccessRule($_) | Out-Null }
-        foreach ($grant in @(
-            @{ Identity = 'NT AUTHORITY\SYSTEM'; Rights = 'FullControl' },
-            @{ Identity = 'BUILTIN\Administrators'; Rights = 'FullControl' },
-            @{ Identity = $script:CoworkerServiceIdentity; Rights = 'Modify' }
-        )) {
-            $wrule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $grant.Identity, $grant.Rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-            $wacl.AddAccessRule($wrule)
-        }
-        Set-Acl -LiteralPath $writableDir -AclObject $wacl
-    }
-    $rootAcl = Get-Acl -LiteralPath $script:CoworkerConfigRoot
-    $rootAcl.SetAccessRuleProtection($true, $false)
-    $rootAcl.Access | ForEach-Object { $rootAcl.RemoveAccessRule($_) | Out-Null }
-    foreach ($grant in @(
-        @{ Identity = 'NT AUTHORITY\SYSTEM'; Rights = 'FullControl' },
-        @{ Identity = 'BUILTIN\Administrators'; Rights = 'FullControl' },
-        @{ Identity = $script:CoworkerServiceIdentity; Rights = 'ReadAndExecute' }
-    )) {
-        $rrule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $grant.Identity, $grant.Rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-        $rootAcl.AddAccessRule($rrule)
-    }
-    Set-Acl -LiteralPath $script:CoworkerConfigRoot -AclObject $rootAcl
 
     Write-Step 'Granting the service identity read and execute on the program root'
     # This must happen BEFORE any payload is copied in. Windows ACL inheritance
-    # is applied at file-creation time: hardening the directory afterwards would
-    # never reach files already inside it, and the virtual account (which is not
-    # in BUILTIN\Users) could not execute them.
-    $appAcl = Get-Acl -LiteralPath $script:CoworkerAppRoot
-    $appAcl.SetAccessRuleProtection($true, $false)
-    $appAcl.Access | ForEach-Object { $appAcl.RemoveAccessRule($_) | Out-Null }
-    foreach ($grant in @(
-        @{ Identity = 'NT AUTHORITY\SYSTEM'; Rights = 'FullControl' },
-        @{ Identity = 'BUILTIN\Administrators'; Rights = 'FullControl' },
-        @{ Identity = $script:CoworkerServiceIdentity; Rights = 'ReadAndExecute' }
-    )) {
-        $arule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $grant.Identity, $grant.Rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-        $appAcl.AddAccessRule($arule)
-    }
-    Set-Acl -LiteralPath $script:CoworkerAppRoot -AclObject $appAcl
+    # is applied at file-creation time: adding the grant afterwards would never
+    # reach files already inside it, and the virtual account (which is not in
+    # BUILTIN\Users) could not execute them. Additive only — the Program Files
+    # default ACL keeps the service unable to write or delete anything here.
+    Grant-CoworkerDirectoryAccess -Path $script:CoworkerAppRoot -Rights 'ReadAndExecute' -AclSnapshots $aclSnapshots
 
     # -----------------------------------------------------------------
     # Install-with-rollback primitive. Every payload write goes through one
@@ -554,30 +451,8 @@ try {
 
     Write-Step 'Writing the pre-rendered coworker env'
     $envPath = Get-CoworkerEnvPath
-    # Fresh secrets must NEVER exist under the old file's ACL, even briefly.
-    # Write to a staging file first, lock THAT down, then publish by rename —
-    # so at no instant do plaintext new credentials sit under a permissive
-    # descriptor a previous install (or an operator) left behind.
-    $envStage = "$envPath.staging-$([guid]::NewGuid().ToString('N').Substring(0,8))"
-    Write-Utf8NoBom -Path $envStage -Text $envText
-    $stageAcl = Get-Acl -LiteralPath $envStage
-    $stageAcl.SetAccessRuleProtection($true, $false)
-    $stageAcl.Access | ForEach-Object { $stageAcl.RemoveAccessRule($_) | Out-Null }
-    foreach ($grant in @(
-        @{ Identity = 'NT AUTHORITY\SYSTEM'; Rights = 'FullControl' },
-        @{ Identity = 'BUILTIN\Administrators'; Rights = 'FullControl' },
-        @{ Identity = $script:CoworkerServiceIdentity; Rights = 'Read' }
-    )) {
-        $erule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $grant.Identity, $grant.Rights, 'None', 'None', 'Allow')
-        $stageAcl.AddAccessRule($erule)
-    }
-    Set-Acl -LiteralPath $envStage -AclObject $stageAcl
-    # Publish: preserve the old bytes first (so unwind can restore them), then
-    # rename the locked-down staging file over the live path. The rename is
-    # same-volume and atomic — the live path never holds unprotected secrets.
-    & $writePayload $envPath { Move-Item -LiteralPath $envStage -Destination $envPath -Force -ErrorAction Stop }
-    Remove-Item -LiteralPath $envStage -Force -ErrorAction SilentlyContinue
+    Publish-CoworkerEnv -TargetPath $envPath -EnvText $envText `
+        -PreservedPairs $preservedPairs -CreatedFiles $createdFiles
 
     Write-Step 'Granting read access to the incumbent database directory'
     # SQLite deletes -wal/-shm on clean close and recreates them on next open;
@@ -648,12 +523,24 @@ try {
         Add-CoworkerJournalEntry "incumbent-ace-added=$incumbentDbDir"
     }
 
-    Write-Step 'Deploying WinSW wrapper and scripts'
+    Write-Step 'Deploying WinSW wrapper, deployment parser and scripts'
     $winswTarget = Join-Path $script:CoworkerAppRoot 'winsw.exe'
     & $writePayload $winswTarget { Copy-Item -LiteralPath $resolvedWinSW -Destination $winswTarget -Force -ErrorAction Stop }
-    foreach ($script in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1')) {
-        $scriptTarget = Join-Path $script:CoworkerAppRoot $script.Name
-        & $writePayload $scriptTarget { Copy-Item -LiteralPath $script.FullName -Destination $scriptTarget -Force -ErrorAction Stop }
+    # Keep the parser beside the installed scripts so later administration
+    # does not need the extracted bundle.
+    $resolvedParser = Resolve-CoworkerDeployParser -ParserPath $ParserPath -ParserSha256 $ParserSha256
+    $parserTarget = Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe'
+    & $writePayload $parserTarget { Copy-Item -LiteralPath $resolvedParser -Destination $parserTarget -Force -ErrorAction Stop }
+    # Fixed nine-name inventory, never a glob: a stray file in the deployment
+    # folder must not infiltrate the install — nothing else in the lifecycle
+    # (capture, rollback, refresh, uninstall) would know it exists.
+    foreach ($name in $script:CoworkerManagedScriptNames) {
+        $sourceScript = Join-Path $PSScriptRoot $name
+        if (-not (Test-Path -LiteralPath $sourceScript -PathType Leaf)) {
+            throw "deployment folder is missing $name — refusing a partial script set."
+        }
+        $scriptTarget = Join-Path $script:CoworkerAppRoot $name
+        & $writePayload $scriptTarget { Copy-Item -LiteralPath $sourceScript -Destination $scriptTarget -Force -ErrorAction Stop }
     }
 
     Write-Step 'Registering service'
@@ -684,7 +571,7 @@ try {
     # snapshot app.db + sidecars as one set now, restore the set on failure
     # after verified shutdown. The writer is stopped at this point (the service
     # is only reconfigured/started inside Register), so the copy is consistent.
-    $coworkerDb = Join-Path $script:CoworkerDataRoot 'app.db'
+    $coworkerDb = Join-Path $script:CoworkerConfigRoot 'app.db'
     if (Test-Path -LiteralPath $coworkerDb -PathType Leaf) {
         $snapDir = Join-Path $env:TEMP ("coworker-preinstall-" + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
@@ -763,9 +650,44 @@ try {
     # this anywhere earlier would let a broken install respawn or look alive.
     Write-Step 'Committing service to automatic start'
     & (Join-Path $script:CoworkerAppRoot 'Register-CoworkerKeeperService.ps1') -Commit
+    # Journal completes BEFORE any retirement of recovery material: once the
+    # commit is recorded, a failure below must never reach the unwind catch —
+    # it would destroy a committed install whose backups are already gone.
+    # Flag first: the gates have passed and the service is committed, so even
+    # a journal-write failure (disk full, ACL) must report, not unwind.
+    $script:installCommitted = $true
     Complete-CoworkerJournal -Status 'completed'
+    # Success retires every preserved backup: the unwind lanes are closed, and
+    # env backups in particular hold plaintext PRIOR credentials — leaving them
+    # behind would be a secret-bearing artifact nobody tracks. Each removal is
+    # verified: a silent failure leaves plaintext on disk with nobody told.
+    foreach ($pair in @($preservedPairs)) {
+        if (-not $pair) { continue }
+        Remove-Item -LiteralPath $pair.Backup -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $pair.Backup) {
+            Write-Host "WARNING: could not remove preserved backup $($pair.Backup) — it may hold prior credentials; delete it manually." -ForegroundColor Red
+        }
+    }
+    # The pre-install database snapshot in TEMP is a plaintext copy of the
+    # operator's database — committed install means it is no longer a recovery
+    # input, and TEMP is not a hardened location.
+    if (@($dbSnapshot).Count -gt 0 -and @($dbSnapshot)[0].Snapshot) {
+        $snapRoot = Split-Path -Path (@($dbSnapshot)[0].Snapshot) -Parent
+        Remove-Item -LiteralPath $snapRoot -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $snapRoot) {
+            Write-Host "WARNING: could not remove the pre-install database snapshot at $snapRoot — it is a plaintext database copy in TEMP; delete it manually." -ForegroundColor Red
+        }
+    }
 }
 catch {
+    # A committed install is never unwound: the journal said 'completed', the
+    # gates passed, and a failure in the post-commit cleanup (backup retirement)
+    # must report itself, not destroy what was just proven healthy.
+    if ($script:installCommitted) {
+        Write-Host "Post-commit cleanup failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host 'The installation itself completed and passed its gates — clean up the files named above manually.' -ForegroundColor Yellow
+        throw
+    }
     # Unwind is ownership-driven, never existence-driven: a file or service
     # merely PRESENT is not proof this attempt made it. Phase 0 refused to run
     # over an existing service or installed exe, so the flags below — set at
@@ -775,12 +697,36 @@ catch {
     Write-Host 'Installation failed — unwinding only artifacts this attempt created.' -ForegroundColor Yellow
     $compensationIncomplete = $false
 
+    # Claims Register made BEFORE throwing live in the shared transaction
+    # state, not in the success-path reads above — a mid-Register throw still
+    # created the service, winsw.xml, or the firewall rule, and the unwind
+    # must see those claims. Re-read them here first; the success path
+    # assignment may never have run.
+    if ($txState) {
+        if ($txState['ServiceCreated']) { $attemptCreatedService = $true }
+        $script:attemptCreatedFirewallRule = ($txState['FwAction'] -eq 'created')
+        if ($txState['FwAction'] -eq 'reconciled') {
+            $script:attemptReconciledFirewall = $txState['FwSnapshot']
+        }
+        $script:xmlCreatedByRegister = [bool]$txState['XmlCreated']
+    }
+
     # Ownership chain: -CreateOnly succeeded earlier in this attempt, so the
     # full Register ran with -OwnedByCaller and manages deletion on its own
     # failure paths. The one case reaching here with a live attempt-owned
     # service is successful registration followed by a gate failure — that
     # service must die here, or a broken install stays up looking healthy.
-    if ($serviceRegistered -and (Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue)) {
+    # Presence is probed by exit code, never by error-suppressed nulls:
+    # 'Absent' (1060) is the only answer that skips deletion, and an
+    # indeterminate probe throws into the compensation-incomplete path rather
+    # than being read as absence.
+    $svcPresence = $null
+    try { $svcPresence = Test-CoworkerServicePresence }
+    catch {
+        Write-Host "WARNING: service state is indeterminate ($($_.Exception.Message)) — the service may still exist; dependent artifacts are retained." -ForegroundColor Red
+        $compensationIncomplete = $true
+    }
+    if (($serviceRegistered -or $attemptCreatedService) -and $svcPresence -eq 'Present') {
         Write-Host 'Registration completed but a later step failed — removing the attempt-owned service (fail closed).' -ForegroundColor Yellow
         Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction SilentlyContinue
         $savedPref = $PSNativeCommandUseErrorActionPreference
@@ -813,35 +759,41 @@ catch {
         finally {
             $PSNativeCommandUseErrorActionPreference = $savedPref
         }
-        if ($deleteExit -ne 0 -or (Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue)) {
+        if ($deleteExit -ne 0) {
             Write-Host "WARNING: service $($script:CoworkerServiceName) could not be removed — delete it in services.msc before retrying." -ForegroundColor Red
             $compensationIncomplete = $true
         }
+        else {
+            # Delete success means marked-for-deletion at best: proof of absence
+            # requires the bounded probe. Indeterminate state never reads as gone.
+            try {
+                Wait-CoworkerServiceAbsent -TimeoutSeconds 20
+            }
+            catch {
+                Write-Host "WARNING: $($_.Exception.Message) Resolve it in services.msc before retrying." -ForegroundColor Red
+                $compensationIncomplete = $true
+            }
+        }
     }
 
-    # Verified quiescence BEFORE touching files or data: 'sc delete' returning
-    # success can mean *marked for deletion* while the keeper process is still
-    # writing. Restoring a database under a live writer is how snapshots get
-    # torn. SCM must report the service gone or stopped before anything below.
-    # Positive evidence only: SilentlyContinue-swallowed SCM failures return
-    # nothing, and nothing must never read as proof the writer is gone. A probe
-    # that errors is indeterminate, and indeterminate means the writer may be
-    # live — restoration must not proceed on that basis.
-    # Positive evidence only, and a MISSING service must count as definitively
-    # gone: Get-Service with -ErrorAction Stop throws for a missing service,
-    # which would make the normal successful-delete path read as indeterminate
-    # and skip the restore entirely. ErrorVariable separates "not found" from
-    # a genuine lookup failure; only the latter is indeterminate.
+    # Verified quiescence BEFORE touching files or data: the writer is gone
+    # when the SCM probe reports definitive absence, or — for a service this
+    # attempt never owned the deletion of — when it is verifiably stopped.
+    # An indeterminate probe means the writer may be live; restoration must
+    # not proceed on that basis.
     $writerQuiesced = $false
-    for ($wait = 0; $wait -lt 15; $wait++) {
-        $svcErr = $null
-        $probe = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue -ErrorVariable svcErr
-        if ($svcErr -and @($svcErr).Count -gt 0) {
-            break  # genuine lookup failure — indeterminate, never proof
+    if ($svcPresence -eq 'Absent') {
+        $writerQuiesced = $true
+    }
+    elseif ($svcPresence -eq 'Present') {
+        for ($wait = 0; $wait -lt 15; $wait++) {
+            $presenceNow = $null
+            try { $presenceNow = Test-CoworkerServicePresence } catch { break }
+            if ($presenceNow -eq 'Absent') { $writerQuiesced = $true; break }
+            $probe = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
+            if ($probe -and $probe.Status -eq 'Stopped') { $writerQuiesced = $true; break }
+            Start-Sleep -Milliseconds 700
         }
-        if (-not $probe) { $writerQuiesced = $true; break }  # definitively gone
-        if ($probe.Status -eq 'Stopped') { $writerQuiesced = $true; break }
-        Start-Sleep -Milliseconds 700
     }
     if (-not $writerQuiesced) {
         Write-Host "WARNING: the keeper process may still be writing (no positive proof of shutdown) — database and file restoration must not proceed. Stop it manually and verify before trusting the result." -ForegroundColor Red
@@ -882,7 +834,7 @@ catch {
             # A failure here is a restore failure: leaving the file AND deleting
             # the snapshot afterward strands a sidecar with no recovery copy.
             foreach ($ext in @('-wal', '-shm')) {
-                $live = "$(Join-Path $script:CoworkerDataRoot 'app.db')$ext"
+                $live = "$(Join-Path $script:CoworkerConfigRoot 'app.db')$ext"
                 $inSnapshot = @($dbSnapshot) | Where-Object { $_.Live -eq $live }
                 if (-not $inSnapshot -and (Test-Path -LiteralPath $live -PathType Leaf)) {
                     try {
@@ -975,18 +927,59 @@ catch {
                 if ($script:incumbentAcePriorMask -ne $null) {
                     # This ACE was MERGED with a pre-existing grant. Restore the
                     # operator's original mask rather than deleting the ACE,
-                    # which would strip rights that predated this install.
+                    # which would strip rights that predated this install. Bind
+                    # to the FIRST match only: applying the prior-mask branch
+                    # to every same-shape ACE would rewrite grants that never
+                    # belonged to this attempt.
                     $restored = New-Object System.Security.AccessControl.FileSystemAccessRule(
                         $script:CoworkerServiceIdentity, $script:incumbentAcePriorMask, 'ObjectInherit', 'None', 'Allow')
                     if ($acl.RemoveAccessRule($ace)) { [void]$acl.AddAccessRule($restored); $removed = $true }
+                    break
                 }
                 elseif ($rightsNoSync -eq ($readMaskU -band (-bnot $syncBit))) {
-                    if ($acl.RemoveAccessRule($ace)) { $removed = $true }
+                    if ($acl.RemoveAccessRule($ace)) { $removed = $true; break }
                 }
             }
             if ($removed) {
                 Set-Acl -LiteralPath $incumbentDir -AclObject $acl -ErrorAction Stop
-                Write-Host '  removed the inherited read grant this attempt added.' -ForegroundColor Yellow
+                # Verify, never assume: the post-state must show either the
+                # restored prior mask (merge lane) or no full-Read ACE at all.
+                # End-state proof, not assumption. Merge lane: an ACE with
+                # rights exactly equal to the recorded prior mask must exist,
+                # and no WIDER same-shape ACE of this SID may survive (that
+                # would be the widened one the undo failed to reverse).
+                # Non-merge lane: no full-Read ACE of this SID may survive.
+                $verifyAcl = Get-Acl -LiteralPath $incumbentDir
+                $fullReadMask = $readMaskU -band (-bnot $syncBit)
+                $isMergeLane = ($script:incumbentAcePriorMask -ne $null)
+                $priorMaskNoSync = 0
+                if ($isMergeLane) { $priorMaskNoSync = [int]$script:incumbentAcePriorMask -band (-bnot $syncBit) }
+                $priorRestored = $false
+                $verifyOk = $true
+                foreach ($vace in @($verifyAcl.Access)) {
+                    try {
+                        $vaceSid = $vace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                    }
+                    catch { continue }
+                    if ($vaceSid -ne $svcSid -or $vace.AccessControlType -ne 'Allow') { continue }
+                    if ($vace.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) { continue }
+                    $vRights = [int]$vace.FileSystemRights -band (-bnot $syncBit)
+                    if ($isMergeLane) {
+                        if ($vRights -eq $priorMaskNoSync) { $priorRestored = $true; continue }
+                        if (($vRights -band (-bnot $priorMaskNoSync)) -ne 0) { $verifyOk = $false; break }
+                    }
+                    else {
+                        if (($vRights -band $fullReadMask) -eq $fullReadMask) { $verifyOk = $false; break }
+                    }
+                }
+                if ($isMergeLane -and -not $priorRestored) { $verifyOk = $false }
+                if ($verifyOk) {
+                    Write-Host '  removed the inherited read grant this attempt added.' -ForegroundColor Yellow
+                }
+                else {
+                    Write-Host "WARNING: the incumbent read grant undo did not verify — inspect DACL on $incumbentDir manually." -ForegroundColor Red
+                    $compensationIncomplete = $true
+                }
             }
         }
         catch {
@@ -1005,21 +998,58 @@ catch {
     # No wildcard sweeps: a '*.ps1' glob would take an operator's own scripts,
     # and the config tree may hold a preserved database from an earlier
     # uninstall. Empty directories are idempotent for the retry.
-    # Paths whose ORIGINAL BYTES failed to come back. Their ACL must then stay
-    # restrictive: restoring a permissive descriptor over file content that is
-    # still the fresh secret would expose new credentials to whoever the old
-    # ACL allowed. Tracked separately from general compensation failure.
-    $unsafeToRelaxAcl = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # (ACL restoration is a proven-delta undo now — nothing relaxes descriptors
+    # wholesale, so no "unsafe to relax" ledger is needed.)
     foreach ($pair in @($preservedPairs)) {
         if (-not $pair) { continue }
+        if ($pair.IsEnv) {
+            # Env restore goes through the same protected publish: a plain copy
+            # would put the old credentials back under the NEW descriptor — or,
+            # worse, leave the failed attempt's fresh secret if the copy fails.
+            # One finally for the whole stage lifetime, mirroring the publish
+            # lane: the restore stage holds the OLD credentials, and NO failure
+            # — create, write, or move — may leave it behind untracked.
+            $stage = "$($pair.Target).restore-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            try {
+                $oldText = [System.Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($pair.Backup))
+                if (-not $pair.Sddl) {
+                    throw "no recorded prior descriptor for $($pair.Target) — refusing to restore the env file with an unknown ACL"
+                }
+                $priorSec = [System.Security.AccessControl.FileSecurity]::new()
+                $priorSec.SetSecurityDescriptorSddlForm($pair.Sddl)
+                $rfs = [System.IO.FileSystemAclExtensions]::Create(
+                    [System.IO.FileInfo]::new($stage),
+                    [System.IO.FileMode]::CreateNew,
+                    [System.IO.FileAccess]::Write,
+                    [System.IO.FileShare]::None,
+                    4096,
+                    [System.IO.FileOptions]::None,
+                    $priorSec)
+                try {
+                    $rbytes = [System.Text.UTF8Encoding]::new($false).GetBytes($oldText)
+                    $rfs.Write($rbytes, 0, $rbytes.Length)
+                    $rfs.Flush($true)
+                }
+                finally { $rfs.Close() }
+                [IO.File]::Move($stage, $pair.Target, $true)
+                Remove-Item -LiteralPath $pair.Backup -Force -ErrorAction SilentlyContinue
+            }
+            catch {
+                Write-Host "WARNING: could not restore $($pair.Target); the original bytes are kept at $($pair.Backup) — restore them manually. Its ACL is left hardened on purpose." -ForegroundColor Red
+                $compensationIncomplete = $true
+            }
+            finally {
+                Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+            }
+            continue
+        }
         try {
             Copy-Item -LiteralPath $pair.Backup -Destination $pair.Target -Force -ErrorAction Stop
             Remove-Item -LiteralPath $pair.Backup -Force -ErrorAction SilentlyContinue
         }
         catch {
-            Write-Host "WARNING: could not restore $($pair.Target); the original bytes are kept at $($pair.Backup) — copy them back manually before retrying. Its ACL is left hardened on purpose." -ForegroundColor Red
+            Write-Host "WARNING: could not restore $($pair.Target); the original bytes are kept at $($pair.Backup) — copy them back manually before retrying." -ForegroundColor Red
             $compensationIncomplete = $true
-            [void]$unsafeToRelaxAcl.Add($pair.Target)
         }
     }
     foreach ($leftoverFile in @($createdFiles)) {
@@ -1040,29 +1070,23 @@ catch {
             $compensationIncomplete = $true
         }
     }
-    # ACL restore runs LAST and newest-first: file bytes are already back in
-    # place, so restoring the original (possibly more permissive) descriptor
-    # never exposes fresh secret bytes under it. Each snapshot predates the
-    # mutations that followed it, so reversing unwinds nested effects.
+    # Grant undo runs LAST and newest-first. Each snapshot is a proven-delta
+    # record from Grant-CoworkerDirectoryAccess; Undo-CoworkerDirectoryGrant
+    # reverses only the exact difference and only while the live DACL still
+    # matches what this attempt left — intervening edits make it refuse.
     for ($i = @($aclSnapshots).Count - 1; $i -ge 0; $i--) {
         $snap = @($aclSnapshots)[$i]
         if (-not $snap) { continue }
-        # Never relax the ACL on a file whose original bytes did not come back:
-        # doing so would expose whatever it currently holds (the fresh secret).
-        if ($unsafeToRelaxAcl.Contains($snap.Path)) {
-            Write-Host "  kept the hardened ACL on $($snap.Path) because its original bytes are not yet restored — restore them first, then set the ACL from: $($snap.Sddl)" -ForegroundColor Yellow
-            $compensationIncomplete = $true
-            continue
-        }
+        if (-not (Test-Path -LiteralPath $snap.Path)) { continue }
         try {
-            if (Test-Path -LiteralPath $snap.Path) {
-                $acl = Get-Acl -LiteralPath $snap.Path
-                $acl.SetSecurityDescriptorSddlForm($snap.Sddl)
-                Set-Acl -LiteralPath $snap.Path -AclObject $acl -ErrorAction Stop
+            $undone = Undo-CoworkerDirectoryGrant -Snapshot $snap
+            if (-not $undone) {
+                Write-Host "  directory grant on $($snap.Path) left in place — the live ACL no longer matches this attempt's recorded delta (intervening edits); review manually." -ForegroundColor Yellow
+                $compensationIncomplete = $true
             }
         }
         catch {
-            Write-Host "WARNING: could not restore the original ACL on $($snap.Path) — it now carries this attempt's hardening. Restore it manually from: $($snap.Sddl)" -ForegroundColor Red
+            Write-Host "WARNING: could not undo the directory grant on $($snap.Path) — verify the service identity's access manually." -ForegroundColor Red
             $compensationIncomplete = $true
         }
     }

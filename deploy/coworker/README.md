@@ -14,17 +14,53 @@ supported path for the current rollout.
 
 ## Windows deployment scripts
 
+**Deployment bundle.** The `coworker-deploy\` folder inside the Windows amd64
+release zip (`cpa-usage-keeper_<tag>_windows_amd64.zip`) IS the deployment
+bundle. Release CI assembles it on every tag as exactly 13 files: the nine
+scripts under `windows/`, this README, `coworker-deploy-parser.exe`,
+`WinSW-x64.exe` and `WinSW-LICENSE.txt`. Nothing binary is committed to git.
+
+- **Trust.** Verify the zip against the release `checksums.txt` before
+  extracting. The parser has no hardcoded digest; it is trusted through the
+  zip's checksum row, the same chain the keeper zip uses. WinSW keeps its
+  SHA-256 pin in `windows/CoworkerKeeper.Common.ps1` because its origin is
+  external; CI checks that pin before zipping and the installer checks it again.
+- **Parser.** `coworker-deploy-parser.exe` (built from
+  `cmd/coworker-deploy-parser`) parses the incumbent `.env`, CPA command lines
+  and CPA `config.yaml` with the real libraries. Resolution order: explicit
+  `-ParserPath`, the copy beside the scripts, the installed copy. There is no
+  download lane. `Install-CoworkerKeeper.ps1 -ParserSha256` hash-checks an
+  explicit `-ParserPath`.
+- **WinSW.** Install order: explicit `-WinSWPath`, the copy beside the scripts,
+  the pinned download. All lanes verify the same pin.
+- **Offline install.** Verify and extract the release zip, then run
+  `coworker-deploy\Install-CoworkerKeeper.ps1 -KeeperZipPath <that zip>
+  -KeeperSha256 <its row in checksums.txt>`. Scripts, parser and WinSW come
+  from the bundle.
+
+Maintainer runbook:
+
+1. Every tag, beta and stable, needs a commit that first bumps
+   `$script:KeeperVersion` in `Common.ps1`. `release-policy.yml` fails the
+   release (Docker and binaries) when the pin differs from the tag.
+2. After changing parser source or its dependencies, run
+   `scripts/build-coworker-deploy-parser.sh <out.exe>` to confirm it builds.
+   CI builds the shipped binary; its digest depends on the toolchain, so there
+   is nothing to compare.
+3. Dev zips (`binary-dev-release.yml`) ship no bundle and are not deployable.
+
+
 | Script | What it does |
 | --- | --- |
-| `windows/Install-CoworkerKeeper.ps1` | Validates inputs, verifies the binary and renders the env in memory before any mutation, registers the service STOPPED so the virtual account becomes resolvable, hardens ACLs, installs the payload, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored byte-for-byte from unique per-attempt backups, every ACL it changed is restored from a pre-change security-descriptor snapshot, and a firewall rule it created is removed. Data trees (which may carry preserved databases from earlier installs) are never deleted, and never-created artifacts are never removed. |
+| `windows/Install-CoworkerKeeper.ps1` | Validates inputs, verifies the binary, resolves the bundled deployment parser and renders the env in memory before any mutation, registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored byte-for-byte from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees (which may carry preserved databases from earlier installs) are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. |
 | `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML, registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the SCM identity, ensures firewall coverage, starts. |
 | `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity, listener ownership, version, health, pricing contract, DB readability, firewall coverage. |
 | `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point and automatic rollback. |
-| `windows/Rollback-CoworkerKeeper.ps1` | Binary + optional database-set restore, verified by `/readyz`. |
+| `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. |
 | `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal; data preserved unless `-PurgeData -ConfirmPurge`. |
 | `windows/Update-CreditManagerDll.ps1` | Derives the active CPA plugin path, timestamped `.backup` folder, hash-verified swap. |
 | `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective contract probe. |
-| `windows/CoworkerKeeper.Common.ps1` | Shared pins, ACL layout, godotenv-compatible env parser, firewall probe. Dot-sourced, never run. |
+| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, Credit Manager, WinSW), ACL helpers, SCM probe, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall probe. Dot-sourced, never run. |
 
 **Requirements**: PowerShell 7+ (`pwsh`) — the scripts refuse to run on 5.1
 because they are UTF-8 without BOM and contain non-ASCII characters that 5.1
@@ -35,11 +71,14 @@ misdecodes. Elevated session required for every mutating script.
 There is deliberately no `env.coworker.example`. The coworker `.env` is
 **derived** from the incumbent keeper's `.env` at install time, so copying a
 static sample would only invent a second, drifting source of truth. The
-installer parses the incumbent file with godotenv v1.5.1 semantics (the keeper
-reads it with godotenv), keeps comments and blank lines, re-emits entries in
-canonical form, applies the overrides below, and appends the coworker-only
-keys in one marked block. Nothing else changes — TZ and every unrelated key
-are inherited untouched.
+installer parses the incumbent file with the bundled Go deployment parser
+(`cmd/coworker-deploy-parser`, built on godotenv v1.5.1 — the same library the
+keeper uses), applies the overrides below, and emits a canonical, sorted
+`KEY=value` list in which every value's spelling is proved to round-trip
+through that library before the file is written. Source comments and blank
+lines are not carried over: godotenv exposes values, not source spans. Every
+other effective value — including `TZ`, and anything already expanded — is
+inherited untouched.
 
 Full inheritance is intentional, but it has a consequence worth stating: an
 inherited auth setting (`OIDC_*`, `AUTH_*`, `LOGIN_*`), proxy/path trust
@@ -64,7 +103,7 @@ coworker override could be silently defeated.
 | --- | --- | --- |
 | `APP_HOST` | `0.0.0.0` | LAN-visible |
 | `APP_PORT` | `8319` | Distinct from incumbent 8318 |
-| `WORK_DIR` | `<config root>\data` | Own database; root stays read-only for the service |
+| `WORK_DIR` | `<config root>` | Own database, logs and backups; never any secret |
 | `TLS_ENABLED` | `false` | Plain HTTP on trusted LAN |
 | `AUTH_ENABLED` | `true` | Admin login required |
 | `LOGIN_PASSWORD` | install param | Coworker admin password |
@@ -84,9 +123,9 @@ coworker override could be silently defeated.
 
 | Path | Service account rights |
 | --- | --- |
-| `<config root>` | Read + Execute (inherited) — service cannot delete/rename `.env` |
-| `<config root>\.env` | Read only |
-| `<config root>\data`, `logs`, `backups`, `tmp` | Modify — SQLite creates `-wal`/`-shm` here |
+| `<app root>\` (Program Files) | Default Program Files ACL left intact (admins write, Users read) PLUS one additive inheritable `ReadAndExecute` grant for the service SID — the virtual account is not in `Users`, so it would otherwise have nothing |
+| `<app root>\.env` | Protected DACL created with the file: SYSTEM+Administrators full, service SID **Read** |
+| `<config root>` (= `WORK_DIR`) | Additive inheritable **Modify** for the service SID — SQLite creates `app.db`, `-wal`/`-shm`, logs, backups here |
 | Incumbent DB directory | Inherited **Read** ACE (additive) — sidescars recreated by the incumbent inherit read |
 
 The inherited directory ACE on the incumbent DB folder exists because SQLite
@@ -168,3 +207,4 @@ Run on the target host after install, once:
 7. Force a genuine version upgrade — gates must pass, not roll back.
 8. Force a gate failure (stop the incumbent) during upgrade — automatic rollback must restore a ready service.
 9. Uninstall with `-PurgeData -ConfirmPurge` — only the coworker root disappears; incumbent data untouched.
+10. With internet access disabled but the local CPA and incumbent Keeper available, install from the extracted `coworker-deploy\` folder using `-KeeperZipPath` and `-KeeperSha256` only for artifacts. No separate WinSW or parser path should be needed.

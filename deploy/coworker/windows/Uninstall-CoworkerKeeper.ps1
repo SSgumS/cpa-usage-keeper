@@ -20,7 +20,8 @@
 [CmdletBinding()]
 param(
     [switch] $PurgeData,
-    [switch] $ConfirmPurge
+    [switch] $ConfirmPurge,
+    [string] $ParserPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -113,20 +114,18 @@ if ($PurgeData) {
         throw "Refusing to purge: coworker env not found at $envPath — the actual incumbent database location cannot be established. Restore the env file or remove the directory manually."
     }
     try {
-        # Strict UTF-8 read: BOM bytes must NOT be silently stripped and invalid
-        # sequences must not degrade into replacement characters.
-        $envBytes = [IO.File]::ReadAllBytes($envPath)
-        $envText = [System.Text.UTF8Encoding]::new($false, $true).GetString($envBytes)
-        $envParsed = Read-DotenvText -Text $envText
+        # Parsed by the Go deployment helper — the same godotenv the keeper uses,
+        # so what this guard validates is what the keeper resolved.
+        $envEntries = Read-DotenvEntries -EnvFilePath $envPath -ParserPath $ParserPath
     }
     catch {
         throw "Refusing to purge: coworker env at $envPath is unparseable ($($_.Exception.Message)) — the actual incumbent database location cannot be established. No files were deleted."
     }
-    Assert-DotenvNoCaseCollisions -Parsed $envParsed -Source $envPath
+    Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $envEntries }) -Source $envPath
     # Keeper trims the value before use (internal/config) — a whitespace-only
     # value is effectively absent, and a padded real value must resolve the
     # same here as there.
-    $mainDb = ([string]$envParsed.Entries['MAIN_SQLITE_PATH']).Trim()
+    $mainDb = ([string]$envEntries['MAIN_SQLITE_PATH']).Trim()
     if (-not $mainDb) {
         throw "Refusing to purge: coworker env carries no MAIN_SQLITE_PATH — the actual incumbent database location cannot be established. No files were deleted."
     }
@@ -228,9 +227,34 @@ if ($PurgeData) {
 }
 
 Write-Step 'Removing service'
-$service = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
-if ($service) {
+# Fail closed on an indeterminate lookup: "cannot read the service state" is
+# NOT "no service exists". Only definitive absence (1060) permits cleanup of
+# the files and firewall rules a live service might still be using.
+$presence = Test-CoworkerServicePresence
+if ($presence -eq 'PendingDeletion') {
+    # A deletion is already in flight — its handles may still be open and the
+    # keeper process may still be writing. Wait for definitive absence; only
+    # then is file cleanup safe. Timeout throws inside Wait-.
+    Write-Host '  service is already being deleted — waiting for definitive absence before touching files' -ForegroundColor DarkYellow
+    Wait-CoworkerServiceAbsent -TimeoutSeconds 30
+    $presence = 'Absent'
+}
+if ($presence -eq 'Present') {
     Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction SilentlyContinue
+    # Stop proof by exit-code probe, not error-suppressed nulls: only a
+    # definitive absence or a verified Stopped clears the writer. The delete
+    # + bounded absence wait below is the final authority regardless.
+    $stopWait = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $stopWait) {
+        $probePresence = $null
+        try { $probePresence = Test-CoworkerServicePresence } catch { $probePresence = $null }
+        if ($probePresence -eq 'Absent') { break }
+        if ($probePresence -eq 'Present') {
+            $probe = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
+            if ($probe -and $probe.Status -eq 'Stopped') { break }
+        }
+        Start-Sleep -Milliseconds 600
+    }
     # Guard the native call exactly like Register: a nonzero exit must not skip
     # the verification below, and a launch error must not abort the uninstall.
     $savedNativePref = $PSNativeCommandUseErrorActionPreference
@@ -247,12 +271,11 @@ if ($service) {
         $PSNativeCommandUseErrorActionPreference = $savedNativePref
     }
     if ($deleteExit -ne 0) {
-        Write-Host "WARNING: sc.exe delete exited $deleteExit for $script:CoworkerServiceName" -ForegroundColor Red
+        throw "sc.exe delete exited $deleteExit for $script:CoworkerServiceName — refusing to remove files while the service may still exist."
     }
-}
-$stillThere = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
-if ($stillThere) {
-    throw "Service $script:CoworkerServiceName still exists after removal attempt (status $($stillThere.Status)). Resolve it in services.msc before deleting files."
+    # A successful delete can still mean marked-for-deletion; absence must be
+    # proven, and an indeterminate probe aborts BEFORE any destructive step.
+    Wait-CoworkerServiceAbsent -TimeoutSeconds 20
 }
 
 Write-Step 'Removing firewall rule'
@@ -264,7 +287,28 @@ $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
 if ($rule) {
     $owned = Test-CoworkerFirewallRuleOwned -Rule $rule -Port $script:CoworkerPort
     if ($owned) {
-        $rule | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        # Stop-on-error plus proof of absence: a swallowed removal would leave
+        # a stale inbound Allow for a port nothing should answer on anymore.
+        $rule | Remove-NetFirewallRule -ErrorAction Stop
+        # Structural absence proof: ask PowerShell to ERROR on a missing rule
+        # and classify the error. ErrorRecord.FullyQualifiedErrorId is the
+        # field that carries the Cmdletization not-found id — the exception's
+        # own copy is always empty, so matching on the exception was wrong.
+        try {
+            $stillThere = Get-NetFirewallRule -Name $ruleName -ErrorAction Stop
+        }
+        catch {
+            $fqid = [string]$_.FullyQualifiedErrorId
+            $isNotFound = ($fqid -match 'CmdletizationQuery_NotFound|NoMatching|NotFound') -or
+                          ($_.Exception -is [System.Management.Automation.ItemNotFoundException])
+            if ($isNotFound) { $stillThere = $null }
+            else {
+                throw "Firewall rule $ruleName was removed but the verification lookup failed ($($_.Exception.Message)) — confirm its absence in the firewall console before deleting files."
+            }
+        }
+        if ($stillThere) {
+            throw "Firewall rule $ruleName still exists after removal — resolve it in the firewall console before deleting files."
+        }
     }
     else {
         Write-Host "  rule $ruleName exists but its shape is foreign — leaving it untouched" -ForegroundColor DarkYellow
@@ -272,14 +316,52 @@ if ($rule) {
 }
 
 Write-Step 'Removing program files'
-if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
-    Remove-Item -LiteralPath $script:CoworkerAppRoot -Recurse -Force -ErrorAction Stop
+# The .env now lives in the app root, so the root is NEVER recursively deleted:
+# unknown content (or another attempt's files) must not go with it, and on an
+# ordinary uninstall the credentials survive for a later reinstall. Only the
+# managed payload — the fixed inventory this toolset installs — is removed.
+# Shared inventory, single source of truth: capture, rollback, refresh and
+# this removal all speak the same nine names — drift cannot strand residue.
+$managedFiles = @(
+    'cpa-usage-keeper.exe',
+    'winsw.exe',
+    'winsw.xml',
+    'coworker-deploy-parser.exe'
+) + @($script:CoworkerManagedScriptNames)
+foreach ($name in $managedFiles) {
+    $target = Join-Path $script:CoworkerAppRoot $name
+    if (Test-Path -LiteralPath $target -PathType Leaf) {
+        Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+    }
+}
+# Recovery points belong to the managed installation — they are useless (and
+# version-mismatched) once the service is gone.
+$versionsDir = Join-Path $script:CoworkerAppRoot 'versions'
+if (Test-Path -LiteralPath $versionsDir) {
+    Remove-Item -LiteralPath $versionsDir -Recurse -Force -ErrorAction Stop
 }
 
 if ($PurgeData) {
-    Write-Host 'Purging coworker config and data (irreversible).' -ForegroundColor Yellow
+    Write-Host 'Purging coworker config, credentials and data (irreversible).' -ForegroundColor Yellow
+    $envFile = Get-CoworkerEnvPath
+    if (Test-Path -LiteralPath $envFile -PathType Leaf) {
+        Remove-Item -LiteralPath $envFile -Force -ErrorAction Stop
+    }
     Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force -ErrorAction Stop
+    # The app root itself goes only when it is empty (or holds nothing but the
+    # install journal of a failed attempt) — never recursively.
+    if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
+        $remaining = @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force -ErrorAction SilentlyContinue)
+        $onlyJournal = ($remaining.Count -eq 0) -or
+            ($remaining.Count -eq 1 -and $remaining[0].Name -eq 'install-journal.txt')
+        if ($onlyJournal) {
+            Remove-Item -LiteralPath $script:CoworkerAppRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            Write-Host "  app root $($script:CoworkerAppRoot) still holds unmanaged files — leaving it in place" -ForegroundColor DarkYellow
+        }
+    }
 }
 else {
-    Write-Host "Configuration and data preserved at $($script:CoworkerConfigRoot)" -ForegroundColor Green
+    Write-Host "Credentials preserved at $(Get-CoworkerEnvPath); configuration and data at $($script:CoworkerConfigRoot)" -ForegroundColor Green
 }

@@ -81,14 +81,12 @@ if ($Commit) {
     # Commit phase: gates passed, so auto-start and recovery may be enabled.
     # Doing this anywhere earlier would let a failed installation look alive.
     Write-Step 'Committing service to automatic start with recovery actions'
-    $committedService = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
-    if (-not $committedService) {
+    # Exit-code probe: an unreadable service is not an absent one, and commit
+    # over a service whose state cannot be proven is not a commit.
+    if ((Test-CoworkerServicePresence) -ne 'Present') {
         throw "Cannot commit: service $script:CoworkerServiceName does not exist — install first."
     }
-    sc.exe config $script:CoworkerServiceName start= auto | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "sc.exe config to automatic start failed with exit code $LASTEXITCODE"
-    }
+    Set-CoworkerServiceStartMode -ScStartMode 'auto'
     # Two restarts (10s, 30s) then give up; failure counter resets after a day.
     sc.exe failure $script:CoworkerServiceName reset= 86400 actions= restart/10000/restart/30000 | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -130,8 +128,7 @@ $xml = @"
   <name>CPA Usage Keeper Coworker</name>
   <description>Independent coworker usage keeper instance (port $($script:CoworkerPort)); read-only sync from the incumbent keeper, never a CPA collector.</description>
   <executable>$(ConvertTo-XmlText $exePath)</executable>
-  <arguments>-env "$(ConvertTo-XmlText $envPath)"</arguments>
-  <workingdirectory>$(ConvertTo-XmlText $script:CoworkerConfigRoot)</workingdirectory>
+  <workingdirectory>$(ConvertTo-XmlText $script:CoworkerAppRoot)</workingdirectory>
   <logpath>$(ConvertTo-XmlText $logDir)</logpath>
   <log mode="roll-by-size">
     <sizeThreshold>10240</sizeThreshold>
@@ -192,7 +189,21 @@ $binPath = "`"$winswExe`""
 # anything now present arrived after preflight and is foreign by definition;
 # reconfiguring it would corrupt somebody else's service. Refuse instead.
 $createdService = $false
-$existing = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
+$existing = $null
+if ((Test-CoworkerServicePresence) -eq 'Present') {
+    $existing = Get-Service -Name $script:CoworkerServiceName -ErrorAction Stop
+}
+# Repair-lane state, initialized for every lane: the standalone-create and
+# -CreateOnly paths read these guards too, and an undefined read works only by
+# accident under non-strict mode.
+$repairPriorMode = $null
+$repairPriorDelayed = $false
+$repairStoppedByUs = $false
+# Firewall ownership ledgers, read by the catch lane below: an early throw
+# must find initialized values, not rely on non-strict-mode undefined reads.
+$script:createdFirewallRule = $null
+$script:ruleSnapshot = $null
+
 if ($CreateOnly) {
     if ($existing) {
         throw "Service $script:CoworkerServiceName already exists — the installer's preflight proved absence, so this entry cannot belong to this attempt. Refusing to reconfigure a foreign service. Resolve it in services.msc before retrying."
@@ -208,16 +219,63 @@ if ($CreateOnly) {
 }
 elseif ($existing) {
     # Full registration in repair mode: reconfigure in place, never owned.
+    # Capture the prior start mode BEFORE stopping anything: if capture fails,
+    # the service keeps running untouched — no outage from a mere probe. The
+    # verification lane drops the service to demand, and without restoring it
+    # afterwards a committed Automatic service silently loses its boot start.
+    $repairPriorWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
+    if (-not $repairPriorWmi) {
+        # Unreadable config is not "no prior mode": proceeding would drop the
+        # service to demand with nothing to restore from — a silent permanent
+        # boot-start downgrade of a committed Automatic service.
+        throw "Service $($script:CoworkerServiceName) exists but its configuration is unreadable — cannot capture its start mode; refusing to reconfigure it blindly."
+    }
+    $repairPriorMode = $repairPriorWmi.StartMode
+    $repairPriorDelayed = [bool]$repairPriorWmi.DelayedAutoStart
+    if ($repairPriorMode -eq 'Disabled' -and -not $OwnedByCaller) {
+        # A deliberately disabled service is an operator decision, not a
+        # reconfiguration target. BUT the installer's two-phase flow creates
+        # the service disabled on purpose and then re-enters here with
+        # -OwnedByCaller — that disable is OURS, and refusing it would make
+        # every fresh install impossible.
+        throw "Service $($script:CoworkerServiceName) is disabled — enable it in services.msc before reconfiguring."
+    }
+    # Remember what WE stopped: compensation restarts exactly that, never more
+    # (a Manual service the operator left stopped must stay stopped).
+    $repairStoppedByUs = $false
     if ($existing.Status -ne 'Stopped') {
-        Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction SilentlyContinue
+        Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction Stop
+        $repairStoppedByUs = $true
+        # Verified stop: a surviving process would still answer /healthz and
+        # make every verification below vacuous.
+        $stopDeadline = (Get-Date).AddSeconds(20)
+        $stopped = $false
+        while ((Get-Date) -lt $stopDeadline) {
+            $probeRepair = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
+            if ($probeRepair -and $probeRepair.Status -eq 'Stopped') { $stopped = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $stopped) {
+            throw "Service $($script:CoworkerServiceName) did not reach Stopped within 20s — refusing to reconfigure an instance that may still be serving."
+        }
     }
     # Manual start throughout verification: an Automatic service must never be
     # configured while the keeper is unproven, because a boot loop or a failed
     # gate would leave it respawning. Commit flips it to auto only after the
-    # deployment gates pass.
+    # deployment gates pass. On config failure the service must not stay down:
+    # it was running before this invocation and nothing of ours is in play.
     sc.exe config $script:CoworkerServiceName binPath= $binPath start= demand obj= $script:CoworkerServiceIdentity | Out-Null
     $configExit = $LASTEXITCODE
     if ($configExit -ne 0) {
+        if ($repairPriorMode -eq 'Auto') {
+            $repairCfgTarget = ConvertTo-ScStartMode -Mode $repairPriorMode -DelayedAuto $repairPriorDelayed
+            if ($repairCfgTarget) { Set-CoworkerServiceStartMode -ScStartMode $repairCfgTarget }
+        }
+        if ($repairStoppedByUs) {
+            try { Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop } catch {
+                Write-Host "WARNING: the prior service could not be restarted after the failed reconfiguration ($($_.Exception.Message)) — start it manually." -ForegroundColor Red
+            }
+        }
         throw "sc.exe config failed with exit code $configExit — service state unknown, refusing to continue."
     }
 }
@@ -381,6 +439,15 @@ try {
 
     Write-Step 'Waiting for the service to answer /healthz'
     Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls).Health -Label 'coworker keeper' -TimeoutSeconds 45
+
+    # Repair lane only: the service was dropped to demand for verification,
+    # but a committed Automatic service must not stay downgraded — restore
+    # exactly what was there before this invocation. Create lanes leave the
+    # mode alone: the installer's commit step owns that decision.
+    if ($repairPriorMode -eq 'Auto') {
+        $repairTarget = ConvertTo-ScStartMode -Mode $repairPriorMode -DelayedAuto $repairPriorDelayed
+        Set-CoworkerServiceStartMode -ScStartMode $repairTarget
+    }
 }
 catch {
     $reason = $_.Exception.Message
@@ -419,6 +486,31 @@ catch {
         # may carry partial settings from this attempt; that is reported, not
         # silently destroyed.
         Write-Host "The service entry was not created by this invocation — leaving it in place. Inspect 'sc.exe qc $script:CoworkerServiceName' before retrying." -ForegroundColor Yellow
+        # The repair lane dropped this service to demand and stopped it: a
+        # committed Automatic service must not stay downgraded and dead because
+        # a verification step failed. Best effort only — the original error is
+        # the one that matters, and it must never be masked.
+        if ($repairPriorMode -eq 'Auto') {
+            $repairRestoreTarget = ConvertTo-ScStartMode -Mode $repairPriorMode -DelayedAuto $repairPriorDelayed
+            try {
+                Set-CoworkerServiceStartMode -ScStartMode $repairRestoreTarget
+            }
+            catch {
+                Write-Host "WARNING: could not restore the prior start mode ($($_.Exception.Message)) — set it manually in services.msc." -ForegroundColor Red
+            }
+        }
+        # Restart is independent of start mode: a running MANUAL service the
+        # repair stopped deserves its process back exactly as much as an
+        # Automatic one — the gate is only "did WE stop it".
+        if ($repairStoppedByUs) {
+            try {
+                Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
+                Write-Host '  prior service restarted with its original startup policy.' -ForegroundColor Yellow
+            }
+            catch {
+                Write-Host "WARNING: the prior service could not be restarted ($($_.Exception.Message)) — it is stopped; start it manually." -ForegroundColor Red
+            }
+        }
         throw "Service reconfiguration failed (existing registration preserved): $reason"
     }
     Write-Host 'Removing the service entry this invocation created.' -ForegroundColor Yellow
@@ -441,10 +533,17 @@ catch {
     finally {
         $PSNativeCommandUseErrorActionPreference = $savedNativePref
     }
-    $leftover = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
-    if ($deleteExit -ne 0 -or $leftover) {
-        # The unwind failed — saying "was unwound" would be a lie. Name it.
-        throw "Service registration failed AND cleanup is INCOMPLETE (sc.exe delete exit $deleteExit, service still present: $($null -ne $leftover)) — remove '$script:CoworkerServiceName' manually in services.msc. Original error: $reason"
+    # Proof of absence, not an error-suppressed null: a successful delete can
+    # still mean marked-for-deletion, and a swallowed lookup failure must never
+    # read as "gone".
+    if ($deleteExit -ne 0) {
+        throw "Service registration failed AND cleanup is INCOMPLETE (sc.exe delete exit $deleteExit) — remove '$script:CoworkerServiceName' manually in services.msc. Original error: $reason"
+    }
+    try {
+        Wait-CoworkerServiceAbsent -TimeoutSeconds 20
+    }
+    catch {
+        throw "Service registration failed AND cleanup is INCOMPLETE ($($_.Exception.Message)) — remove '$script:CoworkerServiceName' manually in services.msc. Original error: $reason"
     }
     throw "Service registration failed and was unwound: $reason"
 }

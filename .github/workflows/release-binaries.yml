@@ -85,6 +85,25 @@ jobs:
           path: dist/cpa-usage-keeper_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.asset_arch }}.tar.gz
           if-no-files-found: error
 
+      # The Windows amd64 zip ships this parser inside its coworker-deploy\
+      # folder. Only the amd64 leg builds it (the deployment scripts are
+      # amd64-only), and the artifact name deliberately sits OUTSIDE the
+      # cpa-usage-keeper-<tag>-* pattern that publish-release downloads, so the
+      # bare exe can never leak into the release assets.
+      - name: Build coworker deploy parser
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        shell: bash
+        run: bash scripts/build-coworker-deploy-parser.sh "${RUNNER_TEMP}/coworker-deploy-parser/coworker-deploy-parser.exe"
+
+      - name: Upload coworker deploy parser artifact
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: coworker-deploy-parser-${{ github.ref_name }}
+          path: ${{ runner.temp }}/coworker-deploy-parser/coworker-deploy-parser.exe
+          if-no-files-found: error
+          retention-days: 1
+
   binary-release-darwin:
     needs: release-policy
     runs-on: ${{ matrix.runs_on }}
@@ -151,7 +170,11 @@ jobs:
           if-no-files-found: error
 
   binary-release-windows:
-    needs: release-policy
+    # The amd64 leg downloads the parser artifact that binary-release-linux
+    # uploads. download-artifact does not wait for a producer, so without this
+    # edge the Windows job races the linux upload and fails with "Artifact not
+    # found". Accepted cost: both Windows legs wait for the full linux matrix.
+    needs: [release-policy, binary-release-linux]
     runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
@@ -226,6 +249,87 @@ jobs:
             go build -trimpath -ldflags="-s -w -X cpa-usage-keeper/internal/version.Version=${VERSION}" -o "${package_dir}/cpa-usage-keeper.exe" ./cmd/server/main.go
           cp .env.example README.md README.zh.md LICENSE "${package_dir}/"
           cp -R docs "${package_dir}/"
+
+      - name: Download coworker deploy parser
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: coworker-deploy-parser-${{ github.ref_name }}
+          path: ${{ runner.temp }}/coworker-deploy-parser
+
+      - name: Assemble and verify coworker-deploy bundle
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+          ASSET_ARCH: ${{ matrix.asset_arch }}
+          PARSER_DIR: ${{ runner.temp }}/coworker-deploy-parser
+          # WinSW publishes no license release asset for v3 alphas; this is
+          # LICENSE.txt at the WinSWVersion tag. Bump it together with
+          # WinSWVersion in deploy/coworker/windows/CoworkerKeeper.Common.ps1.
+          WINSW_LICENSE_SHA256: 1cdf703c10a70e5973bf3acf2a5eeabe7746237155b92db2034aeae26fdf7802
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageName = "cpa-usage-keeper_${env:VERSION}_windows_${env:ASSET_ARCH}"
+          $bundleDir = Join-Path (Join-Path 'dist' $packageName) 'coworker-deploy'
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+
+          Copy-Item -Path 'deploy/coworker/windows/*.ps1' -Destination $bundleDir
+          Copy-Item -LiteralPath 'deploy/coworker/README.md' -Destination $bundleDir
+          Copy-Item -LiteralPath (Join-Path $env:PARSER_DIR 'coworker-deploy-parser.exe') -Destination $bundleDir
+
+          # Pins are read from the staged copy of Common.ps1 — the exact file
+          # that ships. One line at a time: Windows checkouts are CRLF, so a
+          # multiline '$' anchor would stop matching before the CR. Never
+          # dot-source the file; it executes code on load.
+          $stagedCommon = Join-Path $bundleDir 'CoworkerKeeper.Common.ps1'
+          function Get-PinnedValue {
+              param([Parameter(Mandatory)] [string] $Name)
+              $pattern = '^\$script:' + $Name + " = '([^']+)'\s*$"
+              $values = @(Get-Content -LiteralPath $stagedCommon | ForEach-Object { if ($_ -match $pattern) { $Matches[1] } })
+              if ($values.Count -ne 1) {
+                  throw "Expected exactly one $Name pin in $stagedCommon, found $($values.Count)."
+              }
+              return $values[0]
+          }
+          function Assert-Sha256 {
+              param([string] $Path, [string] $Expected, [string] $Label)
+              $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $Expected.ToLowerInvariant()) {
+                  throw "$Label SHA-256 mismatch: expected $Expected, got $actual"
+              }
+          }
+
+          $winswVersion = Get-PinnedValue 'WinSWVersion'
+          $winswFile = Get-PinnedValue 'WinSWFileName'
+          $winswSha256 = Get-PinnedValue 'WinSWSha256'
+          $winswPath = Join-Path $bundleDir $winswFile
+          $licensePath = Join-Path $bundleDir 'WinSW-LICENSE.txt'
+
+          Invoke-WebRequest -Uri "https://github.com/winsw/winsw/releases/download/$winswVersion/$winswFile" `
+              -OutFile $winswPath -MaximumRetryCount 3 -RetryIntervalSec 5
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/winsw/winsw/$winswVersion/LICENSE.txt" `
+              -OutFile $licensePath -MaximumRetryCount 3 -RetryIntervalSec 5
+          Assert-Sha256 $winswPath $winswSha256 'WinSW'
+          Assert-Sha256 $licensePath $env:WINSW_LICENSE_SHA256 'WinSW LICENSE.txt'
+
+          # Exact inventory, subfolders included: a stray or missing file fails
+          # the job before any zip is built.
+          $expectedNames = @(
+              'CoworkerKeeper.Common.ps1', 'Install-CoworkerKeeper.ps1', 'Register-CoworkerKeeperService.ps1',
+              'Rollback-CoworkerKeeper.ps1', 'Test-CoworkerKeeperDeployment.ps1', 'Test-CreditManagerPricingGate.ps1',
+              'Uninstall-CoworkerKeeper.ps1', 'Update-CreditManagerDll.ps1', 'Upgrade-CoworkerKeeper.ps1',
+              'README.md', 'coworker-deploy-parser.exe', $winswFile, 'WinSW-LICENSE.txt')
+          $actualNames = @(Get-ChildItem -LiteralPath $bundleDir -Force -Recurse | ForEach-Object Name)
+          $difference = @(Compare-Object -ReferenceObject $expectedNames -DifferenceObject $actualNames -CaseSensitive)
+          if ($difference.Count -ne 0 -or $actualNames.Count -ne $expectedNames.Count) {
+              throw "coworker-deploy must contain exactly $($expectedNames.Count) files. Mismatch: $($difference | Out-String)"
+          }
+
+          $parserDigest = (Get-FileHash -LiteralPath (Join-Path $bundleDir 'coworker-deploy-parser.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $summary = "coworker-deploy bundle: $($expectedNames.Count) files; parser sha256=$parserDigest; WinSW $winswVersion matches its pin"
+          Write-Host $summary
+          if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary }
 
       - name: Archive binary package
         shell: pwsh

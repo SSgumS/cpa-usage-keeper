@@ -35,7 +35,8 @@ param(
     [string] $CreditTargetPath,
     [string] $BackupName,
     [switch] $RestoreBackup,
-    [switch] $CreateTarget
+    [switch] $CreateTarget,
+    [string] $ParserPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -102,79 +103,24 @@ function Get-PluginsDirFromConfig {
         # Account the candidate's CPA process runs as. Required only for
         # home-relative plugins.dir; without it such a candidate is skipped
         # rather than resolved against the wrong profile.
-        [string] $AccountName
+        [string] $AccountName,
+        [string] $ParserPath
     )
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { return $null }
-    $lines = Get-Content -LiteralPath $ConfigPath
-    $inPlugins = $false
-    foreach ($line in $lines) {
-        # Flow style: `plugins: {dir: "/live/plugins"}` — valid YAML the block
-        # scanner below would never see, silently falling back to the default
-        # tree. Parse it before the block form.
-        if ($line -match '^plugins:\s*\{(.*)\}\s*(#.*)?$') {
-            $flow = $Matches[1]
-            if ($flow -match '(^|,)\s*dir\s*:\s*(.+?)\s*(,|$)') {
-                $rawFlow = $Matches[2].Trim()
-                if ($rawFlow.StartsWith('"') -and $rawFlow.Length -ge 2) { $rawFlow = $rawFlow.Substring(1, $rawFlow.Length - 2) }
-                elseif ($rawFlow.StartsWith("'") -and $rawFlow.Length -ge 2) { $rawFlow = $rawFlow.Substring(1, $rawFlow.Length - 2) }
-                return (Resolve-DerivedPluginsDir -Dir $rawFlow -CandidateRoot $CandidateRoot -AccountName $AccountName)
-            }
-            # Flow map WITHOUT dir: CPA uses its default; still better than
-            # guessing from a different line.
-            return (Join-Path $CandidateRoot 'plugins')
-        }
-        # The plugins: header may itself carry an inline comment — stripping it
-        # must not drop the whole block into the default plugin tree.
-        if ($line -match '^plugins:\s*(#.*)?$') { $inPlugins = $true; continue }
-        if ($inPlugins -and $line -match '^\S') { $inPlugins = $false }
-        if ($inPlugins -and $line -match '^\s+dir:\s*(.+?)\s*$') {
-            # YAML scalar semantics, not a quote-trimming regex. Double-quoted
-            # scalars process escape sequences; single-quoted scalars escape a
-            # quote by DOUBLING it ('O''Brien'), never with a backslash; bare
-            # values end at a whitespace-lead comment. Reading any of these
-            # wrong silently selects the wrong plugin tree.
-            $raw = $Matches[1].Trim()
-            $dir = $null
-            if ($raw.StartsWith('"')) {
-                $close = $raw.IndexOf('"', 1)
-                if ($close -gt 0) { $dir = $raw.Substring(1, $close - 1) }
-            }
-            elseif ($raw.StartsWith("'")) {
-                # Scan for the closing single quote, honoring '' as an escaped
-                # literal quote — first-close scanning truncates O'Brien at the
-                # first apostrophe.
-                $sb = [System.Text.StringBuilder]::new()
-                $i = 1
-                $closed = $false
-                while ($i -lt $raw.Length) {
-                    if ($raw[$i] -eq "'") {
-                        if (($i + 1) -lt $raw.Length -and $raw[$i + 1] -eq "'") {
-                            [void]$sb.Append("'")
-                            $i += 2
-                            continue
-                        }
-                        $closed = $true
-                        break
-                    }
-                    [void]$sb.Append($raw[$i])
-                    $i++
-                }
-                if ($closed) { $dir = $sb.ToString() }
-            }
-            else {
-                $dir = ($raw -replace '\s+#.*$', '').Trim()
-            }
-            if (-not $dir) { continue }
-            return (Resolve-DerivedPluginsDir -Dir $dir -CandidateRoot $CandidateRoot -AccountName $AccountName)
-        }
+    # Real YAML semantics from yaml.v3 via the deployment parser: block and flow
+    # mappings, quoted scalars with their own escaping rules, comments, nested
+    # decoys — all handled by the library CPA itself uses.
+    $parsed = Invoke-CoworkerDeployParser -Command 'yaml-plugins-dir' -File $ConfigPath -ParserPath $ParserPath
+    $dir = [string]$parsed.dir
+    if (-not $dir) {
+        # No explicit dir: CPA defaults to 'plugins' relative to the working
+        # directory, approximated here by the candidate root.
+        return (Join-Path $CandidateRoot 'plugins')
     }
-    # No explicit dir: CPA defaults to 'plugins' relative to the working
-    # directory, approximated here by the candidate root.
-    return (Join-Path $CandidateRoot 'plugins')
+    return (Resolve-DerivedPluginsDir -Dir $dir -CandidateRoot $CandidateRoot -AccountName $AccountName)
 }
 
-# Shared resolution for one plugins.dir spelling — used by both the block and
-# flow YAML forms so they can never diverge.
+# Resolves one plugins.dir spelling from the deployment parser's raw value.
 function Resolve-DerivedPluginsDir {
     param(
         [Parameter(Mandatory)] [string] $Dir,
@@ -202,7 +148,6 @@ function Resolve-CreditTargetPath {
         return $CreditTargetPath
     }
     Write-Step 'Deriving active credit-manager DLL path'
-    $candidateRoots = [System.Collections.Generic.List[string]]::new()
 
     # CPA honors `--config <path>` on its command line and otherwise reads
     # config.yaml from its process working directory — neither is guaranteed to
@@ -218,103 +163,54 @@ function Resolve-CreditTargetPath {
         param($configPath, $root, $account)
         $configCandidates.Add([pscustomobject]@{ ConfigPath = $configPath; Root = $root; Account = $account })
     }
-    # Go's flag package semantics, not regex scanning: flags may use one or two
-    # dashes, both `-config x` and `-config=x` forms, the LAST assignment wins,
-    # and parsing stops at the first non-flag argument or a bare `--`. Tokens
-    # are split on unquoted whitespace, honoring double quotes Windows-style.
-    $parseConfigFlag = {
-        param($commandLine)
-        if (-not $commandLine) { return $null }
-        $tokens = [System.Collections.Generic.List[string]]::new()
-        $cur = [System.Text.StringBuilder]::new()
-        $inQ = $false
-        foreach ($ch in $commandLine.ToCharArray()) {
-            if ($ch -eq '"') { $inQ = -not $inQ; [void]$cur.Append($ch); continue }
-            if (($ch -eq ' ' -or $ch -eq "`t") -and -not $inQ) {
-                if ($cur.Length -gt 0) { $tokens.Add($cur.ToString()); [void]$cur.Clear() }
-                continue
-            }
-            [void]$cur.Append($ch)
-        }
-        if ($cur.Length -gt 0) { $tokens.Add($cur.ToString()) }
-        $result = $null
-        # Skip argv[0] (program path) exactly as Go's flag.Parse starts at
-        # os.Args[1] — otherwise the exe path reads as the first non-flag arg
-        # and terminates parsing before any flag is seen.
-        $i = 1
-        while ($i -lt $tokens.Count) {
-            $tok = $tokens[$i]
-            # A WHOLE-element quote is Windows quoting, not part of the flag:
-            # `"--config=C:/cfg dir/live.yaml"` is one argv element whose value
-            # contains a space. Strip the outer quotes before anything else,
-            # or the leading '"' makes the token read as a non-flag argument.
-            if ($tok.Length -ge 2 -and $tok[0] -eq '"' -and $tok[$tok.Length - 1] -eq '"') {
-                $tok = $tok.Substring(1, $tok.Length - 2)
-            }
-            # Go's flag package stops at a bare '-' or '--' and at the first
-            # non-flag argument.
-            if ($tok -eq '-' -or $tok -eq '--') { break }
-            if (-not $tok.StartsWith('-')) { break }
-            # At most two dashes: '---config' is bad flag syntax that Go
-            # rejects outright, so it must not be silently accepted.
-            $dashes = 0
-            while ($dashes -lt $tok.Length -and $tok[$dashes] -eq '-') { $dashes++ }
-            if ($dashes -gt 2 -or $dashes -eq $tok.Length) { break }
-            $stripped = $tok.Substring($dashes)
-            if ($stripped -ceq 'config') {
-                if (($i + 1) -lt $tokens.Count) { $result = $tokens[$i + 1].Trim('"'); $i += 2; continue }
-                break
-            }
-            if ($stripped.StartsWith('config=')) {
-                $result = $stripped.Substring(7).Trim('"'); $i++; continue
-            }
-            # Go's flag package, exact: BOOLEAN flags never consume the next
-            # token (`--no-browser false` makes 'false' positional and STOPS
-            # parsing); non-boolean flags consume it UNCONDITIONALLY — even a
-            # dash-leading token (`--password --config x` makes '--config' the
-            # password VALUE, not a config flag). Unknown flags make Go exit
-            # with 'not defined', so the process cannot be running with them —
-            # treat them as underivable rather than guess at a later config.
-            $cpaBooleanFlags = @(
-                'codex-login', 'codex-device-login', 'claude-login', 'no-browser',
-                'antigravity-login', 'kimi-login', 'kimi-ai-login', 'xai-login',
-                'copilot-login', 'devin-login', 'meta-login', 'discover', 'discover-json',
-                'home-disable-cluster-discovery', 'tui', 'standalone', 'local-model'
-            )
-            $cpaValueFlags = @(
-                'config', 'oauth-callback-port', 'login-proxy', 'discover-timeout',
-                'discover-service-type', 'discover-include', 'discover-exclude',
-                'vertex-import', 'vertex-import-prefix', 'siwc-bind', 'password',
-                'home-jwt', 'management-base-url'
-            )
-            $flagName = ($stripped -split '=')[0]
-            $hasInlineValue = $stripped.Contains('=')
-            if ($cpaBooleanFlags -contains $flagName) {
-                $i++; continue  # boolean: never consumes a separate token
-            }
-            if ($hasInlineValue) { $i++; continue }  # -flag=value is self-contained
-            if ($cpaValueFlags -contains $flagName) {
-                # Unconditional consumption: the next argv element is the value
-                # no matter what it starts with. Skip both.
-                if (($i + 1) -lt $tokens.Count) { $i += 2; continue }
-                break
-            }
-            # Unknown flag: Go would refuse to start with it — this process
-            # cannot be running CPA as invoked, so derivation is impossible.
-            return $null
-        }
-        return $result
-    }
+    # Tokenization and flag parsing happen in the Go helper: native Windows
+    # CommandLineToArgvW semantics for the split, then the SAME stdlib flag
+    # package CPA uses — bool flags never consume the next token, value flags
+    # consume it unconditionally, unknown flags are a hard error. No regex.
     # The config flag decides WHERE the yaml is read. It does NOT change the
     # root for a relative plugins.dir: CPA (internal/config/plugin_path.go)
     # leaves relative paths relative — they resolve against the process working
     # directory at runtime, approximated by the exe directory regardless of
     # where the config file lives.
     $addFromCommander = {
-        param($commandLine, $exeDir, $account)
+        param($commandLine, $account, $verifiedExePath)
+        if (-not $commandLine) { return }
+        # Cheap prefilter: a command line that never mentions the CPA binary is
+        # not a candidate and must never reach the parser — its unrelated flags
+        # would correctly read as "unsupported" there.
+        if ($commandLine -notmatch 'cli-proxy-api') { return }
+        $parsed = $null
+        try {
+            $parsed = Invoke-CoworkerDeployParser -Command 'cpa-command' -Request @{ commandLine = $commandLine } -ParserPath $ParserPath
+        }
+        catch {
+            # Two failure classes, told apart by what the helper REPORTS, not by
+            # fragile substring matching. The helper exits 1 with category
+            # 'cpa-command-unsupported' when the command line uses flags outside
+            # the supported CPA set — that only disqualifies THIS candidate
+            # (a newer CPA release must not make the whole tool useless). Every
+            # other failure — pin missing, hash mismatch, missing binary, hung
+            # child, malformed output — is a TOOL failure: nothing about this
+            # deployment can be trusted, so it is fatal.
+            $msg = $_.Exception.Message
+            if ($msg -match 'cpa-command-unsupported') {
+                Write-Host "  a CPA command line uses flags outside the supported set ($msg) — skipping this candidate" -ForegroundColor DarkYellow
+                return
+            }
+            throw
+        }
+        $exe = ([string]$parsed.executable) -replace '"', ''
+        if (-not (Test-CpaExecutable $exe)) { return }
+        $exeDir = Split-Path -Path $exe -Parent
+        if (-not $exeDir -and $verifiedExePath) {
+            # Bare-name invocation: argv[0] carries no directory, but CIM's
+            # ExecutablePath is the verified on-disk location — a bare name
+            # must not discard the one candidate we can actually resolve.
+            $exeDir = Split-Path -Path $verifiedExePath -Parent
+        }
         if (-not $exeDir) { return }
-        $cfg = & $parseConfigFlag $commandLine
-        if ($cfg) {
+        if ($parsed.config) {
+            $cfg = [string]$parsed.config
             if ([IO.Path]::IsPathRooted($cfg)) {
                 & $addCandidate $cfg $exeDir $account
             }
@@ -329,11 +225,8 @@ function Resolve-CreditTargetPath {
 
     # Source 1: CPA registered as a service — exe dir plus any --config flag.
     foreach ($svc in @(Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue)) {
-        if ($svc.PathName -match '^"([^"]+\.exe)"' -or $svc.PathName -match '^(\S+\.exe)') {
-            $svcExe = $Matches[1]
-            if (-not (Test-CpaExecutable $svcExe)) { continue }
-            & $addFromCommander $svc.PathName (Split-Path -Path $svcExe -Parent) $svc.StartName
-        }
+        if (-not $svc.PathName) { continue }
+        & $addFromCommander $svc.PathName $svc.StartName $null
     }
     # Source 2: running CPA process — exe dir plus any --config flag, with the
     # account that process actually runs as.
@@ -344,7 +237,7 @@ function Resolve-CreditTargetPath {
             if ($ownerInfo -and $ownerInfo.User) {
                 $procOwner = if ($ownerInfo.Domain) { "$($ownerInfo.Domain)\$($ownerInfo.User)" } else { $ownerInfo.User }
             }
-            & $addFromCommander $proc.CommandLine (Split-Path -Path $proc.ExecutablePath -Parent) $procOwner
+            & $addFromCommander $proc.CommandLine $procOwner $proc.ExecutablePath
         }
     }
     # Source 3: standard install layout.
@@ -359,7 +252,20 @@ function Resolve-CreditTargetPath {
         $key = "$($candidate.ConfigPath)|$($candidate.Root)|$($candidate.Account)"
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
-        $pluginsDir = Get-PluginsDirFromConfig -ConfigPath $candidate.ConfigPath -CandidateRoot $candidate.Root -AccountName $candidate.Account
+        try {
+            $pluginsDir = Get-PluginsDirFromConfig -ConfigPath $candidate.ConfigPath -CandidateRoot $candidate.Root -AccountName $candidate.Account -ParserPath $ParserPath
+        }
+        catch {
+            # A malformed/unreadable config disqualifies THIS candidate only —
+            # same rule as an unsupported command line. A TOOL failure still
+            # propagates: nothing could be trusted if the parser itself broke.
+            $cfgMsg = $_.Exception.Message
+            if ($cfgMsg -match 'config-parse|config-unreadable') {
+                Write-Host "  candidate $($candidate.ConfigPath): config unreadable/invalid ($cfgMsg) — skipping" -ForegroundColor DarkYellow
+                continue
+            }
+            throw
+        }
         if (-not $pluginsDir) { continue }
         $dll = Join-Path $pluginsDir 'windows\amd64\credit-manager.dll'
         if (Test-Path -LiteralPath $dll -PathType Leaf) {
@@ -410,14 +316,17 @@ if ($RestoreBackup) {
         }
     }
     else {
-        # Newest by WRITE TIME, not filename: two backups in the same second
-        # collide on the timestamp portion and the newer one gets a random
-        # suffix — which sorts BEFORE the plain name and would restore the
-        # older DLL under the "newest" promise.
-        $latest = Get-ChildItem -LiteralPath $backupDir -Filter 'credit-manager-*.dll' |
-            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-        if (-not $latest) { throw "No credit-manager backups in $backupDir." }
-        $backupFile = $latest.FullName
+        # Newest by CREATION time, not write time and not filename (#9): a copy
+        # preserves the source DLL's write time, so LastWriteTimeUtc orders by
+        # when the ORIGINAL was built — not when the backup was taken. Ties are
+        # ambiguous on purpose: the operator picks with -BackupName.
+        $candidates = @(Get-ChildItem -LiteralPath $backupDir -Filter 'credit-manager-*.dll' |
+            Sort-Object CreationTimeUtc -Descending)
+        if ($candidates.Count -eq 0) { throw "No credit-manager backups in $backupDir." }
+        if ($candidates.Count -gt 1 -and $candidates[0].CreationTimeUtc -eq $candidates[1].CreationTimeUtc) {
+            throw "Multiple backups share the newest creation time — chronology is unknowable; pass -BackupName explicitly. Candidates: $($candidates[0].Name), $($candidates[1].Name)"
+        }
+        $backupFile = $candidates[0].FullName
     }
     Write-Step "Restoring Credit Manager DLL from $backupFile"
     Copy-Item -LiteralPath $backupFile -Destination $CreditTargetPath -Force -ErrorAction Stop
@@ -463,10 +372,18 @@ try {
         $backupFile = Join-Path $backupDir "credit-manager-$stamp.dll"
         try {
             [IO.File]::Copy($CreditTargetPath, $backupFile, $false)
+            # Copy preserves the source's write time but NOT creation time;
+            # restore ordering relies on creation time meaning "when this
+            # backup was taken", so stamp it explicitly right after creation.
+            [IO.File]::SetCreationTimeUtc($backupFile, [DateTime]::UtcNow)
         }
         catch [System.IO.IOException] {
             $backupFile = Join-Path $backupDir ("credit-manager-$stamp-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.dll')
             [IO.File]::Copy($CreditTargetPath, $backupFile, $false)
+            # Copy preserves the source's write time but NOT creation time;
+            # restore ordering relies on creation time meaning "when this
+            # backup was taken", so stamp it explicitly right after creation.
+            [IO.File]::SetCreationTimeUtc($backupFile, [DateTime]::UtcNow)
         }
     }
     else {

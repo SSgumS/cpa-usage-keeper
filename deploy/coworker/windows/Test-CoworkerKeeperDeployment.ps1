@@ -17,7 +17,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $ExpectedVersion
+    [string] $ExpectedVersion,
+    [string] $ParserPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,8 +46,10 @@ function Gate {
 Write-Host "Coworker keeper deployment gates (port $($script:CoworkerPort))" -ForegroundColor Cyan
 
 Gate 'service exists, running, identity proven from SCM' {
-    $service = Get-Service -Name $script:CoworkerServiceName -ErrorAction SilentlyContinue
-    if (-not $service) { throw 'service not installed' }
+    # Exit-code probe: an unreadable service is not an absent one, and this
+    # gate failing triggers a rollback of a possibly healthy deployment.
+    if ((Test-CoworkerServicePresence) -ne 'Present') { throw 'service not installed (or state indeterminate)' }
+    $service = Get-Service -Name $script:CoworkerServiceName -ErrorAction Stop
     if ($service.Status -ne 'Running') { throw "status is $($service.Status)" }
     $serviceWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
     if (-not $serviceWmi) { throw 'SCM reports the service missing — identity unverifiable' }
@@ -76,22 +79,22 @@ Gate 'binary reports exact expected version' {
 }
 
 Gate 'coworker health endpoint answers 200' {
-    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls).Health -Label 'coworker keeper' -TimeoutSeconds 30
+    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Health -Label 'coworker keeper' -TimeoutSeconds 30
 }
 
 Gate 'coworker readiness endpoint answers 200' {
-    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls).Readyz -Label 'coworker keeper readiness' -TimeoutSeconds 30
+    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz -Label 'coworker keeper readiness' -TimeoutSeconds 30
 }
 
 Gate 'incumbent keeper health endpoint answers 200' {
     # The incumbent's own .env may carry APP_BASE_PATH — derive its health URL
     # from that config rather than assuming a root-level endpoint.
     $incumbentEnv = Join-Path $script:IncumbentAppRoot '.env'
-    Assert-HealthyEndpoint -Url (Get-KeeperHealthUrl -EnvFilePath $incumbentEnv -Port 8318) -Label 'incumbent keeper'
+    Assert-HealthyEndpoint -Url (Get-KeeperHealthUrl -EnvFilePath $incumbentEnv -Port 8318 -ParserPath $ParserPath) -Label 'incumbent keeper'
 }
 
 Gate 'credit-manager pricing/effective contract live' {
-    $env = Read-CoworkerEnv
+    $env = Read-CoworkerEnv -ParserPath $ParserPath
     $baseUrl = $env['CREDIT_MANAGER_BASE_URL']
     $adminKey = $env['CREDIT_MANAGER_ADMIN_KEY']
     if (-not $baseUrl -or -not $adminKey) { throw 'env missing CREDIT_MANAGER_BASE_URL or CREDIT_MANAGER_ADMIN_KEY' }
@@ -131,7 +134,7 @@ Gate 'credit-manager pricing/effective contract live' {
 Gate 'service identity has inherited read ACE on incumbent database directory' {
     # Opening the db as the elevated operator proves nothing: Administrators
     # have full control regardless. What must be verified is the ACE itself.
-    $env = Read-CoworkerEnv
+    $env = Read-CoworkerEnv -ParserPath $ParserPath
     $mainDb = $env['MAIN_SQLITE_PATH']
     if (-not $mainDb) { throw 'env missing MAIN_SQLITE_PATH' }
     if (-not (Test-Path -LiteralPath $mainDb -PathType Leaf)) { throw "incumbent db missing at $mainDb" }
@@ -167,7 +170,7 @@ Gate 'service identity has inherited read ACE on incumbent database directory' {
 # without credentials, so it reports informationally and is intentionally
 # outside the Gate wrapper (which would print a meaningless PASS).
 Write-Host '  INFO  sync state' -ForegroundColor DarkYellow
-$dbPath = Join-Path $script:CoworkerDataRoot 'app.db'
+$dbPath = Join-Path $script:CoworkerConfigRoot 'app.db'
 if (Test-Path -LiteralPath $dbPath -PathType Leaf) {
     Write-Host '    coworker db exists — lane freshness is verified in the browser checklist' -ForegroundColor DarkYellow
 }
