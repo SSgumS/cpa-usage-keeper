@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { appPath, logout } from '../../lib/api';
 import { DashboardHeader } from '../../components/dashboard/DashboardHeader';
 import { DashboardToolbar } from '../../components/dashboard/DashboardToolbar';
-import shellStyles from '../key-viewer/KeyViewerShell.module.scss';
+import { PageShell } from '../../components/dashboard/PageShell';
 import { CoworkerOverviewPage, CoworkerRealtimePage, CoworkerAnalysisPage, CoworkerBalancePage, CoworkerConnectedAccountsPage } from './CoworkerOverviewPage';
 import { CoworkerRequestEventsPage } from './CoworkerRequestEventsPage';
 
@@ -69,32 +69,28 @@ export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
   const handleRefresh = useCallback(() => setRefreshNonce((nonce) => nonce + 1), []);
 
   return (
-    <div className={shellStyles.pageShell} data-keeper-page="coworker">
-      <div className={shellStyles.pageFrame}>
-        <DashboardHeader identity={t('coworker.identity')} onLogout={() => void handleLogout()} loggingOut={loggingOut} />
+    <PageShell
+      page="coworker"
+      mode="standalone"
+      header={<DashboardHeader identity={t('coworker.identity')} onLogout={() => void handleLogout()} loggingOut={loggingOut} />}
+    >
+      <DashboardToolbar
+        activeId={activePage}
+        items={(Object.keys(COWORKER_PAGE_PATHS) as CoworkerPageId[]).map((page) => ({
+          id: page,
+          label: t(COWORKER_PAGE_LABEL_KEYS[page]),
+          href: appPath(COWORKER_PAGE_PATHS[page]),
+        }))}
+        onNavigate={(page) => onNavigate(COWORKER_PAGE_PATHS[page])}
+        onRefresh={handleRefresh}
+      />
 
-        <main className={shellStyles.contentColumn}>
-          <div className={shellStyles.container}>
-            <DashboardToolbar
-              activeId={activePage}
-              items={(Object.keys(COWORKER_PAGE_PATHS) as CoworkerPageId[]).map((page) => ({
-                id: page,
-                label: t(COWORKER_PAGE_LABEL_KEYS[page]),
-                href: appPath(COWORKER_PAGE_PATHS[page]),
-              }))}
-              onNavigate={(page) => onNavigate(COWORKER_PAGE_PATHS[page])}
-              onRefresh={handleRefresh}
-            />
-
-            {path === '/coworker' && <CoworkerOverviewPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-            {path === '/coworker/realtime' && <CoworkerRealtimePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-            {path === '/coworker/analysis' && <CoworkerAnalysisPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-            {path === '/coworker/events' && <CoworkerRequestEventsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-            {path === '/coworker/balance' && <CoworkerBalancePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-            {path === '/coworker/accounts' && <CoworkerConnectedAccountsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-          </div>
-        </main>
-      </div>
-    </div>
+      {path === '/coworker' && <CoworkerOverviewPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+      {path === '/coworker/realtime' && <CoworkerRealtimePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+      {path === '/coworker/analysis' && <CoworkerAnalysisPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+      {path === '/coworker/events' && <CoworkerRequestEventsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+      {path === '/coworker/balance' && <CoworkerBalancePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+      {path === '/coworker/accounts' && <CoworkerConnectedAccountsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+    </PageShell>
   );
 }

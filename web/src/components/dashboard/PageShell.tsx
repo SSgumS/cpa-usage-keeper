@@ -6,7 +6,7 @@ import styles from './PageShell.module.scss';
 export type PageShellMode = 'standalone' | 'embedded';
 
 export interface PageShellProps {
-  page: 'usage' | 'key-viewer';
+  page: 'usage' | 'key-viewer' | 'coworker';
   mode?: PageShellMode;
   header: ReactNode;
   loading?: boolean;
