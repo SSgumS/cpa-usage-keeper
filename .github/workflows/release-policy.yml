@@ -53,6 +53,9 @@ jobs:
             latest=false
             formula=cpa-usage-keeper@1
           fi
+          if [[ "${major}" == 2 && "${prerelease}" == true ]]; then
+            branch=coworker
+          fi
           if [[ "${prerelease}" == true ]]; then
             latest=false
           fi

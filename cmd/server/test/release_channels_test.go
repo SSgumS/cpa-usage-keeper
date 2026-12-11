@@ -95,8 +95,10 @@ func TestReleaseChannelPolicy(t *testing.T) {
 	main := commit("current stable")
 	git("-C", repo, "checkout", "-b", "next")
 	next := commit("unreleased development")
+	git("-C", repo, "checkout", "-b", "coworker", "main")
+	coworker := commit("coworker fork")
 	git("-C", repo, "remote", "add", "origin", origin)
-	git("-C", repo, "push", "origin", "main", "release/v1", "next")
+	git("-C", repo, "push", "origin", "main", "release/v1", "next", "coworker")
 
 	for _, tc := range []struct {
 		name, tag, commit, event, head, ref, missingBranch string
@@ -107,7 +109,10 @@ func TestReleaseChannelPolicy(t *testing.T) {
 		{name: "v2 annotated", tag: "v2.0.0", commit: main, annotated: true, pass: true, latest: "true", formula: "cpa-usage-keeper"},
 		{name: "v3", tag: "v3.0.0", commit: main, pass: true, latest: "true", formula: "cpa-usage-keeper"},
 		{name: "v4", tag: "v4.0.0", commit: main, pass: true, latest: "true", formula: "cpa-usage-keeper"},
-		{name: "v2 beta", tag: "v2.1.3-beta01", commit: main, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v2 beta on coworker", tag: "v2.1.3-beta01", commit: coworker, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v2 beta on main history", tag: "v2.1.3-beta02", commit: main, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v2 beta missing coworker branch", tag: "v2.1.3-beta04", commit: coworker, missingBranch: "coworker"},
+		{name: "v2 stable on coworker only", tag: "v2.0.7", commit: coworker},
 		{name: "v1 beta", tag: "v1.15.13-beta02", commit: v1, pass: true, latest: "false", formula: "cpa-usage-keeper@1", prerelease: "true"},
 		{name: "v2 beta on next", tag: "v2.1.3-beta03", commit: next},
 		{name: "older commit on v1", tag: "v1.15.10", commit: shared, pass: true, latest: "false", formula: "cpa-usage-keeper@1"},

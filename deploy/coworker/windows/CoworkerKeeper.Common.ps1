@@ -173,7 +173,7 @@ function Complete-CoworkerJournal {
 # Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
 # WinSWSha256 lines below (release-policy.yml, binary-release.yml): keep each as
 # a single `$script:Name = 'value'` line.
-$script:KeeperVersion = 'v2.1.3-beta03'
+$script:KeeperVersion = 'v2.2.2-beta01'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
 $script:CreditManagerVersion = 'v1.10.2-beta01'
