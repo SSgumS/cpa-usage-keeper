@@ -485,6 +485,8 @@ func Load(options LoadOptions) (*Config, error) {
 	// 就按 coworker 安装对待，缺失的变量必须逐个点名 fail-fast。(ref: DL-002, DL-010)
 	coworkerConfigured := cfg.MainSQLitePath != "" || cfg.CreditManagerBaseURL != "" || cfg.CreditManagerAdminKey != ""
 	if coworkerConfigured {
+		// coworker 没有排行榜入口与 CPA 采集；显式 true 或继承的 incumbent 环境都不能重新开启。
+		cfg.RankingEnabled = false
 		// 启动期强制主库路径与 coworker 库分离：只读边界从配置加载就开始保证。(ref: DL-002)
 		if cfg.MainSQLitePath == "" {
 			return nil, fmt.Errorf("MAIN_SQLITE_PATH is required for coworker source sync")
