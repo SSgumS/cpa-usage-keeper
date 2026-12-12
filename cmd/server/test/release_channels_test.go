@@ -237,7 +237,7 @@ func TestPrereleaseSkipsHomebrewUpdate(t *testing.T) {
 }
 
 func TestPrereleaseMarksGitHubRelease(t *testing.T) {
-	workflow := readChannelWorkflow(t, "binary-release.yml")
+	workflow := readChannelWorkflow(t, "release-binaries.yml")
 	for _, step := range workflow.Jobs["publish-release"].Steps {
 		if step.Uses != "softprops/action-gh-release@v3" {
 			continue

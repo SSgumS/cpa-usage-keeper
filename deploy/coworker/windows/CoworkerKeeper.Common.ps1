@@ -171,7 +171,7 @@ function Complete-CoworkerJournal {
 # Pinned upstream artifacts. Hashes are verified at every install/upgrade;
 # a mismatch stops the deployment before anything is replaced.
 # Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
-# WinSWSha256 lines below (release-policy.yml, binary-release.yml): keep each as
+# WinSWSha256 lines below (release-policy.yml, release-binaries.yml): keep each as
 # a single `$script:Name = 'value'` line.
 $script:KeeperVersion = 'v2.2.2-beta01'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"

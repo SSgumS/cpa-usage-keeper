@@ -2,7 +2,7 @@
 
 ## Overview
 
-Independent deployment units for the coworker keeper installation. Windows deployment is the supported path (scripts under `windows/`); the systemd/compose files are Linux starting points, not hardened artifacts. There is no `env.coworker.example` — the coworker env is derived from the incumbent env at install time; see `README.md` for the exact key table. The Windows amd64 release zip ships `windows/` as `coworker-deploy/` (assembled by `binary-release.yml`).
+Independent deployment units for the coworker keeper installation. Windows deployment is the supported path (scripts under `windows/`); the systemd/compose files are Linux starting points, not hardened artifacts. There is no `env.coworker.example` — the coworker env is derived from the incumbent env at install time; see `README.md` for the exact key table. The Windows amd64 release zip ships `windows/` as `coworker-deploy/` (assembled by `release-binaries.yml`).
 
 ## Files
 

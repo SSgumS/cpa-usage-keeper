@@ -50,7 +50,7 @@ Maintainer runbook:
    `scripts/build-coworker-deploy-parser.sh <out.exe>` to confirm it builds.
    CI builds the shipped binary; its digest depends on the toolchain, so there
    is nothing to compare.
-3. Dev zips (`binary-dev-release.yml`) ship no bundle and are not deployable.
+3. Dev zips (`dev-binaries.yml`) ship no bundle and are not deployable.
 
 
 | Script | What it does |
