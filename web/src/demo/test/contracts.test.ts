@@ -169,6 +169,7 @@ describe('demo endpoint contracts', () => {
 
     const controlledUnsupported = new Map<string, () => [string, RequestInit?]>([
       ['POST /auth/oidc/login', () => ['/auth/oidc/login', write('POST', { return_to: '/' })]],
+      ['POST /auth/coworker-login', () => ['/auth/coworker-login', write('POST', { key: 'tk-demo' })]],
       ['POST /usage/events/import', () => ['/usage/events/import', { method: 'POST' }]],
       ['GET /usage/events/export', () => ['/usage/events/export?range=7d&format=json']],
       ['GET /usage/events/:param/request-log', () => ['/usage/events/1/request-log']],
