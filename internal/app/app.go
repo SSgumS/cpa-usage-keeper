@@ -194,6 +194,11 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	// coworker 模式不装配 CPA 侧消费链：inbox processor 与 errors subscriber 都
 	// 只对 incumbent 有意义，装上就意味着 coworker 实例变成第二个 CPA collector。
 	coworkerMode := cfg.MainSQLitePath != ""
+	// coworker 实例的写入只能经同步链落库；事件导入服务保持 nil，路由层因此不注册导入端点。
+	var usageEventImport *service.UsageEventImportService
+	if !coworkerMode {
+		usageEventImport = service.NewUsageEventImportService(syncService)
+	}
 	// errorEventService 同时承担 Errors runner 的直接写入和详情 API 的分页读取；
 	// API 读取在两种模式下都需要它，只有 ingest runner 属于 incumbent-only 装配。
 	errorEventService := service.NewErrorEventService(db)
@@ -399,15 +404,15 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			authHandler,
 			cfg.AppBasePath,
 			api.OptionalProviders{
-				Ranking:                rankingProvider,
-				UsageIdentity:          usageIdentityService,
+				Ranking:       rankingProvider,
+				UsageIdentity: usageIdentityService,
 				// coworker 端点依赖全部服务端注入；缺了 upstream、同步状态或账户缓存的
 				// 装配都会让对应读取丧失生产语义，所以这里一次性给齐。
 				Coworker:               coworkerProviders,
 				CostReadGate:           costReadGate,
 				UsageEventsLive:        usageEventsLive,
 				UsageEventsLiveContext: lifecycleCtx,
-				UsageEventImport:       service.NewUsageEventImportService(syncService),
+				UsageEventImport:       usageEventImport,
 				ErrorEvents:            errorEventService,
 				Quota:                  quotaService,
 				CPAAPIKeys:             cpaAPIKeyService,
@@ -422,6 +427,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 					RankingEnabled:             cfg.RankingEnabled,
 					CPAPublicURL:               cfg.CPAPublicURL,
 					CPARequestLogAccessEnabled: cfg.CPARequestLogAccessEnabled,
+					CoworkerInstall:            coworkerMode,
 				},
 			},
 		),

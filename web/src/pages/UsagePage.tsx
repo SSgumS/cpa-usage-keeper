@@ -912,6 +912,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
   const [requestLogLoadingEventId, setRequestLogLoadingEventId] = useState<string | null>(null);
   const [requestLogDownloading, setRequestLogDownloading] = useState(false);
   const requestLogAccessEnabled = status?.cpa_request_log_access_enabled === true;
+  const coworkerInstall = status?.coworker_install === true;
   const requestLogDownloadGenerationRef = useRef(0);
   const eventsFilterOptionsRequestControllerRef = useRef<AbortController | null>(null);
   const requestLogControllerRef = useRef<AbortController | null>(null);
@@ -2337,7 +2338,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                   onModelFilterChange={handleEventsModelFilterChange}
                   onSourceFilterChange={handleEventsSourceFilterChange}
                   onResultFilterChange={handleEventsResultFilterChange}
-                  onImportOpen={handleEventsImportOpen}
+                  onImportOpen={coworkerInstall ? undefined : handleEventsImportOpen}
                   onExport={handleEventsExport}
                   importExportDisabled={import.meta.env.MODE === 'demo'}
                   onLoadMore={loadMoreEvents}

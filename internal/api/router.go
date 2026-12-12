@@ -51,6 +51,7 @@ type StatusRouteConfig struct {
 	RankingEnabled             bool
 	CPAPublicURL               string
 	CPARequestLogAccessEnabled bool
+	CoworkerInstall            bool
 }
 
 // CoworkerProviders 聚合 coworker 端点所需的最小依赖，全部服务端注入。
@@ -347,6 +348,7 @@ type statusResponse struct {
 	Timezone                   string `json:"timezone"`
 	CPAPublicURL               string `json:"cpa_public_url,omitempty"`
 	CPARequestLogAccessEnabled bool   `json:"cpa_request_log_access_enabled"`
+	CoworkerInstall            bool   `json:"coworker_install"`
 	LastError                  string `json:"last_error,omitempty"`
 	LastWarning                string `json:"last_warning,omitempty"`
 	LastStatus                 string `json:"last_status,omitempty"`
@@ -390,6 +392,7 @@ func buildStatusResponse(status poller.Status, config StatusRouteConfig) statusR
 		Timezone:                   time.Local.String(),
 		CPAPublicURL:               config.CPAPublicURL,
 		CPARequestLogAccessEnabled: config.CPARequestLogAccessEnabled,
+		CoworkerInstall:            config.CoworkerInstall,
 		LastError:                  status.LastError,
 		LastWarning:                status.LastWarning,
 		LastStatus:                 status.LastStatus,

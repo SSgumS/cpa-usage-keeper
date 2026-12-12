@@ -22,6 +22,7 @@ import (
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/helper"
+	"cpa-usage-keeper/internal/service"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -814,5 +815,72 @@ func TestCoworkerEventsNeverExposeRawSourceCredential(t *testing.T) {
 		if strings.Contains(resp.Body.String(), `"source"`) {
 			t.Fatalf("%s must omit the source field entirely from viewer DTOs", path)
 		}
+	}
+}
+
+func TestCoworkerSessionCannotReachIncumbentWriteAndCostRoutes(t *testing.T) {
+	stub := newCoworkerUpstreamStub()
+	h := newCoworkerHarness(t, stub, 15*time.Minute)
+	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{name: "event import", method: http.MethodPost, path: "/api/v1/usage/events/import"},
+		{name: "event export", method: http.MethodGet, path: "/api/v1/usage/events/export"},
+		{name: "subscription billing", method: http.MethodPut, path: "/api/v1/usage/identities/1/subscription-billing"},
+		{name: "subscription billing renew", method: http.MethodPost, path: "/api/v1/usage/identities/1/subscription-billing/renew"},
+		{name: "subscription billing undo", method: http.MethodPost, path: "/api/v1/usage/identities/1/subscription-billing/undo"},
+		{name: "subscription quotas", method: http.MethodGet, path: "/api/v1/usage/analysis/subscription-quotas"},
+		{name: "pricing sync fetch", method: http.MethodGet, path: "/api/v1/pricing/sync/fetch?source=models-dev"},
+		{name: "pricing sync apply", method: http.MethodPost, path: "/api/v1/pricing/sync/apply"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			response := coworkerDo(t, h.router, tc.method, tc.path, cookie)
+			if response.Code != http.StatusNotFound {
+				t.Fatalf("%s %s must be 404 for coworker session, got %d", tc.method, tc.path, response.Code)
+			}
+		})
+	}
+}
+
+func TestImportRouteRegistrationFollowsImportService(t *testing.T) {
+	const importRoute = "POST /api/v1/usage/events/import"
+	registered := func(t *testing.T, provider *service.UsageEventImportService) bool {
+		t.Helper()
+		router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "", keeperapi.OptionalProviders{UsageEventImport: provider})
+		for _, route := range router.Routes() {
+			if route.Method+" "+route.Path == importRoute {
+				return true
+			}
+		}
+		return false
+	}
+	if !registered(t, service.NewUsageEventImportService(nil)) {
+		t.Fatalf("%s must register when an import service is provided", importRoute)
+	}
+	if registered(t, nil) {
+		t.Fatalf("%s must not register when the import service is nil (coworker install)", importRoute)
+	}
+	router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "")
+	response := coworkerDo(t, router, http.MethodPost, "/api/v1/usage/events/import", nil)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("POST import without service must be 404, got %d", response.Code)
+	}
+}
+
+func TestStatusExposesCoworkerInstallFlag(t *testing.T) {
+	router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "", keeperapi.OptionalProviders{
+		Status: keeperapi.StatusRouteConfig{CoworkerInstall: true},
+	})
+	response := coworkerGet(t, router, "/api/v1/status", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET /status status %d", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), `"coworker_install":true`) {
+		t.Fatalf("status must expose coworker_install=true, body=%s", response.Body.String())
 	}
 }
