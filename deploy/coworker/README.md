@@ -40,12 +40,17 @@ scripts under `windows/`, this README, `coworker-deploy-parser.exe`,
 
 Maintainer runbook:
 
-1. Every tag, beta and stable, needs a commit that first bumps
-   `$script:KeeperVersion` in `Common.ps1`. `release-policy.yml` fails the
-   release (Docker and binaries) when the pin differs from the tag.
-   Source ancestry: v1 tags must sit on `release/v1`, v2 stable tags on `main`,
-   and v2 beta tags on `coworker`. A beta must be pushed to `coworker` before
-   its tag; the candidate `v2.2.3-beta01` has no tag or branch push yet.
+1. Tag every coworker release `v<upstream-base-version>-coworker-betaNN`, where
+   the base version matches the upstream release the coworker branch was
+   rebased onto (for example `v2.2.2-coworker-beta01` on upstream `v2.2.2`).
+   Increment `NN` (01 to 99) for each successive release on the same base;
+   restart at `01` after rebasing onto a new upstream version.
+   Every tag needs a commit that first bumps `$script:KeeperVersion` in
+   `Common.ps1` to the exact tag. `release-policy.yml` fails the release
+   (Docker and binaries) when the pin differs from the tag.
+   Source ancestry: push the `coworker` branch before its tag. Plain
+   `v2.x.y-betaNN` tags are historical and invalid for new releases. v2 stable
+   tags sit on `main`; v1 tags (stable and beta) sit on `release/v1`.
 2. After changing parser source or its dependencies, run
    `scripts/build-coworker-deploy-parser.sh <out.exe>` to confirm it builds.
    CI builds the shipped binary; its digest depends on the toolchain, so there
