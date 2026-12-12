@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -8,7 +9,58 @@ import (
 
 	keeperapi "cpa-usage-keeper/internal/api"
 	"cpa-usage-keeper/internal/coworkerupstream"
+	"cpa-usage-keeper/internal/pricing"
+	servicedto "cpa-usage-keeper/internal/service/dto"
 )
+
+type pricingStub struct {
+	usedModels    []string
+	err           error
+	recalcOptions servicedto.RecalculationOptions
+	recalcStart   *servicedto.StartRecalculationRequest
+	recalcReply   servicedto.StartRecalculationResponse
+	recalcCurrent *servicedto.RecalculationTask
+	recalcErr     error
+}
+
+func (s *pricingStub) ListPricingModels(context.Context) (servicedto.PricingModelsResponse, error) {
+	return servicedto.PricingModelsResponse{}, s.err
+}
+
+func (s *pricingStub) SavePricingModel(context.Context, pricing.ModelPricingConfig) (servicedto.SavePricingModelResponse, error) {
+	return servicedto.SavePricingModelResponse{}, s.err
+}
+
+func (s *pricingStub) DeletePricingModel(context.Context, string) (servicedto.DeletePricingModelResponse, error) {
+	return servicedto.DeletePricingModelResponse{}, s.err
+}
+
+func (s *pricingStub) FetchPricingSync(context.Context, string) (servicedto.PricingSyncFetchResponse, error) {
+	return servicedto.PricingSyncFetchResponse{}, s.err
+}
+
+func (s *pricingStub) ApplyPricingSync(context.Context, servicedto.PricingSyncApplyRequest) (servicedto.PricingSyncApplyResponse, error) {
+	return servicedto.PricingSyncApplyResponse{}, s.err
+}
+
+func (s *pricingStub) GetPricingRecalculationOptions(context.Context) (servicedto.RecalculationOptions, error) {
+	return s.recalcOptions, s.recalcErr
+}
+
+func (s *pricingStub) StartPricingRecalculation(_ context.Context, input servicedto.StartRecalculationRequest) (servicedto.StartRecalculationResponse, error) {
+	s.recalcStart = &input
+	return s.recalcReply, s.recalcErr
+}
+
+func (s *pricingStub) CurrentPricingRecalculation(context.Context) (*servicedto.RecalculationTask, error) {
+	return s.recalcCurrent, s.recalcErr
+}
+
+func (s *pricingStub) WaitPricingRecalculation() {}
+
+func (s *pricingStub) ListUsedModels(context.Context) ([]string, error) {
+	return s.usedModels, s.err
+}
 
 func TestPricingRouterRegistersOnlyCompleteContract(t *testing.T) {
 	// coworker 形态：写操作代理到 credit-manager，本地定价权威路由一律不注册。
