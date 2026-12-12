@@ -45,7 +45,7 @@ Maintainer runbook:
    release (Docker and binaries) when the pin differs from the tag.
    Source ancestry: v1 tags must sit on `release/v1`, v2 stable tags on `main`,
    and v2 beta tags on `coworker`. A beta must be pushed to `coworker` before
-   its tag; the candidate `v2.2.2-beta01` has no tag or branch push yet.
+   its tag; the candidate `v2.2.3-beta01` has no tag or branch push yet.
 2. After changing parser source or its dependencies, run
    `scripts/build-coworker-deploy-parser.sh <out.exe>` to confirm it builds.
    CI builds the shipped binary; its digest depends on the toolchain, so there
