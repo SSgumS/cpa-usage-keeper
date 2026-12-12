@@ -35,28 +35,24 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" != "refs/tags/${GITHUB_REF_NAME}" ||
-                ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta[0-9]+)?$ ]]; then
-            echo "Release publishing requires vMAJOR.MINOR.PATCH with an optional beta suffix." >&2
+                ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta[0-9]+|-coworker-beta(0[1-9]|[1-9][0-9]))?$ ]]; then
+            echo "Release publishing accepts vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH-betaNN (not v2), or v2.MINOR.PATCH-coworker-betaNN (NN 01-99)." >&2
             exit 1
           fi
 
           major="${BASH_REMATCH[1]}"
-          prerelease=false
-          if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
-            prerelease=true
-          fi
+          suffix="${BASH_REMATCH[4]:-}"
           branch=main
           latest=true
+          prerelease=false
           formula=cpa-usage-keeper
-          if [[ "${major}" == 1 ]]; then
-            branch=release/v1
-            latest=false
-            formula=cpa-usage-keeper@1
-          fi
-          if [[ "${major}" == 2 && "${prerelease}" == true ]]; then
-            branch=coworker
-          fi
-          if [[ "${prerelease}" == true ]]; then
+          case "${major}:${suffix}" in
+            2:-coworker-beta*) branch=coworker ;;
+            2:-beta*|*:-coworker-beta*) echo "Unsupported release channel for this major version." >&2; exit 1 ;;
+            1:*) branch=release/v1; latest=false; formula=cpa-usage-keeper@1 ;;
+          esac
+          if [[ -n "${suffix}" ]]; then
+            prerelease=true
             latest=false
           fi
 

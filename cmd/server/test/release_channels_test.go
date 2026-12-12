@@ -109,12 +109,24 @@ func TestReleaseChannelPolicy(t *testing.T) {
 		{name: "v2 annotated", tag: "v2.0.0", commit: main, annotated: true, pass: true, latest: "true", formula: "cpa-usage-keeper"},
 		{name: "v3", tag: "v3.0.0", commit: main, pass: true, latest: "true", formula: "cpa-usage-keeper"},
 		{name: "v4", tag: "v4.0.0", commit: main, pass: true, latest: "true", formula: "cpa-usage-keeper"},
-		{name: "v2 beta on coworker", tag: "v2.1.3-beta01", commit: coworker, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
-		{name: "v2 beta on main history", tag: "v2.1.3-beta02", commit: main, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
-		{name: "v2 beta missing coworker branch", tag: "v2.1.3-beta04", commit: coworker, missingBranch: "coworker"},
+		{name: "v2 coworker beta annotated", tag: "v2.2.2-coworker-beta01", commit: coworker, annotated: true, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v2 coworker beta on shared main history", tag: "v2.2.2-coworker-beta02", commit: main, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v2 coworker beta counter 99", tag: "v2.2.2-coworker-beta99", commit: coworker, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v3 beta", tag: "v3.0.0-beta01", commit: main, pass: true, latest: "false", formula: "cpa-usage-keeper", prerelease: "true"},
+		{name: "v2 coworker beta missing coworker branch", tag: "v2.2.2-coworker-beta04", commit: coworker, missingBranch: "coworker"},
 		{name: "v2 stable on coworker only", tag: "v2.0.7", commit: coworker},
 		{name: "v1 beta", tag: "v1.15.13-beta02", commit: v1, pass: true, latest: "false", formula: "cpa-usage-keeper@1", prerelease: "true"},
-		{name: "v2 beta on next", tag: "v2.1.3-beta03", commit: next},
+		{name: "v2 coworker beta on next", tag: "v2.2.2-coworker-beta03", commit: next},
+		{name: "legacy v2 beta on coworker", tag: "v2.1.3-beta01", commit: coworker},
+		{name: "legacy v2 beta on main", tag: "v2.1.3-beta02", commit: main},
+		{name: "v1 coworker beta rejected", tag: "v1.15.13-coworker-beta01", commit: v1},
+		{name: "v3 coworker beta rejected", tag: "v3.0.0-coworker-beta01", commit: main},
+		{name: "v2 coworker beta on v1-only commit", tag: "v2.2.2-coworker-beta05", commit: v1},
+		{name: "coworker beta counter zero", tag: "v2.2.2-coworker-beta00", commit: coworker},
+		{name: "coworker beta counter unpadded", tag: "v2.2.2-coworker-beta1", commit: coworker},
+		{name: "coworker beta counter overpadded", tag: "v2.2.2-coworker-beta001", commit: coworker},
+		{name: "coworker beta missing counter", tag: "v2.2.2-coworker-beta", commit: coworker},
+		{name: "coworker beta missing betaNN", tag: "v2.2.2-coworker", commit: coworker},
 		{name: "older commit on v1", tag: "v1.15.10", commit: shared, pass: true, latest: "false", formula: "cpa-usage-keeper@1"},
 		{name: "v1 on main", tag: "v1.15.13", commit: main},
 		{name: "v1 on next", tag: "v1.15.14", commit: next},
@@ -272,6 +284,7 @@ func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 		{name: "v3", version: "3.0.0", formula: "cpa-usage-keeper", pass: true},
 		{name: "v4", version: "4.0.0", formula: "cpa-usage-keeper", pass: true},
 		{name: "prerelease remains rejected", version: "2.1.3-beta01", formula: "cpa-usage-keeper"},
+		{name: "coworker beta rejected", version: "2.2.2-coworker-beta01", formula: "cpa-usage-keeper"},
 		{name: "v1 cannot overwrite default", version: "1.15.12", formula: "cpa-usage-keeper"},
 		{name: "v2 cannot overwrite v1", version: "2.0.0", formula: "cpa-usage-keeper@1"},
 		{name: "missing formula", version: "1.15.12", formula: "cpa-usage-keeper@1", missing: true},
@@ -334,7 +347,7 @@ func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 
 func TestReleaseVersionFileRemainsV2Only(t *testing.T) {
 	script := channelScript(t, "release-binaries.yml", "publish-release", "Generate release version file")
-	for _, tag := range []string{"v1.15.12", "v2.0.0", "v2.1.3", "v2.1.3-beta01", "v2.0.0-rc.1", "v3.0.0", "v4.0.0"} {
+	for _, tag := range []string{"v1.15.12", "v2.0.0", "v2.1.3", "v2.1.3-beta01", "v2.2.2-coworker-beta01", "v2.0.0-rc.1", "v3.0.0", "v4.0.0"} {
 		t.Run(tag, func(t *testing.T) {
 			root := t.TempDir()
 			if err := os.Mkdir(filepath.Join(root, "dist"), 0755); err != nil {
@@ -371,5 +384,45 @@ func TestReleaseVersionFileRemainsV2Only(t *testing.T) {
 	}
 	if !uploaded {
 		t.Fatal("release must upload the generated v2 version asset")
+	}
+}
+
+func TestCoworkerKeeperPinGateRequiresTagMatch(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required for the release runner")
+	}
+	script := channelScript(t, "release-policy.yml", "validate", "Require KeeperVersion pin to match the release tag")
+	pinLine := func(version string) string {
+		return "$script:KeeperVersion = '" + version + "'\n"
+	}
+	for _, tc := range []struct {
+		name, tag, content string
+		omitFile, pass     bool
+	}{
+		{name: "matching pin", tag: "v2.2.2-coworker-beta01", content: pinLine("v2.2.2-coworker-beta01"), pass: true},
+		{name: "stale pin", tag: "v2.2.2-coworker-beta01", content: pinLine("v2.2.3-beta01")},
+		{name: "missing file", tag: "v2.2.2-coworker-beta01", omitFile: true},
+		{name: "duplicate pins", tag: "v2.2.2-coworker-beta01", content: pinLine("v2.2.2-coworker-beta01") + pinLine("v2.2.2-coworker-beta01")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if !tc.omitFile {
+				pinDir := filepath.Join(root, "deploy", "coworker", "windows")
+				if err := os.MkdirAll(pinDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(pinDir, "CoworkerKeeper.Common.ps1"), []byte(tc.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command(bash, "-e", "-c", script)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "GITHUB_REF_NAME="+tc.tag)
+			output, err := cmd.CombinedOutput()
+			if (err == nil) != tc.pass {
+				t.Fatalf("want pass=%t: %v\n%s", tc.pass, err, output)
+			}
+		})
 	}
 }
