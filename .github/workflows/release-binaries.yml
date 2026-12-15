@@ -105,6 +105,8 @@ jobs:
           retention-days: 1
 
   binary-release-darwin:
+    # Temporary: macOS builds disabled; this fork does not target macOS.
+    if: ${{ false }}
     needs: release-policy
     runs-on: ${{ matrix.runs_on }}
     strategy:
@@ -352,7 +354,6 @@ jobs:
     needs:
       - release-policy
       - binary-release-linux
-      - binary-release-darwin
       - binary-release-windows
     steps:
       - name: Download binary package artifacts

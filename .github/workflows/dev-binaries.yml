@@ -126,6 +126,8 @@ jobs:
           if-no-files-found: error
 
   binary-dev-darwin:
+    # Temporary: macOS builds disabled; this fork does not target macOS.
+    if: ${{ false }}
     runs-on: ${{ matrix.runs_on }}
     needs: resolve-dev-name
     strategy:
@@ -289,7 +291,6 @@ jobs:
     needs:
       - resolve-dev-name
       - binary-dev-linux
-      - binary-dev-darwin
       - binary-dev-windows
     steps:
       - name: Download binary package artifacts

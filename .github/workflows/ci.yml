@@ -112,9 +112,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Temporary: macOS builds disabled; this fork does not target macOS.
         runs-on:
           - ubuntu-24.04
-          - macos-15
           - windows-2025
     steps:
       - name: Checkout repository
