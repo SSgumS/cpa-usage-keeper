@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_REF}" != "refs/tags/${GITHUB_REF_NAME}" ||
                 ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta[0-9]+|-coworker-beta(0[1-9]|[1-9][0-9]))?$ ]]; then
-            echo "Release publishing accepts vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH-betaNN (not v2), or v2.MINOR.PATCH-coworker-betaNN (NN 01-99)." >&2
+            echo "Release publishing accepts vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH-betaNN, or v2.MINOR.PATCH-coworker-betaNN (NN 01-99)." >&2
             exit 1
           fi
 
@@ -47,8 +47,8 @@ jobs:
           prerelease=false
           formula=cpa-usage-keeper
           case "${major}:${suffix}" in
-            2:-coworker-beta*) branch=coworker ;;
-            2:-beta*|*:-coworker-beta*) echo "Unsupported release channel for this major version." >&2; exit 1 ;;
+            2:-coworker-beta*|2:-beta*) branch=coworker ;;
+            *:-coworker-beta*) echo "Unsupported release channel for this major version." >&2; exit 1 ;;
             1:*) branch=release/v1; latest=false; formula=cpa-usage-keeper@1 ;;
           esac
           if [[ -n "${suffix}" ]]; then

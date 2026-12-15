@@ -49,8 +49,9 @@ Maintainer runbook:
    `Common.ps1` to the exact tag. `release-policy.yml` fails the release
    (Docker and binaries) when the pin differs from the tag.
    Source ancestry: push the `coworker` branch before its tag. Plain
-   `v2.x.y-betaNN` tags are historical and invalid for new releases. v2 stable
-   tags sit on `main`; v1 tags (stable and beta) sit on `release/v1`.
+   `v2.x.y-betaNN` tags are also accepted and route to the `coworker` branch as
+   prereleases. v2 stable tags sit on `main`; v1 tags (stable and beta) sit on
+   `release/v1`.
 2. After changing parser source or its dependencies, run
    `scripts/build-coworker-deploy-parser.sh <out.exe>` to confirm it builds.
    CI builds the shipped binary; its digest depends on the toolchain, so there
