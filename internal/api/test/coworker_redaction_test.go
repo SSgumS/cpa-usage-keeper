@@ -76,29 +76,30 @@ func TestCoworkerPersonalQuotaZeroAndNullSemantics(t *testing.T) {
 	}
 }
 
-func TestCoworkerAuthQuotasStrictDecodeFailsClosed(t *testing.T) {
+func TestCoworkerAuthQuotasAdditiveFieldsNeverRelayed(t *testing.T) {
 	stub := newCoworkerUpstreamStub()
 	h := newCoworkerHarness(t, stub, 15*time.Minute)
 	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
 
-	// 上游夹带未审计字段（email/base_url）时严格解码失败：不完整结果
-	// 绝不进入快照，响应里更没有这些字段的任何痕迹。
+	// 上游夹带额外字段（email/base_url）时兼容解码：只有类型化投影字段
+	// 越过边界，响应里不得出现这些字段的任何痕迹。
 	stub.setAccounts(3, http.StatusOK, true)
-	if err := h.refreshAccounts(t); err == nil {
-		t.Fatal("shape drift must fail the fetch closed")
+	if err := h.refreshAccounts(t); err != nil {
+		t.Fatalf("additive account fields must not fail the fetch: %v", err)
 	}
 	response := coworkerGet(t, h.router, "/api/v1/coworker/connected-accounts", cookie)
 	body := response.Body.String()
 	for _, needle := range []string{"leak@example.com", "secret-upstream.internal", "secret-auth-id", "secret-index"} {
 		if strings.Contains(body, needle) {
-			t.Fatalf("fail-closed response leaks %q: %s", needle, body)
+			t.Fatalf("projected response leaks %q: %s", needle, body)
 		}
 	}
 	decoded := decodeBody(t, response)
-	if !decoded["incomplete"].(bool) {
-		t.Fatal("no complete snapshot must be visibly incomplete")
+	if incomplete, _ := decoded["incomplete"].(bool); incomplete {
+		t.Fatalf("successful refresh must not be incomplete: %s", body)
 	}
-	if len(decoded["items"].([]any)) != 0 {
-		t.Fatal("failed fetch must not populate the snapshot")
+	items, _ := decoded["items"].([]any)
+	if len(items) != 3 {
+		t.Fatalf("expected 3 projected accounts, got %d: %s", len(items), body)
 	}
 }

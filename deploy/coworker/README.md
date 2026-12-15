@@ -63,13 +63,13 @@ Maintainer runbook:
 | --- | --- |
 | `windows/Install-CoworkerKeeper.ps1` | Validates inputs, verifies the binary, resolves the bundled deployment parser and renders the env in memory before any mutation, registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored byte-for-byte from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees (which may carry preserved databases from earlier installs) are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. |
 | `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML, registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the SCM identity, ensures firewall coverage, starts. |
-| `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity, listener ownership, version, health, pricing contract, DB readability, firewall coverage. |
+| `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also prove one model is usable), DB readability, firewall coverage. |
 | `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point and automatic rollback. |
 | `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. |
 | `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal; data preserved unless `-PurgeData -ConfirmPurge`. |
-| `windows/Update-CreditManagerDll.ps1` | Derives the active CPA plugin path, timestamped `.backup` folder, hash-verified swap. |
-| `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective contract probe. |
-| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, Credit Manager, WinSW), ACL helpers, SCM probe, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall probe. Dot-sourced, never run. |
+| `windows/Update-CreditManagerDll.ps1` | Optional plugin updater: derives the active CPA plugin path, timestamped `.backup` folder, hash-verified swap. Downloading requires an explicit `-CreditManagerVersion <release tag>` (stable or prerelease, e.g. `v1.10.2`); the Windows amd64 asset and its single `checksums.txt` row come from the trusted Credit Manager release repository. `-RestoreBackup` needs no version. Keeper pins no plugin version: a compatible plugin already installed needs no update. |
+| `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective probe for one model using the shared validator in `CoworkerKeeper.Common.ps1`: requested pair, revision, coherent status/allowed/price, explicit integer micro-USD rates (missing is never free). Denied/disabled fail; explicit free passes; the seeded `bootstrap-all-models` rule and policy-allowed zero (`allowed_zero`, or an all-zero `default_priced` card) pass with a warning. |
+| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and pricing validator, ACL helpers, SCM probe, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall probe. Dot-sourced, never run. |
 
 **Requirements**: PowerShell 7+ (`pwsh`) — the scripts refuse to run on 5.1
 because they are UTF-8 without BOM and contain non-ASCII characters that 5.1
@@ -180,6 +180,10 @@ readability through the inherited ACL, and firewall coverage computed by the
 same probe the installer uses. Sync-lane freshness and browser isolation are
 manual checklist items in the Persian deployment guide — the gate reports sync
 state as informational output only, never claiming a pass it cannot verify.
+
+Synthetic-fixture tests for the release-tag resolver and pricing validator
+(no real service; loopback listener only):
+`pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CreditManagerCompatibility.ps1`.
 
 ## Rollout gate record
 

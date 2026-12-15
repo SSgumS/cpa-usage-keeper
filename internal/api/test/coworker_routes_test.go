@@ -77,7 +77,7 @@ func newCoworkerUpstreamStub() *coworkerUpstreamStub {
 			"remaining_micro_usd": null,
 			"max_concurrent_requests": 3,
 			"allowed_models": ["claude-test"],
-			"model_token_limits": {"claude-test": 1000},
+			"model_token_limits": [{"model":"claude-test","total":{"tokens":1000,"mode":"unlimited","unlimited":false,"available":false},"daily":{"tokens":0,"mode":"unlimited","unlimited":true,"available":false},"weekly":{"tokens":0,"mode":"available","unlimited":true,"available":true},"monthly":{"tokens":0,"mode":"unlimited","unlimited":true,"available":false}}],
 			"unmatched_models_mode": "allow",
 			"expires_at": null
 		},

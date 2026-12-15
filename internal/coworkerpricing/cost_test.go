@@ -302,8 +302,8 @@ func TestFailedOrMalformedFetchRetainsPreviousSnapshot(t *testing.T) {
 	upstream.body = `{"items":[]}`
 	assertRetained("missing revision")
 
-	upstream.body = `{"revision":"sha256:broken","items":[],"unexpected":"drift"}`
-	assertRetained("unknown contract field")
+	upstream.body = `{"revision":"sha256:broken","items":"drift"}`
+	assertRetained("wrong-typed items")
 
 	upstream.body = `not json at all`
 	assertRetained("malformed json")

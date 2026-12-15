@@ -638,7 +638,7 @@ try {
     $script:xmlCreatedByRegister = [bool]$txState['XmlCreated']
 
     Write-Step 'Running deployment gates'
-    & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1')
+    & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1') -PricingModel $PricingModel
     if ($LASTEXITCODE -ne 0) {
         # Fail closed: a half-installed service is more dangerous than none,
         # because everything "looks successful".

@@ -518,7 +518,9 @@ func TestCoworkerRevalidateKeyClassification(t *testing.T) {
 		{"revoked key", http.StatusUnauthorized, `{"error":"invalid"}`, false, false},
 		{"forbidden key", http.StatusForbidden, `{"error":"forbidden"}`, false, false},
 		{"upstream server error", http.StatusInternalServerError, `{"error":"boom"}`, false, true},
-		{"shape drift fails closed", http.StatusOK, `{"recent_usage":[],"recent_pagination":{"page":1,"page_size":1,"total":0,"total_pages":0},"unexpected_field":1}`, false, true},
+		{"additive field stays valid", http.StatusOK, `{"recent_usage":[],"recent_pagination":{"page":1,"page_size":1,"total":0,"total_pages":0},"unexpected_field":1}`, true, false},
+		{"wrong-typed envelope fails closed", http.StatusOK, `{"recent_usage":[],"recent_pagination":{"page":"1","page_size":1,"total":0,"total_pages":0}}`, false, true},
+		{"missing pagination echo fails closed", http.StatusOK, `{"recent_usage":[],"unexpected_field":1}`, false, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -176,9 +176,190 @@ function Complete-CoworkerJournal {
 $script:KeeperVersion = 'v2.2.2-coworker-beta01'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
-$script:CreditManagerVersion = 'v1.10.2-beta01'
-$script:CreditManagerAssetName = "credit-manager_$($script:CreditManagerVersion.TrimStart('v'))_windows_amd64.zip"
-$script:CreditManagerDownloadBase = "https://github.com/SSgumS/credit-manager/releases/download/$($script:CreditManagerVersion)"
+# Credit Manager is an independently released CPA plugin: Keeper pins no plugin
+# version. Only the trusted release repository is fixed here; the operator
+# supplies a release tag to Update-CreditManagerDll.ps1 when a DLL must be
+# downloaded (see Resolve-CreditManagerRelease).
+$script:CreditManagerReleaseRepoBase = 'https://github.com/SSgumS/credit-manager/releases/download'
+
+# Operator-supplied Credit Manager release tag -> trusted asset coordinates.
+# Accepts stable and prerelease semver tags with a leading 'v' only; anything
+# else (build metadata, path separators, whitespace, leading zeros) is refused
+# before it can reach a URL or file name.
+function Resolve-CreditManagerRelease {
+    param([string] $Version)
+    $pattern = '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?\z'
+    if (-not $Version -or $Version -cnotmatch $pattern) {
+        throw 'CreditManagerVersion must be a release tag such as v1.10.2 or v1.10.2-beta01 (leading v, semantic version, no build metadata).'
+    }
+    $assetName = "credit-manager_$($Version.Substring(1))_windows_amd64.zip"
+    return [pscustomobject]@{
+        Version      = $Version
+        AssetName    = $assetName
+        DownloadBase = "$($script:CreditManagerReleaseRepoBase)/$Version"
+    }
+}
+
+# Strictly integer, non-negative JSON number as decoded by ConvertFrom-Json.
+# Fractional and exponent forms decode to [double] and are refused, matching
+# the Keeper's integer micro-USD decoding.
+function Test-CreditManagerMicroUsd {
+    param($Value)
+    return ($Value -is [int] -or $Value -is [long]) -and $Value -ge 0
+}
+
+function Get-CreditManagerPriceFailure {
+    param($Price, [string] $Label)
+    if ($Price -isnot [pscustomobject]) { return "$Label is not an object." }
+    $names = @($Price.PSObject.Properties.Name)
+    foreach ($rate in 'input', 'output', 'reasoning', 'cached', 'cache_read', 'cache_creation') {
+        # A missing or null rate is unknown, never a free rate.
+        if ($rate -cnotin $names) { return "$Label is missing the explicit '$rate' rate." }
+        if (-not (Test-CreditManagerMicroUsd $Price.$rate)) { return "$Label '$rate' must be a non-negative integer micro-USD amount." }
+    }
+    if ('per_image' -cin $names -and -not (Test-CreditManagerMicroUsd $Price.per_image)) {
+        return "$Label 'per_image' must be a non-negative integer micro-USD amount."
+    }
+    if ('billing_mode' -cin $names -and $Price.billing_mode -cnotin @('token', 'per_image')) {
+        return "$Label has an unknown billing_mode."
+    }
+    if ('accounting_mode' -cin $names -and $Price.accounting_mode -cnotin @('input_excludes_cache', 'input_includes_cache')) {
+        return "$Label has an unknown accounting_mode."
+    }
+    return $null
+}
+
+# Shared pricing/effective capability validator. $Response is the parsed JSON.
+# Without -Model it validates the revision-only envelope (empty request);
+# with -Model it validates exactly one usable item for that requested model.
+# Additive fields are ignored. Returns Ok/Failure/Warnings; never throws on a
+# bad response so callers decide how to report.
+function Test-CreditManagerEffectivePricing {
+    param($Response, [string] $Model)
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $fail = { param($Message) [pscustomobject]@{ Ok = $false; Failure = $Message; Warnings = @($warnings) } }
+
+    if ($Response -isnot [pscustomobject]) { return & $fail 'pricing/effective did not return a JSON object.' }
+    if ($Response.revision -isnot [string] -or $Response.revision -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+        return & $fail 'Invalid pricing revision: expected sha256: followed by 64 lowercase hex characters.'
+    }
+    if ($Response.items -isnot [array]) { return & $fail 'pricing/effective items must be an array.' }
+    if (-not $Model) {
+        if ($Response.items.Count -ne 0) { return & $fail 'Expected an empty items array for an empty request.' }
+        return [pscustomobject]@{ Ok = $true; Failure = $null; Warnings = @($warnings) }
+    }
+    if ($Response.items.Count -ne 1 -or $Response.items[0] -isnot [pscustomobject]) {
+        return & $fail 'Expected exactly one pricing item in the items array.'
+    }
+    $item = $Response.items[0]
+    if ($item.model -isnot [string] -or $item.model -cne $Model) { return & $fail 'Pricing item does not match the requested model.' }
+    if ($item.provider -isnot [string] -or $item.provider -cne '') { return & $fail 'Pricing item does not match the requested provider-less pair.' }
+    if ($item.allowed -isnot [bool]) { return & $fail "Pricing item 'allowed' must be a boolean." }
+    $status = $item.status
+    if ($status -isnot [string] -or $status -cnotin @('priced', 'disabled', 'denied', 'allowed_zero', 'default_priced')) {
+        return & $fail 'Pricing item has an unknown status.'
+    }
+    $names = @($item.PSObject.Properties.Name)
+    $hasPrice = 'price' -cin $names -and $null -ne $item.price
+    if ($status -cin @('disabled', 'denied')) {
+        if ($item.allowed) { return & $fail "Pricing status '$status' must not be allowed." }
+        if ($hasPrice) { return & $fail "Pricing status '$status' must not carry a price." }
+        return & $fail "Model $Model is $status in Credit Manager pricing and is not usable."
+    }
+    if (-not $item.allowed) { return & $fail "Pricing status '$status' must be allowed." }
+    if (-not $hasPrice) { return & $fail "Pricing status '$status' is missing its price." }
+    if ($status -ceq 'default_priced' -and $null -ne $item.rule_id) { return & $fail 'default_priced must carry rule_id null.' }
+    $priceFailure = Get-CreditManagerPriceFailure -Price $item.price -Label 'price'
+    if ($priceFailure) { return & $fail $priceFailure }
+    if ('tiers' -cin $names -and $null -ne $item.tiers) {
+        if ($item.tiers -isnot [array]) { return & $fail 'tiers must be an array.' }
+        foreach ($tier in $item.tiers) {
+            if ($tier -isnot [pscustomobject]) { return & $fail 'Each tier must be an object.' }
+            $tierFailure = Get-CreditManagerPriceFailure -Price $tier.price -Label 'tier price'
+            if ($tierFailure) { return & $fail $tierFailure }
+        }
+    }
+    $allZero = $true
+    foreach ($rate in 'input', 'output', 'reasoning', 'cached', 'cache_read', 'cache_creation') {
+        if ($item.price.$rate -ne 0) { $allZero = $false }
+    }
+    if ('per_image' -cin @($item.price.PSObject.Properties.Name) -and $item.price.per_image -ne 0) { $allZero = $false }
+    if ($status -ceq 'allowed_zero') {
+        if (-not $allZero) { return & $fail 'allowed_zero must carry an all-zero price.' }
+        $warnings.Add("Model $Model has no pricing rule and the unknown-model policy allows it at ZERO cost (bootstrap or allow-all). Usage will be recorded as free; add an explicit rule if that is not intended.")
+    }
+    # A default card with every rate zero is the same policy-allowed zero as
+    # allowed_zero: the model has no rule and the policy serves it for free.
+    if ($status -ceq 'default_priced' -and $allZero) {
+        $warnings.Add("Model $Model has no pricing rule and the unknown-model policy default price is ZERO for every rate. Usage will be recorded as free; set a non-zero default or explicit rules if that is not intended.")
+    }
+    # A fresh Credit Manager seeds a free match-all rule that serves every model
+    # as an ordinary 'priced' item; the rule id is the only distinguishing mark.
+    # Intentional free rules carry their own ids and pass without a warning.
+    if ($status -ceq 'priced' -and $item.rule_id -ceq 'bootstrap-all-models' -and $allZero) {
+        $warnings.Add("Model $Model is served by the seeded bootstrap-all-models rule (free match-all). Every model is priced at ZERO until real pricing rules replace it; usage will be recorded as free.")
+    }
+    return [pscustomobject]@{ Ok = $true; Failure = $null; Warnings = @($warnings) }
+}
+
+# POSTs the pair set to pricing/effective and returns the parsed object. All
+# failures are sanitized: a server can reflect the bearer token into its HTTP
+# reason phrase, and exception text from Invoke-WebRequest carries it verbatim.
+function Invoke-CreditManagerPricingRequest {
+    param(
+        [Parameter(Mandatory)] [string] $BaseUrl,
+        [Parameter(Mandatory)] [string] $BearerToken,
+        [string] $Model,
+        [int] $TimeoutSec = 30
+    )
+    $uri = $BaseUrl.TrimEnd('/') + '/v0/management/credit-manager/pricing/effective'
+    # Pricing resolves by model only (WinningPricingRule ignores provider),
+    # so the pair intentionally omits provider.
+    # A typed list, not `if { @(...) }`: an if-expression unwraps a one-element
+    # array to a bare object and an empty one to $null, which serializes as
+    # "items":{...} / "items":null and is rejected by the endpoint with HTTP 400.
+    $items = [System.Collections.Generic.List[object]]::new()
+    if ($Model) { $items.Add([ordered]@{ provider = ''; model = $Model }) }
+    $body = ConvertTo-Json -InputObject ([ordered]@{ items = $items }) -Compress -Depth 4
+    $headers = @{}
+    try {
+        $headers.Authorization = 'Bearer ' + $BearerToken
+        # Redirects are refused: a 307/308 whose target echoes a sha256
+        # revision proves nothing about THIS endpoint.
+        $response = Invoke-WebRequest -Uri $uri -Method Post -Headers $headers -Body $body `
+            -ContentType 'application/json' -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0
+    }
+    catch {
+        $httpResponse = $_.Exception.Response
+        if ($httpResponse -and [int] $httpResponse.StatusCode -eq 404) {
+            throw 'HTTP 404: pricing/effective was not found. CPA may still be running an old plugin DLL. Check the plugin path and restart CPA with a Credit Manager release that serves pricing/effective.'
+        }
+        if ($httpResponse) {
+            throw "HTTP $([int] $httpResponse.StatusCode) from pricing/effective. Check CPA and the management key."
+        }
+        throw 'Could not POST to pricing/effective. Check that CPA is reachable and is not redirecting the request.'
+    }
+    finally {
+        $headers.Clear()
+    }
+    if ($response.StatusCode -ne 200) {
+        throw "Expected HTTP 200 from pricing/effective, received $($response.StatusCode)."
+    }
+    # A response without a text content type surfaces as bytes; decode rather
+    # than stringify the byte array.
+    $content = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string] $response.Content }
+    if (-not $content.TrimStart().StartsWith('{')) {
+        throw 'pricing/effective did not return a JSON object.'
+    }
+    # ConvertFrom-Json echoes the malformed fragment in its error; name the
+    # failure, never the payload.
+    try {
+        return ConvertFrom-Json -InputObject $content -ErrorAction Stop
+    }
+    catch {
+        throw 'pricing/effective did not return valid JSON.'
+    }
+}
 
 # WinSW v3 = self-contained single-file .NET 8; runs on a vanilla Windows x64
 # machine with no .NET runtime installed, which is why it is the pinned asset.

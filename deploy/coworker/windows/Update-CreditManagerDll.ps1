@@ -1,10 +1,12 @@
 <#
 .SYNOPSIS
-    Swaps the credit-manager plugin DLL inside CPA with the pinned release.
+    Swaps the credit-manager plugin DLL inside CPA with an operator-chosen release.
 
 .DESCRIPTION
-    Downloads the pinned credit-manager release zip and checksums.txt itself,
-    verifies the zip hash automatically, extracts the DLL, backs up the
+    Downloads the credit-manager release zip and checksums.txt for the release
+    tag given in -CreditManagerVersion (Keeper pins no plugin version; an
+    already installed compatible plugin needs no update), verifies the zip hash
+    automatically, extracts the DLL, backs up the
     current one into a .backup folder beside the target, and swaps. No manual
     hash handling.
 
@@ -20,6 +22,12 @@
     break an ambiguity the derivation cannot resolve. When omitted, the script
     derives the active path itself.
 
+.PARAMETER CreditManagerVersion
+    Release tag to download, such as v1.10.2 or v1.10.2-beta01. Required when a
+    DLL is downloaded; not needed with -RestoreBackup. The asset is the Windows
+    amd64 zip of that tag from the trusted Credit Manager release repository and
+    must have exactly one matching checksums.txt row.
+
 .PARAMETER BackupName
     With -RestoreBackup: which file inside the .backup folder to restore.
     Defaults to the newest backup.
@@ -28,12 +36,16 @@
     Restores the DLL from the .backup folder instead of downloading a release.
 
 .EXAMPLE
-    .\Update-CreditManagerDll.ps1
+    .\Update-CreditManagerDll.ps1 -CreditManagerVersion v1.10.2
+
+.EXAMPLE
+    .\Update-CreditManagerDll.ps1 -RestoreBackup
 #>
 [CmdletBinding()]
 param(
     [string] $CreditTargetPath,
     [string] $BackupName,
+    [string] $CreditManagerVersion,
     [switch] $RestoreBackup,
     [switch] $CreateTarget,
     [string] $ParserPath
@@ -43,7 +55,19 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
 Assert-Pwsh7
+
+# Validated before any path derivation or filesystem work. Restore needs no
+# release, so the tag is only required (and checked) for the download path.
+$creditRelease = $null
+if (-not $RestoreBackup) {
+    if (-not $CreditManagerVersion) {
+        throw 'Downloading a DLL requires an explicit -CreditManagerVersion release tag (for example v1.10.2). Keeper pins no plugin version. Use -RestoreBackup to restore without one.'
+    }
+    $creditRelease = Resolve-CreditManagerRelease -Version $CreditManagerVersion
+}
+
 Assert-Administrator
+
 
 # ---------------------------------------------------------------------------
 # Derivation. CPA resolves a relative plugins.dir against its process working
@@ -334,13 +358,13 @@ if ($RestoreBackup) {
     return
 }
 
-Write-Step "Downloading credit-manager $($script:CreditManagerVersion) release"
-$zipPath = Join-Path $env:TEMP $script:CreditManagerAssetName
+Write-Step "Downloading credit-manager $($creditRelease.Version) release"
+$zipPath = Join-Path $env:TEMP $creditRelease.AssetName
 
 Write-Step 'Fetching release checksums and verifying zip'
-$checksumsText = (Invoke-WebRequest -Uri "$($script:CreditManagerDownloadBase)/checksums.txt" -UseBasicParsing).Content
-$expected = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $script:CreditManagerAssetName
-Save-VerifiedDownload -Url "$($script:CreditManagerDownloadBase)/$($script:CreditManagerAssetName)" `
+$checksumsText = (Invoke-WebRequest -Uri "$($creditRelease.DownloadBase)/checksums.txt" -UseBasicParsing).Content
+$expected = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $creditRelease.AssetName
+Save-VerifiedDownload -Url "$($creditRelease.DownloadBase)/$($creditRelease.AssetName)" `
     -Path $zipPath -Label 'Credit Manager release zip' `
     -Verify { Test-FileHash -Path $zipPath -ExpectedSha256 $expected -Label 'Credit Manager release zip' } | Out-Null
 
@@ -358,7 +382,7 @@ try {
     if (Test-Path -LiteralPath $CreditTargetPath -PathType Leaf) {
         $targetHash = (Get-FileHash -LiteralPath $CreditTargetPath -Algorithm SHA256).Hash
         if ($candidateHash -eq $targetHash) {
-            Write-Host 'Target DLL is already byte-identical to the pinned release — nothing to do.' -ForegroundColor Green
+            Write-Host 'Target DLL is already byte-identical to the requested release — nothing to do.' -ForegroundColor Green
             return
         }
 

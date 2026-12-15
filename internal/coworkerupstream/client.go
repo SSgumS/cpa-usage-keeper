@@ -97,13 +97,18 @@ func (c *Client) do(ctx context.Context, method, rawURL string, query url.Values
 	return payload, resp.StatusCode, nil
 }
 
-// decodeAllowlist 用 DisallowUnknownFields 严格解码：上游新增字段直接失败，
-// 因为未审计的字段可能携带必须脱敏的标识或凭据。
+// decodeAllowlist decodes only the typed fields declared on out. Additive
+// upstream fields are ignored so independently released compatible plugins keep
+// working; they cannot escape because every caller projects the decoded typed
+// struct and never re-serializes the raw payload. Wrong-typed or non-JSON
+// bodies, and trailing data after the first value, still fail the call.
 func decodeAllowlist(body []byte, out any) error {
 	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(out); err != nil {
 		return fmt.Errorf("upstream response shape drifted: %w", err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("upstream response shape drifted: trailing data after JSON value")
 	}
 	return nil
 }

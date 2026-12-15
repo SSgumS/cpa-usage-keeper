@@ -5,7 +5,11 @@
 .DESCRIPTION
     Prompts for the CPA management key unless the caller supplies a SecureString.
     Sends the key only as a bearer header and does not print the response body.
-    Exits 1 on failure and 0 on success.
+    Validation is the shared Test-CreditManagerEffectivePricing capability
+    check: requested pair, revision, coherent status/allowed/price, explicit
+    integer micro-USD rates (a missing rate is never treated as free). Denied
+    or disabled models fail; bootstrap/policy-allowed zero pricing passes with a
+    warning. Exits 1 on failure and 0 on success.
 #>
 [CmdletBinding()]
 param(
@@ -25,7 +29,6 @@ $ErrorActionPreference = 'Stop'
 Assert-Pwsh7
 
 $promptedForKey = -not $PSBoundParameters.ContainsKey('ManagementKey')
-$headers = @{}
 try {
     $parsedBase = $null
     try {
@@ -46,49 +49,12 @@ try {
         throw 'A management key is required.'
     }
 
-    # Build from the PARSED uri, not the parameter: assigning a [uri] back into
-    # the [string]-typed $BaseUrl coerces it straight back to a string, and
-    # .AbsoluteUri on that is null — every probe died before its first request.
-    $uri = $parsedBase.AbsoluteUri.TrimEnd('/') + '/v0/management/credit-manager/pricing/effective'
-    # Pricing resolves by model only (WinningPricingRule ignores provider),
-    # so the pair intentionally omits provider.
-    $body = @{ items = @(@{ provider = ''; model = $Model }) } | ConvertTo-Json -Compress
-    try {
-        $headers.Authorization = 'Bearer ' + [System.Net.NetworkCredential]::new('', $ManagementKey).Password
-        $response = Invoke-WebRequest -Uri $uri -Method Post -Headers $headers -Body $body `
-            -ContentType 'application/json' -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0
-    }
-    catch {
-        $httpResponse = $_.Exception.Response
-        if ($httpResponse -and [int] $httpResponse.StatusCode -eq 404) {
-            throw 'HTTP 404: pricing/effective was not found. CPA may still be running the old DLL. Check the plugin path and restart CPA with the updated DLL.'
-        }
-        if ($httpResponse) {
-            throw "HTTP $([int] $httpResponse.StatusCode) from pricing/effective. Check CPA and the management key."
-        }
-        throw 'Could not POST to pricing/effective. Check that CPA is reachable and is not redirecting the request.'
-    }
-    finally {
-        $headers.Clear()
-    }
-
-    if ($response.StatusCode -ne 200) {
-        throw "Expected HTTP 200 from pricing/effective, received $($response.StatusCode)."
-    }
-    if (-not ([string] $response.Content).TrimStart().StartsWith('{')) {
-        throw 'pricing/effective did not return a JSON object.'
-    }
-    try {
-        $pricing = ConvertFrom-Json -InputObject $response.Content
-    }
-    catch {
-        throw 'pricing/effective did not return valid JSON.'
-    }
-    if ($pricing.revision -isnot [string] -or $pricing.revision -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
-        throw 'Invalid pricing revision: expected sha256: followed by 64 lowercase hex characters.'
-    }
-    if ($pricing.items -isnot [array] -or $pricing.items.Count -ne 1 -or $pricing.items[0] -isnot [pscustomobject]) {
-        throw 'Expected exactly one pricing item in the items array.'
+    $token = [System.Net.NetworkCredential]::new('', $ManagementKey).Password
+    $pricing = Invoke-CreditManagerPricingRequest -BaseUrl $parsedBase.AbsoluteUri -BearerToken $token -Model $Model
+    $verdict = Test-CreditManagerEffectivePricing -Response $pricing -Model $Model
+    if (-not $verdict.Ok) { throw $verdict.Failure }
+    foreach ($warning in $verdict.Warnings) {
+        Write-Host "  WARN  $warning" -ForegroundColor Yellow
     }
     Write-Host "  PASS  pricing/effective ($($pricing.revision))" -ForegroundColor Green
 }

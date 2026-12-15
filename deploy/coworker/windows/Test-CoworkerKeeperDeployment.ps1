@@ -10,6 +10,10 @@
     coverage computed by the same probe Register uses. Exits nonzero when any
     gate fails.
 
+.PARAMETER PricingModel
+    Optional model name for the pricing gate. Without it the gate proves the
+    pricing/effective capability only (revision envelope, empty items).
+
 .PARAMETER ExpectedVersion
     Version string the binary must report exactly. Defaults to the pin in
     CoworkerKeeper.Common.ps1; Upgrade passes the staged version explicitly so
@@ -18,6 +22,10 @@
 [CmdletBinding()]
 param(
     [string] $ExpectedVersion,
+    # Optional: also prove this model prices as usable (explicit free passes;
+    # denied/disabled fail; bootstrap allowed-zero passes with a warning).
+    [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}\z')]
+    [string] $PricingModel,
     [string] $ParserPath
 )
 
@@ -98,36 +106,14 @@ Gate 'credit-manager pricing/effective contract live' {
     $baseUrl = $env['CREDIT_MANAGER_BASE_URL']
     $adminKey = $env['CREDIT_MANAGER_ADMIN_KEY']
     if (-not $baseUrl -or -not $adminKey) { throw 'env missing CREDIT_MANAGER_BASE_URL or CREDIT_MANAGER_ADMIN_KEY' }
-    $body = '{"items":[]}'
-    # Redirects are refused: a 307/308 whose target echoes a sha256 revision
-    # proves nothing about THIS endpoint — same class as the /readyz redirect.
-    # The request sits behind a sanitized boundary exactly like the standalone
-    # gate: a server can reflect the bearer token into its HTTP reason phrase,
-    # and Invoke-WebRequest's exception message carries that phrase verbatim.
-    try {
-        $response = Invoke-WebRequest -Uri "$baseUrl/v0/management/credit-manager/pricing/effective" `
-            -Method Post -Body $body -ContentType 'application/json' `
-            -Headers @{ Authorization = "Bearer $adminKey" } -UseBasicParsing -TimeoutSec 15 -MaximumRedirection 0
-    }
-    catch {
-        $httpResponse = $_.Exception.Response
-        if ($httpResponse) {
-            throw "HTTP $([int] $httpResponse.StatusCode) from pricing/effective. Check CPA and the management key."
-        }
-        throw 'Could not POST to pricing/effective. Check that CPA is reachable and is not redirecting the request.'
-    }
-    if ($response.StatusCode -ne 200) { throw "status $($response.StatusCode)" }
-    # Parse behind a sanitized boundary: ConvertFrom-Json echoes the malformed
-    # fragment in its error, and a crafted response body could put credential-
-    # shaped text there. The error must name the failure, not the payload.
-    try {
-        $parsed = $response.Content | ConvertFrom-Json -ErrorAction Stop
-    }
-    catch {
-        throw 'response body is not valid JSON for the pricing/effective contract'
-    }
-    if (-not $parsed.revision -or -not $parsed.revision.StartsWith('sha256:')) {
-        throw 'response missing sha256: revision — wrong or outdated credit-manager'
+    # The shared helper refuses redirects and sanitizes every failure: a server
+    # can reflect the bearer token into its HTTP reason phrase.
+    $model = if ($PricingModel) { $PricingModel } else { $null }
+    $parsed = Invoke-CreditManagerPricingRequest -BaseUrl $baseUrl -BearerToken $adminKey -Model $model -TimeoutSec 15
+    $verdict = Test-CreditManagerEffectivePricing -Response $parsed -Model $model
+    if (-not $verdict.Ok) { throw $verdict.Failure }
+    foreach ($warning in $verdict.Warnings) {
+        Write-Host "  WARN  $warning" -ForegroundColor Yellow
     }
 }
 

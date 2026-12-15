@@ -11,7 +11,7 @@ Independent deployment units for the coworker keeper installation. Windows deplo
 | `cpa-coworker-keeper.example.service` | systemd unit starting point; read-only enforcement is host-configured, not in the unit | Deploying under systemd |
 | `docker-compose.coworker.example.yml` | Compose example with `:ro` Main SQLite mount and own volumes | Deploying under Docker Compose |
 | `README.md` | Script index, env derivation table, ACL layout, invariants, session transport, deploy-check gates, rollout record, Windows acceptance checklist | Planning rollout or rollback |
-| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, Credit Manager, WinSW), ACL helpers, SCM probe, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall probe | Any change to scripts — all dot-source it; CI parses the `KeeperVersion`/`WinSW*` pin lines, keep their one-line form |
+| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and shared pricing validator, ACL helpers, SCM probe, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall probe | Any change to scripts — all dot-source it; CI parses the `KeeperVersion`/`WinSW*` pin lines, keep their one-line form |
 | `../../cmd/coworker-deploy-parser/` | Deployment-only Go helper built by CI into the zip's `coworker-deploy/` (no digest pin; local build check: `scripts/build-coworker-deploy-parser.sh`): dotenv read/derive, CPA command-line, config.yaml plugins.dir — built on godotenv/flag/yaml.v3 | Changing how env/CLI/YAML is parsed at install |
 | `windows/Install-CoworkerKeeper.ps1` | Fail-closed installer: validate → verify binary + render env in memory → register stopped → additive ACL grants → install payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts) → publish protected `.env` → register full → gate | Installing or changing install behavior |
 | `windows/Register-CoworkerKeeperService.ps1` | WinSW v3 XML, SCM identity proof, probe-first firewall, start | Changing service registration |
@@ -19,8 +19,9 @@ Independent deployment units for the coworker keeper installation. Windows deplo
 | `windows/Upgrade-CoworkerKeeper.ps1` | Staged upgrade, WAL-consistent recovery point, auto-rollback | Changing upgrade flow |
 | `windows/Rollback-CoworkerKeeper.ps1` | Binary + matching scripts + deployment parser (+ optional database set) restore, `/readyz` verified | Changing rollback flow |
 | `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal with purge guard | Changing removal flow |
-| `windows/Update-CreditManagerDll.ps1` | Active-plugin-path derivation, timestamped `.backup`, hash-verified swap | Changing the CPA plugin swap |
-| `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective contract probe | Changing pricing verification |
+| `windows/Update-CreditManagerDll.ps1` | Optional plugin swap: explicit `-CreditManagerVersion` tag for downloads, active-plugin-path derivation, timestamped `.backup`, hash-verified swap | Changing the CPA plugin swap |
+| `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective probe (shared validator) | Changing pricing verification |
+| `windows/tests/Test-CreditManagerCompatibility.ps1` | Synthetic-fixture pwsh tests: release tags, pricing validator, gate scripts; not bundled in the release zip | Changing the resolver, validator, or gates |
 
 ## Operational
 

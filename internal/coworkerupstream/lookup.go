@@ -10,7 +10,7 @@ import (
 )
 
 // KeyValidation is the minimal revocation answer; quota detail is a separate
-// concern fetched by the balance endpoints through the strict allowlist.
+// concern fetched by the balance endpoints through the typed allowlist.
 type KeyValidation struct {
 	Valid bool
 }
@@ -22,12 +22,11 @@ type KeyRevalidator interface {
 	RevalidateKey(ctx context.Context, userKey string) (KeyValidation, error)
 }
 
-// lookupProbeResponse is the strict allowlist shape for the revalidation
+// lookupProbeResponse is the typed allowlist shape for the revalidation
 // probe. Only key presence matters; recent_usage content never leaves this
 // adapter. The shape mirrors exactly the upstream recent_only contract —
-// recent_usage plus recent_pagination — because strict decoding rejects any
-// top-level field outside the allowlist, so a shape upstream never emits
-// would fail closed on every probe.
+// recent_usage plus recent_pagination; the pagination echo check below fails
+// closed when the envelope is not a real probe response.
 type lookupProbeResponse struct {
 	RecentUsage      []json.RawMessage `json:"recent_usage"`
 	RecentPagination struct {
@@ -71,23 +70,23 @@ func (c *Client) RevalidateKey(ctx context.Context, userKey string) (KeyValidati
 	}
 }
 
-// PersonalQuota is the strict allowlist view coworkers receive. Pointer
+// PersonalQuota is the typed allowlist view coworkers receive. Pointer
 // fields preserve the zero-versus-null contract: zero means unlimited, null
 // means unknown. recent_usage and raw upstream errors never cross this
 // boundary; FetchedAt is the only locally added field.
 type PersonalQuota struct {
-	QuotaMicroUSD         *int64     `json:"quota_micro_usd"`
-	DailyQuotaMicroUSD    *int64     `json:"daily_quota_micro_usd"`
-	WeeklyQuotaMicroUSD   *int64     `json:"weekly_quota_micro_usd"`
-	MonthlyQuotaMicroUSD  *int64     `json:"monthly_quota_micro_usd"`
-	SettledSpendMicroUSD  int64      `json:"settled_spend_micro_usd"`
-	HeldAmountMicroUSD    int64      `json:"held_amount_micro_usd"`
-	RemainingMicroUSD     *int64     `json:"remaining_micro_usd"`
-	MaxConcurrentRequests int64      `json:"max_concurrent_requests"`
-	AllowedModels         []string   `json:"allowed_models"`
-	ModelTokenLimits      any        `json:"model_token_limits"`
-	UnmatchedModelsMode   string     `json:"unmatched_models_mode"`
-	ExpiresAt             *time.Time `json:"expires_at"`
+	QuotaMicroUSD         *int64                    `json:"quota_micro_usd"`
+	DailyQuotaMicroUSD    *int64                    `json:"daily_quota_micro_usd"`
+	WeeklyQuotaMicroUSD   *int64                    `json:"weekly_quota_micro_usd"`
+	MonthlyQuotaMicroUSD  *int64                    `json:"monthly_quota_micro_usd"`
+	SettledSpendMicroUSD  int64                     `json:"settled_spend_micro_usd"`
+	HeldAmountMicroUSD    int64                     `json:"held_amount_micro_usd"`
+	RemainingMicroUSD     *int64                    `json:"remaining_micro_usd"`
+	MaxConcurrentRequests int64                     `json:"max_concurrent_requests"`
+	AllowedModels         []string                  `json:"allowed_models"`
+	ModelTokenLimits      []PersonalModelTokenLimit `json:"model_token_limits"`
+	UnmatchedModelsMode   string                    `json:"unmatched_models_mode"`
+	ExpiresAt             *time.Time                `json:"expires_at"`
 	// UsageSummary 与 ModelTokenUsage 是 keys 自身用量的事实区：spec 要求
 	// 个人额度视图覆盖周期消耗与分模型 token 用量，它们来自同一 key 的
 	// lookup/data 自服务响应，绝不携带任何池或他人信息。
@@ -114,15 +113,56 @@ type PersonalUsageSummary struct {
 // PersonalModelTokenUsage mirrors one modelTokenUsageViews row: per-model
 // configured limits (shape preserved as upstream emits) plus consumed tokens.
 type PersonalModelTokenUsage struct {
-	Model       string `json:"model"`
-	Total       any    `json:"total"`
-	Daily       any    `json:"daily"`
-	Weekly      any    `json:"weekly"`
-	Monthly     any    `json:"monthly"`
-	TotalUsed   int64  `json:"total_used"`
-	DailyUsed   int64  `json:"daily_used"`
-	WeeklyUsed  int64  `json:"weekly_used"`
-	MonthlyUsed int64  `json:"monthly_used"`
+	Model       string                  `json:"model"`
+	Total       PersonalPeriodTokenView `json:"total"`
+	Daily       PersonalPeriodTokenView `json:"daily"`
+	Weekly      PersonalPeriodTokenView `json:"weekly"`
+	Monthly     PersonalPeriodTokenView `json:"monthly"`
+	TotalUsed   int64                   `json:"total_used"`
+	DailyUsed   int64                   `json:"daily_used"`
+	WeeklyUsed  int64                   `json:"weekly_used"`
+	MonthlyUsed int64                   `json:"monthly_used"`
+}
+
+// PersonalPeriodTokenView is the typed projection of upstream's per-period
+// token limit view. It replaces opaque `any` values so nested fields added
+// upstream can never be relayed to coworkers.
+type PersonalPeriodTokenView struct {
+	Tokens    int64  `json:"tokens"`
+	Mode      string `json:"mode"`
+	Unlimited bool   `json:"unlimited"`
+	Available bool   `json:"available"`
+}
+
+// PersonalModelTokenLimit mirrors one modelTokenLimitViews row.
+type PersonalModelTokenLimit struct {
+	Model   string                  `json:"model"`
+	Total   PersonalPeriodTokenView `json:"total"`
+	Daily   PersonalPeriodTokenView `json:"daily"`
+	Weekly  PersonalPeriodTokenView `json:"weekly"`
+	Monthly PersonalPeriodTokenView `json:"monthly"`
+}
+
+func validPeriodTokenView(view PersonalPeriodTokenView) bool {
+	return view.Tokens >= 0 && (view.Mode == "unlimited" || view.Mode == "available")
+}
+
+func validatePersonalTokenViews(limits []PersonalModelTokenLimit, usage []PersonalModelTokenUsage) error {
+	for _, item := range limits {
+		for _, view := range []PersonalPeriodTokenView{item.Total, item.Daily, item.Weekly, item.Monthly} {
+			if !validPeriodTokenView(view) {
+				return fmt.Errorf("personal quota model_token_limits row is malformed")
+			}
+		}
+	}
+	for _, item := range usage {
+		for _, view := range []PersonalPeriodTokenView{item.Total, item.Daily, item.Weekly, item.Monthly} {
+			if !validPeriodTokenView(view) {
+				return fmt.Errorf("personal quota model_token_usage row is malformed")
+			}
+		}
+	}
+	return nil
 }
 
 // PersonalOverview mirrors lookupOverviewView exactly: lifetime totals plus
@@ -139,29 +179,28 @@ type PersonalOverview struct {
 }
 
 // personalQuotaAllowlist mirrors exactly the lookup/data key section the spec
-// permits; unknown fields fail the decode rather than leaking forward. The
+// permits; additive fields are dropped at decode and never projected. The
 // upstream key section only exists on the full lookup response, so the
 // allowlist also names the sibling top-level sections as opaque raw payloads:
-// their content never crosses the adapter boundary, but strict decoding still
-// fails closed when upstream adds a top-level field nobody audited.
+// their content never crosses the adapter boundary.
 type personalQuotaAllowlist struct {
-	Key struct {
+	Key *struct {
 		// Label 与 Fingerprint 必须出现在解码形状里——严格解码拒绝任何未列出的
 		// 上游字段——但它们永不复制出适配器，因为只有 quota 字段越过边界。
-		Label                 string     `json:"label"`
-		Fingerprint           string     `json:"fingerprint"`
-		QuotaMicroUSD         *int64     `json:"quota_micro_usd"`
-		DailyQuotaMicroUSD    *int64     `json:"daily_quota_micro_usd"`
-		WeeklyQuotaMicroUSD   *int64     `json:"weekly_quota_micro_usd"`
-		MonthlyQuotaMicroUSD  *int64     `json:"monthly_quota_micro_usd"`
-		SettledSpendMicroUSD  int64      `json:"settled_spend_micro_usd"`
-		HeldAmountMicroUSD    int64      `json:"held_amount_micro_usd"`
-		RemainingMicroUSD     *int64     `json:"remaining_micro_usd"`
-		MaxConcurrentRequests int64      `json:"max_concurrent_requests"`
-		AllowedModels         []string   `json:"allowed_models"`
-		ModelTokenLimits      any        `json:"model_token_limits"`
-		UnmatchedModelsMode   string     `json:"unmatched_models_mode"`
-		ExpiresAt             *time.Time `json:"expires_at"`
+		Label                 string                    `json:"label"`
+		Fingerprint           string                    `json:"fingerprint"`
+		QuotaMicroUSD         *int64                    `json:"quota_micro_usd"`
+		DailyQuotaMicroUSD    *int64                    `json:"daily_quota_micro_usd"`
+		WeeklyQuotaMicroUSD   *int64                    `json:"weekly_quota_micro_usd"`
+		MonthlyQuotaMicroUSD  *int64                    `json:"monthly_quota_micro_usd"`
+		SettledSpendMicroUSD  int64                     `json:"settled_spend_micro_usd"`
+		HeldAmountMicroUSD    int64                     `json:"held_amount_micro_usd"`
+		RemainingMicroUSD     *int64                    `json:"remaining_micro_usd"`
+		MaxConcurrentRequests int64                     `json:"max_concurrent_requests"`
+		AllowedModels         []string                  `json:"allowed_models"`
+		ModelTokenLimits      []PersonalModelTokenLimit `json:"model_token_limits"`
+		UnmatchedModelsMode   string                    `json:"unmatched_models_mode"`
+		ExpiresAt             *time.Time                `json:"expires_at"`
 	} `json:"key"`
 	Overview *PersonalOverview `json:"overview"`
 	// ModelTokenUsage 与 UsageSummary 必须按真实契约解码而不是 RawMessage：
@@ -176,8 +215,8 @@ type personalQuotaAllowlist struct {
 }
 
 // FetchPersonalQuota reads lookup/data with the session's user key and
-// strict-decodes the allowlist. Any shape drift or non-200 status is an
-// error; callers surface it as 503 without raw upstream detail.
+// decodes the typed allowlist. Any wrong-typed or missing required field, or
+// non-200 status, is an error; callers surface it as 503 without raw upstream detail.
 func (c *Client) FetchPersonalQuota(ctx context.Context, userKey string) (*PersonalQuota, error) {
 	query := url.Values{}
 	query.Set("page_size", "1")
@@ -190,6 +229,14 @@ func (c *Client) FetchPersonalQuota(ctx context.Context, userKey string) (*Perso
 	}
 	var decoded personalQuotaAllowlist
 	if err := decodeAllowlist(payload, &decoded); err != nil {
+		return nil, err
+	}
+	// A body without a key section would otherwise project all-zero quotas,
+	// and zero means unlimited; unavailable must never read as known-zero.
+	if decoded.Key == nil {
+		return nil, fmt.Errorf("personal quota response missing key section")
+	}
+	if err := validatePersonalTokenViews(decoded.Key.ModelTokenLimits, decoded.ModelTokenUsage); err != nil {
 		return nil, err
 	}
 	return &PersonalQuota{

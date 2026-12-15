@@ -174,30 +174,6 @@ func TestForwardAdminWritePostsBodyVerbatim(t *testing.T) {
 	}
 }
 
-func TestDecodeAllowlistRejectsUnknownFields(t *testing.T) {
-	type allowlist struct {
-		OK bool `json:"ok"`
-	}
-
-	var decoded allowlist
-	if err := decodeAllowlist([]byte(`{"ok":true}`), &decoded); err != nil {
-		t.Fatalf("expected exact-shape decode to succeed, got %v", err)
-	}
-	if !decoded.OK {
-		t.Fatal("expected decoded ok=true")
-	}
-
-	if err := decodeAllowlist([]byte(`{"ok":true,"unexpected":"drift"}`), &decoded); err == nil {
-		t.Fatal("expected unknown field to fail strict decode")
-	} else if !strings.Contains(err.Error(), "upstream response shape drifted") {
-		t.Fatalf("expected drift error, got %v", err)
-	}
-
-	if err := decodeAllowlist([]byte(`not-json`), &decoded); err == nil {
-		t.Fatal("expected invalid json to fail decode")
-	}
-}
-
 func TestRevalidateKeyRejectsEmptyObjectEnvelope(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

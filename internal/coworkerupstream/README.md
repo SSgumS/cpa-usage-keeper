@@ -9,9 +9,11 @@ effective pricing — passes through this package (ref: DL-004, DL-005, DL-007).
 - User keys (`tk-<kid>-<secret>`) are injected per request from the bounded
   in-memory TTL store and never persisted, logged, placed in URLs, or returned
   in errors; the admin key exists only server-side (ref: DL-004, DL-007).
-- Responses decode through strict allowlists (`DisallowUnknownFields`):
-  upstream shape drift fails the call instead of leaking unaudited fields
-  (ref: DL-007).
+- Responses decode into typed projections: additive upstream fields are
+  ignored (compatible plugin releases keep working) and never escape because
+  only the typed fields are re-exported; wrong-typed, missing required, or
+  incoherent fields (status/allowed/price, negative micro-USD rates, missing
+  key section) fail the call (ref: DL-007).
 - Connected-account pagination is fixed at `page_size=24` with caps of 84
   pages / 2000 accounts and no `q` parameter; hitting a cap or any error marks
   the result visibly incomplete, and an incomplete fetch never replaces the

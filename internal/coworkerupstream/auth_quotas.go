@@ -48,9 +48,9 @@ type ConnectedAccountsPage struct {
 }
 
 // authQuotasWindow mirrors the upstream window contract exactly. Most fields
-// are decode-only audit surface: strict decoding must fail when upstream adds
-// something nobody reviewed, but pool-local usage detail and predictions are
-// never copied out of the adapter — only the viewer-safe subset crosses.
+// are decode-only audit surface (additive upstream fields are ignored), and
+// pool-local usage detail and predictions are never copied out of the adapter —
+// only the viewer-safe subset crosses.
 type authQuotasWindow struct {
 	ID                         string     `json:"id"`
 	Label                      string     `json:"label"`
@@ -94,8 +94,8 @@ type authQuotasWindow struct {
 }
 
 // authQuotasItem is one upstream account row. display_name, error detail,
-// warmup and concurrency internals exist here only so strict decoding accepts
-// the real contract; they never leave the adapter boundary.
+// warmup and concurrency internals exist here only so the typed
+// decode mirrors the real contract; they never leave the adapter boundary.
 type authQuotasItem struct {
 	AuthID                string     `json:"auth_id"`
 	AuthIndex             string     `json:"auth_index"`
@@ -128,7 +128,7 @@ type authQuotasItem struct {
 	Windows []authQuotasWindow `json:"windows"`
 }
 
-// authQuotasResponse is the strict upstream decode shape, mirroring the real
+// authQuotasResponse is the typed upstream decode shape, mirroring the real
 // credit-manager contract including the providers list.
 type authQuotasResponse struct {
 	Items      []authQuotasItem `json:"items"`
@@ -174,6 +174,10 @@ func (c *Client) FetchAuthQuotas(ctx context.Context, pageSize, maxPages, maxAcc
 			result.Incomplete = true
 			return result, err
 		}
+		if err := validateAuthQuotasEnvelope(decoded, page, pageSize); err != nil {
+			result.Incomplete = true
+			return result, fmt.Errorf("auth-quotas page %d: %w", page, err)
+		}
 		for _, item := range decoded.Items {
 			if len(result.Items) >= maxAccounts {
 				result.Incomplete = true
@@ -192,6 +196,32 @@ func (c *Client) FetchAuthQuotas(ctx context.Context, pageSize, maxPages, maxAcc
 		}
 	}
 	return result, nil
+}
+
+// validateAuthQuotasEnvelope proves a 200 body is a real auth-quotas page
+// before it can count as complete: an error envelope or an unrelated object
+// such as {"error":"x"} or {"data":[]} decodes to zero values and would
+// otherwise read as a legitimately empty account list and replace a good
+// snapshot. A genuine empty result still passes: items is a present empty
+// array, page=1, total=0, total_pages=1 (credit-manager clamps total_pages to
+// at least 1).
+func validateAuthQuotasEnvelope(decoded authQuotasResponse, requestedPage, requestedPageSize int) error {
+	if decoded.Items == nil {
+		return fmt.Errorf("auth-quotas response missing items array")
+	}
+	if decoded.PageSize < 1 {
+		return fmt.Errorf("auth-quotas response has no positive page_size")
+	}
+	if decoded.Page != requestedPage {
+		return fmt.Errorf("auth-quotas response page %d does not match requested page %d", decoded.Page, requestedPage)
+	}
+	if decoded.Total < 0 || decoded.TotalPages < 1 || decoded.Page > decoded.TotalPages {
+		return fmt.Errorf("auth-quotas response pagination is incoherent")
+	}
+	if len(decoded.Items) > decoded.PageSize || len(decoded.Items) > decoded.Total {
+		return fmt.Errorf("auth-quotas response carries more items than its pagination allows")
+	}
+	return nil
 }
 
 // pseudonymize derives a stable pseudonym from the upstream identity without
