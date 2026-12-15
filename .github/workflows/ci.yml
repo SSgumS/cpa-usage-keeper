@@ -27,11 +27,22 @@ jobs:
       frontend: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.frontend }}
       container: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.container }}
       other: ${{ steps.filter.outputs.other }}
+      backend_runners: ${{ steps.backend_runners.outputs.runners }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 20
+
+      - name: Select backend runners
+        id: backend_runners
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* && "${GITHUB_REF_NAME}" == *-beta* ]]; then
+            # Temporary: skip macOS for beta prerelease tags.
+            echo 'runners=["ubuntu-24.04","windows-2025"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runners=["ubuntu-24.04","macos-15","windows-2025"]' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Detect changed paths
         id: filter
@@ -112,10 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Temporary: macOS builds disabled; this fork does not target macOS.
-        runs-on:
-          - ubuntu-24.04
-          - windows-2025
+        runs-on: ${{ fromJSON(needs.changes.outputs.backend_runners) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6

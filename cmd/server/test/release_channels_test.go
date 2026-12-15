@@ -244,7 +244,8 @@ func TestPrereleaseSkipsHomebrewUpdate(t *testing.T) {
 	if got, want := binaries.Jobs["update-homebrew-tap"].If, "${{ needs.release-policy.outputs.prerelease == 'false' }}"; got != want {
 		t.Fatalf("Homebrew condition=%q, want %q", got, want)
 	}
-	if got := binaries.Jobs["publish-release"].If; got != "" {
+	if got := binaries.Jobs["publish-release"].If; !strings.Contains(got, "needs.release-policy.outputs.prerelease == 'true'") ||
+		!strings.Contains(got, "needs.binary-release-darwin.result == 'skipped'") {
 		t.Fatalf("binary publishing must remain enabled for prereleases, got condition %q", got)
 	}
 }

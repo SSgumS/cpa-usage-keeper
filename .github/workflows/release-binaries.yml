@@ -105,8 +105,8 @@ jobs:
           retention-days: 1
 
   binary-release-darwin:
-    # Temporary: macOS builds disabled; this fork does not target macOS.
-    if: ${{ false }}
+    # Temporary: skip macOS for beta prerelease tags.
+    if: ${{ needs.release-policy.outputs.prerelease != 'true' }}
     needs: release-policy
     runs-on: ${{ matrix.runs_on }}
     strategy:
@@ -354,7 +354,9 @@ jobs:
     needs:
       - release-policy
       - binary-release-linux
+      - binary-release-darwin
       - binary-release-windows
+    if: ${{ !cancelled() && needs.release-policy.result == 'success' && needs.binary-release-linux.result == 'success' && needs.binary-release-windows.result == 'success' && (needs.binary-release-darwin.result == 'success' || (needs.release-policy.outputs.prerelease == 'true' && needs.binary-release-darwin.result == 'skipped')) }}
     steps:
       - name: Download binary package artifacts
         uses: actions/download-artifact@v8
