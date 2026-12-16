@@ -15,6 +15,30 @@ import (
 	"gorm.io/gorm"
 )
 
+// coworkerCostStatus... values follow DL-001; NULL rows are legacy and derive
+// their status from cost_available.
+const (
+	coworkerCostStatusFinal       = "final"
+	coworkerCostStatusProvisional = "provisional"
+	coworkerCostStatusUnknown     = "unknown"
+	coworkerCostStatusPending     = "pending"
+
+	coworkerSyncStateAwaitingFirstSync = "awaiting_first_sync"
+	coworkerSyncStateFresh             = "fresh"
+	coworkerSyncStateStale             = "stale"
+)
+
+// coworkerResolvedCostStatusSQL derives the four-state status for legacy rows
+// whose cost_status column is NULL: available cost was final, everything else
+// is honestly unknown. When the additive column is not present yet the
+// derivation falls back to cost_available for every row.
+func coworkerCostStatusExpression(db *gorm.DB) string {
+	if db != nil && db.Migrator().HasColumn("usage_events", "cost_status") {
+		return `COALESCE(NULLIF(cost_status, ''), CASE WHEN cost_available THEN 'final' ELSE 'unknown' END)`
+	}
+	return `CASE WHEN cost_available THEN 'final' ELSE 'unknown' END`
+}
+
 // coworkerCreditManagerSource is the exact upstream source namespace; event
 // ownership joins always use it with the session-derived principal.
 const coworkerCreditManagerSource = "plugin:credit-manager:credit-manager"
@@ -63,6 +87,7 @@ type coworkerEventView struct {
 	TotalTokens          int64     `json:"total_tokens"`
 	CostMicroUSD         *int64    `json:"cost_micro_usd,omitempty"`
 	CostAvailable        bool      `json:"cost_available"`
+	CostStatus           string    `json:"cost_status"`
 	ServiceTier          string    `json:"service_tier"`
 	EffectiveServiceTier string    `json:"effective_service_tier"`
 	ResponseServiceTier  string    `json:"response_service_tier"`
@@ -84,7 +109,18 @@ type coworkerEventView struct {
 	ExecutorType         string    `json:"executor_type"`
 }
 
-func coworkerEventToView(event entities.UsageEvent) coworkerEventView {
+func coworkerResolveCostStatus(raw string, costAvailable *bool) string {
+	switch trimmed := strings.TrimSpace(raw); trimmed {
+	case coworkerCostStatusFinal, coworkerCostStatusProvisional, coworkerCostStatusUnknown, coworkerCostStatusPending:
+		return trimmed
+	}
+	if costAvailable != nil && *costAvailable {
+		return coworkerCostStatusFinal
+	}
+	return coworkerCostStatusUnknown
+}
+
+func coworkerEventToView(event entities.UsageEvent, resolvedCostStatus string) coworkerEventView {
 	view := coworkerEventView{
 		ID: event.ID, Timestamp: event.Timestamp, EventKey: event.EventKey, Model: event.Model, ModelAlias: event.ModelAlias,
 		ResponseModel: event.ResponseModel, Provider: event.Provider, Endpoint: event.Endpoint,
@@ -95,7 +131,7 @@ func coworkerEventToView(event entities.UsageEvent) coworkerEventView {
 		TotalTokens: event.TotalTokens,
 		ServiceTier: event.ServiceTier, EffectiveServiceTier: event.EffectiveServiceTier, ResponseServiceTier: event.ResponseServiceTier,
 		ReasoningEffort: event.ReasoningEffort,
-		ClientIP: event.ClientIP, XForwardedFor: event.XForwardedFor, UserAgent: event.UserAgent,
+		ClientIP:        event.ClientIP, XForwardedFor: event.XForwardedFor, UserAgent: event.UserAgent,
 		RequestID: event.RequestID, ExecutionID: event.ExecutionID, TraceID: event.TraceID, AuthIndex: event.AuthIndex,
 		SessionID: event.SessionID, ParentSessionID: event.ParentSessionID, NodeKind: event.NodeKind,
 		IsFork: event.IsFork, IsCompaction: event.IsCompaction,
@@ -104,12 +140,45 @@ func coworkerEventToView(event entities.UsageEvent) coworkerEventView {
 	if event.CostAvailable != nil {
 		view.CostAvailable = *event.CostAvailable
 	}
-	// cost_available=false 表示诚实的未知费用：金额必须缺席，绝不能把
-	// unknown 渲染成真实零费用。
-	if view.CostAvailable {
+	// pending 和 unknown 表示诚实的未知费用：金额必须缺席，绝不能把
+	// unknown 渲染成真实零费用；final 与 provisional 携带金额。
+	view.CostStatus = coworkerResolveCostStatus(resolvedCostStatus, event.CostAvailable)
+	if view.CostStatus == coworkerCostStatusFinal || view.CostStatus == coworkerCostStatusProvisional {
+		view.CostAvailable = true
 		view.CostMicroUSD = event.CostMicroUSD
+	} else {
+		view.CostAvailable = false
+		view.CostMicroUSD = nil
 	}
 	return view
+}
+
+// coworkerEventRecord carries the entity plus the SQL-derived status so the
+// view never has to trust a stored column that may be NULL on legacy rows.
+type coworkerEventRecord struct {
+	entities.UsageEvent
+	ResolvedCostStatus string `gorm:"column:resolved_cost_status"`
+}
+
+func coworkerEventViews(records []coworkerEventRecord) []coworkerEventView {
+	views := make([]coworkerEventView, 0, len(records))
+	for _, record := range records {
+		views = append(views, coworkerEventToView(record.UsageEvent, record.ResolvedCostStatus))
+	}
+	return views
+}
+
+func coworkerStorageColumns(db *gorm.DB) string {
+	columns := entities.UsageEventStorageColumns
+	for _, column := range strings.Split(columns, ",") {
+		if strings.TrimSpace(column) == "cost_status" {
+			return columns
+		}
+	}
+	if db != nil && db.Migrator().HasColumn("usage_events", "cost_status") {
+		return columns + ", cost_status"
+	}
+	return columns
 }
 
 // coworkerEventsScope unions the hot table with the archive so rows moved out
@@ -117,37 +186,82 @@ func coworkerEventToView(event entities.UsageEvent) coworkerEventView {
 // the same storage columns; ownership filtering applies outside the union, so
 // it covers both lanes identically.
 func coworkerEventsScope(db *gorm.DB) *gorm.DB {
-	columns := entities.UsageEventStorageColumns
+	columns := coworkerStorageColumns(db)
 	union := fmt.Sprintf("(SELECT %s FROM usage_events UNION ALL SELECT %s FROM usage_events_archive) AS usage_events", columns, columns)
 	return db.Table(union)
 }
 
-// coworkerSyncFreshness embeds real last_success_at plus stale state in every
-// data response; honesty about freshness is part of the contract.
-func coworkerFreshnessPayload(store *coworkersync.SyncStateStore, staleAfter time.Duration) gin.H {
-	freshness, err := store.Freshness(staleAfter, time.Now())
+// CoworkerSyncStatus is the runtime snapshot of the sync scheduler consumed
+// by freshness payloads. It never touches Main SQLite, so serving stays
+// independent of source availability.
+type CoworkerSyncStatus struct {
+	StartedAt          time.Time
+	LastAttemptAt      *time.Time
+	SourceAvailable    bool
+	FirstSyncCompleted bool
+}
+
+// coworkerFreshnessPayload embeds real last_success_at plus stale state in
+// every data response; honesty about freshness is part of the contract. The
+// state machine exposes awaiting_first_sync until any lane has succeeded, fresh
+// within SYNC_STALE_AFTER, stale afterwards; stale also turns on as a warning
+// when the process has waited past the threshold without any first sync.
+func coworkerFreshnessPayload(store *coworkersync.SyncStateStore, staleAfter time.Duration, status CoworkerSyncStatus) gin.H {
+	now := time.Now()
+	freshness, err := store.Freshness(staleAfter, now)
 	if err != nil {
 		return gin.H{"sync": gin.H{"error": "freshness unavailable", "stale": true}}
 	}
-	stale := len(freshness) == 0
+	stale := false
+	firstSyncCompleted := false
 	for _, lane := range freshness {
+		if lane.LastSuccessAt != nil {
+			firstSyncCompleted = true
+		}
 		if lane.Stale {
 			stale = true
 		}
 	}
-	return gin.H{"sync": gin.H{"lanes": freshness, "stale": stale}}
+	state := coworkerSyncStateFresh
+	if !firstSyncCompleted {
+		state = coworkerSyncStateAwaitingFirstSync
+		// 未完成首次同步时，等待超过阈值同样要显示陈旧警告。
+		if !status.StartedAt.IsZero() && now.Sub(status.StartedAt) > staleAfter {
+			stale = true
+		}
+	} else if stale {
+		state = coworkerSyncStateStale
+	}
+	payload := gin.H{
+		"lanes":            freshness,
+		"stale":            stale,
+		"state":            state,
+		"source_available": status.SourceAvailable,
+		"last_attempt_at":  status.LastAttemptAt,
+	}
+	return gin.H{"sync": payload}
 }
 
 // registerCoworkerUsageRoutes wires polling-only JSON endpoints; SSE and
 // WebSocket registrations are deliberately absent for the coworker surface.
-func registerCoworkerUsageRoutes(router gin.IRoutes, db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration) {
-	router.GET("/events", coworkerListEvents(db, stateStore, staleAfter))
-	router.GET("/overview", coworkerOverview(db, stateStore, staleAfter))
-	router.GET("/realtime", coworkerRealtime(db, stateStore, staleAfter))
-	router.GET("/analysis", coworkerAnalysis(db, stateStore, staleAfter))
+func registerCoworkerUsageRoutes(router gin.IRoutes, db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration, syncStatus func() CoworkerSyncStatus) {
+	router.GET("/events", coworkerListEvents(db, stateStore, staleAfter, syncStatus))
+	router.GET("/overview", coworkerOverview(db, stateStore, staleAfter, syncStatus))
+	router.GET("/realtime", coworkerRealtime(db, stateStore, staleAfter, syncStatus))
+	router.GET("/analysis", coworkerAnalysis(db, stateStore, staleAfter, syncStatus))
 }
 
-func coworkerListEvents(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration) gin.HandlerFunc {
+// coworkerSyncStatus reads the runtime snapshot; a nil provider reports
+// source_available=false with no attempt yet, which the UI renders as
+// awaiting first sync.
+func coworkerSyncStatus(provider func() CoworkerSyncStatus) CoworkerSyncStatus {
+	if provider == nil {
+		return CoworkerSyncStatus{}
+	}
+	return provider()
+}
+
+func coworkerListEvents(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration, syncStatus func() CoworkerSyncStatus) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ownerKey, ok := coworkerOwnerFilter(c)
 		if !ok {
@@ -166,17 +280,15 @@ func coworkerListEvents(db *gorm.DB, stateStore *coworkersync.SyncStateStore, st
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "events unavailable"})
 			return
 		}
-		var events []entities.UsageEvent
-		if err := query.Order("timestamp desc, id desc").Offset((page - 1) * pageSize).Limit(pageSize).Find(&events).Error; err != nil {
+		var records []coworkerEventRecord
+		resolved := coworkerCostStatusExpression(db)
+		if err := query.Select("usage_events.*, " + resolved + " AS resolved_cost_status").
+			Order("timestamp desc, id desc").Offset((page - 1) * pageSize).Limit(pageSize).Find(&records).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "events unavailable"})
 			return
 		}
-		views := make([]coworkerEventView, 0, len(events))
-		for _, event := range events {
-			views = append(views, coworkerEventToView(event))
-		}
-		payload := coworkerFreshnessPayload(stateStore, staleAfter)
-		payload["items"] = views
+		payload := coworkerFreshnessPayload(stateStore, staleAfter, coworkerSyncStatus(syncStatus))
+		payload["items"] = coworkerEventViews(records)
 		payload["page"] = page
 		payload["page_size"] = pageSize
 		payload["total"] = total
@@ -186,41 +298,47 @@ func coworkerListEvents(db *gorm.DB, stateStore *coworkersync.SyncStateStore, st
 
 // coworkerOverview aggregates only the owner's events; no other identity,
 // credential, or aggregate pool data is reachable through these rollups.
-func coworkerOverview(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration) gin.HandlerFunc {
+func coworkerOverview(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration, syncStatus func() CoworkerSyncStatus) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ownerKey, ok := coworkerOwnerFilter(c)
 		if !ok {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "ownership unresolved"})
 			return
 		}
-		// cost 覆盖度必须随总额一起暴露：cost_available=false 的行在 SUM 里表现
-		// 为零，缺了这两个计数，部分计价的历史会被误读成"完整又便宜"的总额。
+		// cost 覆盖度必须随总额一起暴露：未知或待定价的行在 SUM 里表现为零，
+		// 缺了这些计数，部分计价的历史会被误读成"完整又便宜"的总额。
 		type rollup struct {
-			Requests         int64 `json:"requests"`
-			InputTokens      int64 `json:"input_tokens"`
-			OutputTokens     int64 `json:"output_tokens"`
-			TotalTokens      int64 `json:"total_tokens"`
-			CostMicroUSD     int64 `json:"cost_micro_usd"`
-			Failed           int64 `json:"failed"`
-			CostCovered      int64 `json:"cost_covered"`
-			CostUnknownCount int64 `json:"cost_unknown_count"`
+			Requests             int64 `json:"requests"`
+			InputTokens          int64 `json:"input_tokens"`
+			OutputTokens         int64 `json:"output_tokens"`
+			TotalTokens          int64 `json:"total_tokens"`
+			CostMicroUSD         int64 `json:"cost_micro_usd"`
+			Failed               int64 `json:"failed"`
+			CostCovered          int64 `json:"cost_covered"`
+			CostUnknownCount     int64 `json:"cost_unknown_count"`
+			CostProvisionalCount int64 `json:"cost_provisional_count"`
+			CostPendingCount     int64 `json:"cost_pending_count"`
 		}
 		var summary rollup
+		status := coworkerCostStatusExpression(db)
 		err := coworkerEventsScope(db).
-			Select(`COUNT(*) AS requests,
+			Select(fmt.Sprintf(`COUNT(*) AS requests,
 				COALESCE(SUM(input_tokens),0) AS input_tokens,
 				COALESCE(SUM(output_tokens),0) AS output_tokens,
 				COALESCE(SUM(total_tokens),0) AS total_tokens,
-				COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd,
+				COALESCE(SUM(CASE WHEN (%s) IN ('final','provisional') THEN COALESCE(cost_micro_usd,0) ELSE 0 END),0) AS cost_micro_usd,
 				COALESCE(SUM(CASE WHEN failed THEN 1 ELSE 0 END),0) AS failed,
-				COALESCE(SUM(CASE WHEN cost_available THEN 1 ELSE 0 END),0) AS cost_covered,
-				COALESCE(SUM(CASE WHEN cost_available THEN 0 ELSE 1 END),0) AS cost_unknown_count`).
+				COALESCE(SUM(CASE WHEN (%s) IN ('final','provisional') THEN 1 ELSE 0 END),0) AS cost_covered,
+				COALESCE(SUM(CASE WHEN (%s) IN ('unknown','pending') THEN 1 ELSE 0 END),0) AS cost_unknown_count,
+				COALESCE(SUM(CASE WHEN (%s) = 'provisional' THEN 1 ELSE 0 END),0) AS cost_provisional_count,
+				COALESCE(SUM(CASE WHEN (%s) = 'pending' THEN 1 ELSE 0 END),0) AS cost_pending_count`,
+				status, status, status, status, status)).
 			Where("api_group_key = ?", ownerKey).Scan(&summary).Error
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "overview unavailable"})
 			return
 		}
-		payload := coworkerFreshnessPayload(stateStore, staleAfter)
+		payload := coworkerFreshnessPayload(stateStore, staleAfter, coworkerSyncStatus(syncStatus))
 		payload["summary"] = summary
 		c.JSON(http.StatusOK, payload)
 	}
@@ -228,25 +346,23 @@ func coworkerOverview(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 
 // coworkerRealtime serves the most recent owner events for the polling loop;
 // the client polls — no SSE or WebSocket upgrade path exists.
-func coworkerRealtime(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration) gin.HandlerFunc {
+func coworkerRealtime(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration, syncStatus func() CoworkerSyncStatus) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ownerKey, ok := coworkerOwnerFilter(c)
 		if !ok {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "ownership unresolved"})
 			return
 		}
-		var events []entities.UsageEvent
-		if err := coworkerEventsScope(db).Where("api_group_key = ?", ownerKey).
-			Order("timestamp desc, id desc").Limit(50).Find(&events).Error; err != nil {
+		var records []coworkerEventRecord
+		resolved := coworkerCostStatusExpression(db)
+		if err := coworkerEventsScope(db).Select("usage_events.*, "+resolved+" AS resolved_cost_status").
+			Where("api_group_key = ?", ownerKey).
+			Order("timestamp desc, id desc").Limit(50).Find(&records).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "realtime unavailable"})
 			return
 		}
-		views := make([]coworkerEventView, 0, len(events))
-		for _, event := range events {
-			views = append(views, coworkerEventToView(event))
-		}
-		payload := coworkerFreshnessPayload(stateStore, staleAfter)
-		payload["items"] = views
+		payload := coworkerFreshnessPayload(stateStore, staleAfter, coworkerSyncStatus(syncStatus))
+		payload["items"] = coworkerEventViews(records)
 		payload["served_at"] = time.Now()
 		c.JSON(http.StatusOK, payload)
 	}
@@ -256,7 +372,7 @@ func coworkerRealtime(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 // The day bucket comes from the stored timestamp prefix: both storage families
 // ("2006-01-02 15:04:05..." and RFC3339) carry the calendar date in the first
 // ten characters, so substr never misparses mixed-format rows.
-func coworkerAnalysis(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration) gin.HandlerFunc {
+func coworkerAnalysis(db *gorm.DB, stateStore *coworkersync.SyncStateStore, staleAfter time.Duration, syncStatus func() CoworkerSyncStatus) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ownerKey, ok := coworkerOwnerFilter(c)
 		if !ok {
@@ -264,24 +380,34 @@ func coworkerAnalysis(db *gorm.DB, stateStore *coworkersync.SyncStateStore, stal
 			return
 		}
 		type modelDayRow struct {
-			Model            string `json:"model"`
-			Day              string `json:"day"`
-			Requests         int64  `json:"requests"`
-			TotalTokens      int64  `json:"total_tokens"`
-			CostMicroUSD     int64  `json:"cost_micro_usd"`
-			CostCovered      int64  `json:"cost_covered"`
-			CostUnknownCount int64  `json:"cost_unknown_count"`
+			Model                string `json:"model"`
+			Day                  string `json:"day"`
+			Requests             int64  `json:"requests"`
+			TotalTokens          int64  `json:"total_tokens"`
+			CostMicroUSD         int64  `json:"cost_micro_usd"`
+			CostCovered          int64  `json:"cost_covered"`
+			CostUnknownCount     int64  `json:"cost_unknown_count"`
+			CostProvisionalCount int64  `json:"cost_provisional_count"`
+			CostPendingCount     int64  `json:"cost_pending_count"`
 		}
 		// 非 nil 空切片：零用量 key 也拿到 []，前端不会在 .length 上崩。
 		byModelDay := make([]modelDayRow, 0)
+		status := coworkerCostStatusExpression(db)
 		if err := coworkerEventsScope(db).
-			Select(`model, substr(timestamp, 1, 10) AS day, COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS total_tokens, COALESCE(SUM(cost_micro_usd),0) AS cost_micro_usd, COALESCE(SUM(CASE WHEN cost_available THEN 1 ELSE 0 END),0) AS cost_covered, COALESCE(SUM(CASE WHEN cost_available THEN 0 ELSE 1 END),0) AS cost_unknown_count`).
+			Select(fmt.Sprintf(`model, substr(timestamp, 1, 10) AS day, COUNT(*) AS requests,
+				COALESCE(SUM(total_tokens),0) AS total_tokens,
+				COALESCE(SUM(CASE WHEN (%s) IN ('final','provisional') THEN COALESCE(cost_micro_usd,0) ELSE 0 END),0) AS cost_micro_usd,
+				COALESCE(SUM(CASE WHEN (%s) IN ('final','provisional') THEN 1 ELSE 0 END),0) AS cost_covered,
+				COALESCE(SUM(CASE WHEN (%s) IN ('unknown','pending') THEN 1 ELSE 0 END),0) AS cost_unknown_count,
+				COALESCE(SUM(CASE WHEN (%s) = 'provisional' THEN 1 ELSE 0 END),0) AS cost_provisional_count,
+				COALESCE(SUM(CASE WHEN (%s) = 'pending' THEN 1 ELSE 0 END),0) AS cost_pending_count`,
+				status, status, status, status, status)).
 			Where("api_group_key = ?", ownerKey).
 			Group("model, substr(timestamp, 1, 10)").Order("day desc, total_tokens desc").Scan(&byModelDay).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "analysis unavailable"})
 			return
 		}
-		payload := coworkerFreshnessPayload(stateStore, staleAfter)
+		payload := coworkerFreshnessPayload(stateStore, staleAfter, coworkerSyncStatus(syncStatus))
 		payload["by_model"] = byModelDay
 		c.JSON(http.StatusOK, payload)
 	}

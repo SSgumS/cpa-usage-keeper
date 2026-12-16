@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"cpa-usage-keeper/internal/entities"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 )
@@ -18,20 +21,40 @@ import (
 // touch this path.
 // (ref: DL-002, DL-003)
 type Scheduler struct {
-	source    *SourceReader
-	db        *gorm.DB
-	state     *SyncStateStore
-	cost      CostCalculator
-	committer UsageEventsCommitter
+	sourceMu sync.Mutex
+	source   *SourceReader
+	opened   os.FileInfo
+	closed   bool
+	leases   map[*SourceReader]int
+	retired  map[*SourceReader]bool
+	// verifiedSource is the handle that last passed the continuity probe; a
+	// reopened or replaced source is a different pointer and is probed again.
+	verifiedSource *SourceReader
+
+	opener     SourceOpener
+	mainPath   string
+	db         *gorm.DB
+	state      *SyncStateStore
+	cost       CostCalculator
+	committer  UsageEventsCommitter
+	startupRan bool
 
 	interval       time.Duration
 	readOverlap    time.Duration
 	staleAfter     time.Duration
 	repairLookback time.Duration
 	pageSize       int
+	workDir        string
+	mainSQLitePath string
+	coworkerPath   string
 	warmupPricing  func(ctx context.Context) error
+	warmupTimeout  time.Duration
 
-	lastError string
+	statusMu sync.RWMutex
+	status   RuntimeStatus
+
+	lastErrorMu sync.Mutex
+	lastError   string
 }
 
 type SchedulerOptions struct {
@@ -44,37 +67,374 @@ type SchedulerOptions struct {
 	// events are priced from a real snapshot. Insertion-time cost is immutable,
 	// so backfill that ran without a snapshot would stay unpriced forever.
 	WarmupPricing func(ctx context.Context) error
+	// WorkDir is the service-private data root; staging lives below it.
+	WorkDir string
+	// MainSQLitePath and CoworkerSQLitePath are compared on every source open
+	// so copying a database into itself is rejected before any read.
+	MainSQLitePath     string
+	CoworkerSQLitePath string
+	// PricingWarmupTimeout bounds the single startup pricing attempt; zero
+	// uses the 120 second default.
+	PricingWarmupTimeout time.Duration
 }
 
 func NewScheduler(source *SourceReader, db *gorm.DB, cost CostCalculator, committer UsageEventsCommitter, options SchedulerOptions) *Scheduler {
+	scheduler := NewSchedulerWithOpener(nil, db, cost, committer, options)
+	scheduler.sourceMu.Lock()
+	scheduler.source = source
+	if source != nil && source.path != "" {
+		if scheduler.mainPath == "" {
+			scheduler.mainPath = source.path
+		}
+		if info, err := os.Stat(source.path); err == nil {
+			scheduler.opened = info
+		}
+	}
+	scheduler.sourceMu.Unlock()
+	return scheduler
+}
+
+// NewSchedulerWithOpener builds a scheduler that opens Main SQLite lazily and
+// retries every interval while the source is unavailable.
+func NewSchedulerWithOpener(opener SourceOpener, db *gorm.DB, cost CostCalculator, committer UsageEventsCommitter, options SchedulerOptions) *Scheduler {
 	if options.PageSize <= 0 {
 		options.PageSize = 500
 	}
+	if options.PricingWarmupTimeout <= 0 {
+		options.PricingWarmupTimeout = 120 * time.Second
+	}
 	return &Scheduler{
-		source: source, db: db, state: NewSyncStateStore(db),
+		opener: opener, db: db, state: NewSyncStateStore(db),
 		cost: cost, committer: committer,
 		interval: options.Interval, readOverlap: options.ReadOverlap,
 		staleAfter: options.StaleAfter, repairLookback: options.RepairLookback,
 		pageSize: options.PageSize, warmupPricing: options.WarmupPricing,
+		workDir: options.WorkDir, mainSQLitePath: options.MainSQLitePath,
+		coworkerPath: options.CoworkerSQLitePath, warmupTimeout: options.PricingWarmupTimeout,
+		mainPath: options.MainSQLitePath,
+		leases:   map[*SourceReader]int{}, retired: map[*SourceReader]bool{},
 	}
+}
+
+func (s *Scheduler) currentSource() *SourceReader {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.source
+}
+
+// acquireSource pins the current source for a read so Close/reopen cannot
+// close the handle underneath an in-flight operation.
+func (s *Scheduler) acquireSource() *SourceReader {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.closed || s.source == nil {
+		return nil
+	}
+	s.leases[s.source]++
+	return s.source
+}
+
+func (s *Scheduler) releaseSource(src *SourceReader) {
+	if s == nil || src == nil {
+		return
+	}
+	closeNow := false
+	s.sourceMu.Lock()
+	if s.leases[src] > 1 {
+		s.leases[src]--
+		s.sourceMu.Unlock()
+		return
+	}
+	delete(s.leases, src)
+	if s.retired[src] {
+		delete(s.retired, src)
+		closeNow = true
+	}
+	s.sourceMu.Unlock()
+	if closeNow {
+		_ = src.Close()
+	}
+}
+
+func (s *Scheduler) installSource(source *SourceReader) os.FileInfo {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.closed {
+		go func() { _ = source.Close() }()
+		return nil
+	}
+	s.source = source
+	s.opened = nil
+	if s.mainPath == "" && source != nil {
+		s.mainPath = source.path
+	}
+	if s.mainPath != "" {
+		if info, err := os.Stat(s.mainPath); err == nil {
+			s.opened = info
+		}
+	}
+	return s.opened
+}
+
+func (s *Scheduler) dropSource() {
+	var closeNow *SourceReader
+	s.sourceMu.Lock()
+	src := s.source
+	s.source = nil
+	s.opened = nil
+	if src != nil {
+		if s.leases[src] == 0 {
+			delete(s.leases, src)
+			closeNow = src
+		} else {
+			s.retired[src] = true
+		}
+	}
+	s.sourceMu.Unlock()
+	if closeNow != nil {
+		_ = closeNow.Close()
+	}
+}
+
+func (s *Scheduler) sourceIdentityMatches() bool {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.mainPath == "" {
+		return true
+	}
+	if s.opened == nil {
+		return false
+	}
+	info, err := os.Stat(s.mainPath)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(s.opened, info)
 }
 
 func (s *Scheduler) Close() error {
-	if s == nil || s.source == nil {
+	if s == nil {
 		return nil
 	}
-	source := s.source
+	var closeNow *SourceReader
+	s.sourceMu.Lock()
+	s.closed = true
+	src := s.source
 	s.source = nil
-	return source.Close()
+	s.opened = nil
+	if src != nil {
+		if s.leases[src] == 0 {
+			delete(s.leases, src)
+			closeNow = src
+		} else {
+			s.retired[src] = true
+		}
+	}
+	s.sourceMu.Unlock()
+	s.recordSourceAttempt(false, "", time.Now())
+	if closeNow == nil {
+		return nil
+	}
+	return closeNow.Close()
 }
 
-// Run executes startup reconcile, optional one-shot repair, then the steady
-// incremental loop until ctx cancellation.
+// Run opens the source lazily, runs the one-time startup sequence after the
+// first successful open, then keeps syncing until ctx cancellation. A missing
+// or broken Main database never terminates the process: the scheduler records
+// the unavailable status and retries every interval.
 func (s *Scheduler) Run(ctx context.Context) error {
-	if s.source == nil || s.db == nil {
+	if s.db == nil {
 		return fmt.Errorf("coworker sync scheduler is not configured")
 	}
+	s.markStarted(time.Now())
+	if err := CleanupAbandonedStaging(s.workDir); err != nil {
+		logrus.WithError(err).Warn("coworker staging cleanup failed")
+	}
+	s.sourceMu.Lock()
+	hasSource := s.source != nil || s.opener != nil
+	closed := s.closed
+	s.sourceMu.Unlock()
+	if !hasSource {
+		return fmt.Errorf("coworker sync scheduler is not configured")
+	}
+	if closed {
+		return ErrSourceUnavailable
+	}
 
+	for {
+		var roundErr error
+		roundErr = s.runRound(ctx)
+		if roundErr != nil {
+			if errors.Is(roundErr, ErrUnknownSourceSchema) {
+				// Schema drift fails closed: retain last complete data and keep retrying.
+				s.setLastError(roundErr)
+				s.setErrorClass(ErrorClassSourceSchema)
+				logrus.WithError(roundErr).Warn("coworker source schema rejected; fail closed")
+			} else if errors.Is(roundErr, ErrContinuityLost) {
+				// Stale cursors must not resume against a replaced source; local rows stay as-is.
+				s.setLastError(roundErr)
+				logrus.WithError(roundErr).Error("coworker sync halted: source continuity lost; restore the original source or investigate")
+			} else if errors.Is(roundErr, ErrSourceUnavailable) || classifySourceError(roundErr) == ErrorClassSourceIO || classifySourceError(roundErr) == ErrorClassSourceUnavailable {
+				s.setLastError(roundErr)
+				logrus.WithError(roundErr).Warn("coworker source unavailable; retrying next interval")
+			} else {
+				s.setLastError(roundErr)
+				if class := classifySourceError(roundErr); class != "" {
+					s.setErrorClass(class)
+				}
+				logrus.WithError(roundErr).Warn("coworker sync iteration failed")
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(s.interval):
+		}
+	}
+}
+
+// runRound ensures the source is open, performs the one-time startup sequence
+// if needed, then runs one incremental round.
+func (s *Scheduler) runRound(ctx context.Context) error {
+	if _, err := s.ensureSource(ctx); err != nil {
+		return err
+	}
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
+	if err := s.ensureSourceContinuity(ctx, src); err != nil {
+		s.handleRoundError(err, false)
+		return err
+	}
+	if !s.startupRan {
+		if err := s.runStartup(ctx, src); err != nil {
+			s.handleRoundError(err, true)
+			return err
+		}
+		s.startupRan = true
+	}
+	if err := s.syncOnceWithSource(ctx, src); err != nil {
+		s.handleRoundError(err, false)
+		return err
+	}
+	s.setLastError(nil)
+	s.markSyncSuccess()
+	return nil
+}
+
+func (s *Scheduler) handleRoundError(err error, startup bool) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, ErrUnknownSourceSchema) {
+		s.setErrorClass(ErrorClassSourceSchema)
+		return
+	}
+	if errors.Is(err, ErrContinuityLost) {
+		s.setErrorClass(ErrorClassContinuityLost)
+		return
+	}
+	if errors.Is(err, ErrSameFile) {
+		s.dropSource()
+		s.recordSourceAttempt(false, ErrorClassSameFile, time.Now())
+		return
+	}
+	if errors.Is(err, ErrStaging) {
+		s.setErrorClass(ErrorClassStaging)
+		return
+	}
+	class := classifySourceError(err)
+	if class == ErrorClassSourceIO || class == ErrorClassSourceUnavailable || errors.Is(err, ErrSourceUnavailable) {
+		s.dropSource()
+		if class == "" {
+			class = ErrorClassSourceUnavailable
+		}
+		s.recordSourceAttempt(false, class, time.Now())
+		return
+	}
+	if class == "" && !startup {
+		class = ErrorClassSync
+	}
+	if class != "" {
+		s.setErrorClass(class)
+	}
+}
+
+// ensureSource returns a usable open source, reopening after identity change
+// or IO failure. While even the identity check says the file changed, the old
+// handle is closed before a new open is attempted.
+func (s *Scheduler) ensureSource(ctx context.Context) (*SourceReader, error) {
+	if src := s.currentSource(); src != nil {
+		if same, err := sameFile(s.mainSQLitePath, s.coworkerPath); err != nil || same {
+			s.dropSource()
+			s.setLastError(ErrSameFile)
+			s.recordSourceAttempt(false, ErrorClassSameFile, time.Now())
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrSameFile, err)
+			}
+			return nil, ErrSameFile
+		}
+		if s.sourceIdentityMatches() {
+			s.recordSourceAttempt(true, "", time.Now())
+			return src, nil
+		}
+		s.dropSource()
+		s.recordSourceAttempt(false, ErrorClassSourceIO, time.Now())
+	}
+	s.sourceMu.Lock()
+	opener := s.opener
+	closed := s.closed
+	s.sourceMu.Unlock()
+	if closed {
+		return nil, ErrSourceUnavailable
+	}
+	if opener == nil {
+		s.recordSourceAttempt(false, ErrorClassSourceUnavailable, time.Now())
+		return nil, ErrSourceUnavailable
+	}
+	attemptAt := time.Now()
+	if same, err := sameFile(s.mainSQLitePath, s.coworkerPath); err != nil {
+		s.recordSourceAttempt(false, ErrorClassSameFile, attemptAt)
+		return nil, fmt.Errorf("%w: %v", ErrSameFile, err)
+	} else if same {
+		s.setLastError(ErrSameFile)
+		s.recordSourceAttempt(false, ErrorClassSameFile, attemptAt)
+		return nil, ErrSameFile
+	}
+	src, err := opener(ctx)
+	if err != nil {
+		class := classifySourceError(err)
+		if class == "" {
+			class = ErrorClassSourceUnavailable
+		}
+		s.setLastError(err)
+		s.recordSourceAttempt(false, class, attemptAt)
+		return nil, err
+	}
+	if same, err := sameFile(s.mainSQLitePath, s.coworkerPath); err != nil || same {
+		_ = src.Close()
+		s.setLastError(ErrSameFile)
+		s.recordSourceAttempt(false, ErrorClassSameFile, attemptAt)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrSameFile, err)
+		}
+		return nil, ErrSameFile
+	}
+	s.installSource(src)
+	s.setLastError(nil)
+	s.recordSourceAttempt(true, "", attemptAt)
+	return src, nil
+}
+
+// runStartup runs reconcile, bounded pricing warmup, initial backfill and
+// one-shot repair once after the first successful source open. Pricing
+// failure is logged but never blocks data transfer.
+func (s *Scheduler) runStartup(ctx context.Context, _ *SourceReader) error {
 	needsReconcile, err := s.state.NeedsReconcile()
 	if err != nil {
 		return fmt.Errorf("check reconcile state: %w", err)
@@ -83,85 +443,153 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// 任何会插入新行的启动路径（reconcile 与首次回填）都必须先有完整计价快照：
-	// 插入时计价不可变，无快照插入会把行永久标成 cost_available=false。
-	// steady-state 轮次不受此门禁限制——运行期快照过期由 cost engine 诚实降级。
-	// 瞬时失败必须重试而不是退出调度器：credit-manager 恢复后无人重启进程，
-	// 一次性失败会把 sync 永久停在启动前。
 	if (needsReconcile || needsBackfill) && s.warmupPricing != nil {
-		if err := warmUpPricingWithRetry(ctx, s.warmupPricing); err != nil {
-			return fmt.Errorf("warm up pricing before startup data transfer: %w", err)
+		if err := s.runPricingWarmup(ctx); err != nil {
+			s.setErrorClass(ErrorClassPricing)
+			logrus.WithError(err).Warn("coworker pricing warmup failed; continuing startup data transfer")
 		}
 	}
-
-	// Schema or adapter drift forces reconcile first: incremental cursors are
-	// meaningless across a schema generation boundary.
 	if needsReconcile {
 		if err := s.reconcileAffectedTables(ctx); err != nil {
 			return fmt.Errorf("startup reconcile: %w", err)
 		}
 	}
-
 	if needsBackfill {
 		if err := s.initialBackfill(ctx); err != nil {
 			return fmt.Errorf("initial backfill: %w", err)
 		}
 	}
-
-	// Repair is a one-shot interval refresh: paged upsert of exactly that
-	// window — never a full wipe, never repricing history.
 	if s.repairLookback > 0 {
 		if err := s.repairLookbackInterval(ctx, s.repairLookback); err != nil {
 			logrus.WithError(err).Error("coworker sync repair window failed; continuing incremental")
-		}
-	}
-
-	ticker := time.NewTicker(s.interval)
-	defer ticker.Stop()
-	for {
-		if err := s.syncOnce(ctx); err != nil {
-			// Unknown schema fails closed: retain last complete data, surface
-			// staleness through last_success_at, and keep retrying.
-			s.lastError = err.Error()
-			logrus.WithError(err).Warn("coworker sync iteration failed")
-			if errors.Is(err, ErrUnknownSourceSchema) {
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-time.After(s.interval):
-					continue
-				}
+			if s.isSourceIOError(err) || errors.Is(err, ErrSourceUnavailable) {
+				return err
 			}
-		} else {
-			s.lastError = ""
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
 		}
 	}
+	return nil
+}
+
+// runPricingWarmup performs one bounded pricing attempt. The timeout caps the
+// attempt at 120s by default; failure returns promptly on an outage instead of
+// blocking startup behind a retry loop.
+func (s *Scheduler) runPricingWarmup(ctx context.Context) error {
+	timeout := s.warmupTimeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	warmupCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.warmupPricing(warmupCtx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-warmupCtx.Done():
+		return warmupCtx.Err()
+	}
+}
+
+func (s *Scheduler) isSourceIOError(err error) bool {
+	return classifySourceError(err) == ErrorClassSourceIO
+}
+
+func classifySourceError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrSameFile) {
+		return ErrorClassSameFile
+	}
+	if errors.Is(err, ErrUnknownSourceSchema) {
+		return ErrorClassSourceSchema
+	}
+	if errors.Is(err, ErrStaging) {
+		return ErrorClassStaging
+	}
+	if errors.Is(err, ErrSourceUnavailable) {
+		return ErrorClassSourceUnavailable
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrClosed) {
+		return ErrorClassSourceUnavailable
+	}
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code {
+		case sqlite3.ErrCantOpen, sqlite3.ErrPerm:
+			return ErrorClassSourceUnavailable
+		case sqlite3.ErrIoErr, sqlite3.ErrReadonly, sqlite3.ErrNotADB, sqlite3.ErrCorrupt, sqlite3.ErrFull:
+			return ErrorClassSourceIO
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"unable to open database", "no such file", "permission denied"} {
+		if strings.Contains(msg, needle) {
+			return ErrorClassSourceUnavailable
+		}
+	}
+	for _, needle := range []string{"disk i/o error", "readonly database", "database is locked"} {
+		if strings.Contains(msg, needle) {
+			return ErrorClassSourceIO
+		}
+	}
+	return ""
+}
+
+func (s *Scheduler) setLastError(err error) {
+	s.lastErrorMu.Lock()
+	defer s.lastErrorMu.Unlock()
+	if err == nil {
+		s.lastError = ""
+		return
+	}
+	s.lastError = err.Error()
 }
 
 // syncOnce performs one incremental round across both event tables plus the
 // full small-table identity refresh.
 func (s *Scheduler) syncOnce(ctx context.Context) error {
-	if err := s.source.ValidateSourceSchema(ctx); err != nil {
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
+	if err := s.ensureSourceContinuity(ctx, src); err != nil {
+		return err
+	}
+	return s.syncOnceWithSource(ctx, src)
+}
+
+func (s *Scheduler) syncOnceWithSource(ctx context.Context, src *SourceReader) error {
+	if err := src.ValidateSourceSchema(ctx); err != nil {
+		return err
+	}
+	hasArchive, err := src.HasArchive(ctx)
+	if err != nil {
 		return err
 	}
 	tables := []string{"usage_events"}
-	if s.source.HasArchive(ctx) {
+	if hasArchive {
 		tables = append(tables, "usage_events_archive")
 	}
 	for _, table := range tables {
-		if err := s.syncTable(ctx, table); err != nil {
+		if err := s.syncTableWithSource(ctx, src, table); err != nil {
 			return err
 		}
 	}
-	return s.refreshIdentities(ctx)
+	return s.refreshIdentitiesWithSource(ctx, src)
 }
 
 func (s *Scheduler) syncTable(ctx context.Context, table string) error {
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
+	return s.syncTableWithSource(ctx, src, table)
+}
+
+func (s *Scheduler) syncTableWithSource(ctx context.Context, src *SourceReader, table string) error {
 	cursor, found, err := s.state.Cursor(table)
 	if err != nil {
 		return err
@@ -180,11 +608,11 @@ func (s *Scheduler) syncTable(ctx context.Context, table string) error {
 	//   2) 时间重放：只覆盖重放窗口，按 (timestamp,id) 翻页，负责补齐晚到但 id
 	//      较小的行与地址移动行；它是冗余回放，不是唯一保险。
 	// 结果按 canonical source_event_id 去重收敛，写列冲突语义不变。
-	maxSeenID, err := s.syncLaneByID(ctx, table, roundFloor)
+	maxSeenID, err := s.syncLaneByIDWithSource(ctx, src, table, roundFloor)
 	if err != nil {
 		return err
 	}
-	if err := s.replayLaneWindow(ctx, table, time.Now().Add(-s.readOverlap), roundFloor, maxSeenID); err != nil {
+	if err := s.replayLaneWindowWithSource(ctx, src, table, time.Now().Add(-s.readOverlap), roundFloor, maxSeenID); err != nil {
 		return err
 	}
 
@@ -198,10 +626,10 @@ func (s *Scheduler) syncTable(ctx context.Context, table string) error {
 
 // syncLaneByID drains the lossless id-ordered backstop for one lane and returns
 // the highest source id observed.
-func (s *Scheduler) syncLaneByID(ctx context.Context, table string, afterID int64) (int64, error) {
+func (s *Scheduler) syncLaneByIDWithSource(ctx context.Context, src *SourceReader, table string, afterID int64) (int64, error) {
 	maxSeenID := afterID
 	for {
-		batch, err := s.source.ReadEventsByIDAfter(ctx, table, afterID, s.pageSize)
+		batch, err := src.ReadEventsByIDAfter(ctx, table, afterID, s.pageSize)
 		if err != nil {
 			return 0, err
 		}
@@ -229,11 +657,11 @@ func (s *Scheduler) syncLaneByID(ctx context.Context, table string, afterID int6
 // keyset passes the round's high-water mark, then stops: rows above that mark
 // arrived during this round and belong to the next id scan. The redundant
 // re-read is what makes late arrivals visible without ever advancing the floor.
-func (s *Scheduler) replayLaneWindow(ctx context.Context, table string, since time.Time, roundFloor, highWaterID int64) error {
+func (s *Scheduler) replayLaneWindowWithSource(ctx context.Context, src *SourceReader, table string, since time.Time, roundFloor, highWaterID int64) error {
 	var keysetTimestamp string
 	var keysetID int64
 	for {
-		batch, err := s.source.ReadEventsAfter(ctx, table, math.MaxInt64, since, keysetTimestamp, keysetID, s.pageSize)
+		batch, err := src.ReadEventsAfter(ctx, table, math.MaxInt64, since, keysetTimestamp, keysetID, s.pageSize)
 		if err != nil {
 			return err
 		}
@@ -285,7 +713,16 @@ func (s *Scheduler) upsertBatch(ctx context.Context, table string, batch []Sourc
 // refreshIdentities replaces the small identity mapping completely each run;
 // incremental identity sync would let deletions and renames linger forever.
 func (s *Scheduler) refreshIdentities(ctx context.Context) error {
-	identities, err := s.source.ReadAllIdentities(ctx)
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
+	return s.refreshIdentitiesWithSource(ctx, src)
+}
+
+func (s *Scheduler) refreshIdentitiesWithSource(ctx context.Context, src *SourceReader) error {
+	identities, err := src.ReadAllIdentities(ctx)
 	if err != nil {
 		return err
 	}
@@ -324,7 +761,12 @@ func (s *Scheduler) isInitialBackfillNeeded() (bool, error) {
 // Commits are paced by the page size, so backfill reaches the aggregation
 // runner in bounded batches instead of one burst.
 func (s *Scheduler) initialBackfill(ctx context.Context) error {
-	snapshot, err := NewBackupSnapshot(ctx, s.source)
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
+	snapshot, err := NewBackupSnapshot(ctx, src, s.workDir)
 	if err != nil {
 		return err
 	}
@@ -335,8 +777,12 @@ func (s *Scheduler) initialBackfill(ctx context.Context) error {
 	}
 	defer staged.Close()
 
+	stagedHasArchive, err := staged.HasArchive(ctx)
+	if err != nil {
+		return err
+	}
 	for _, table := range []string{"usage_events", "usage_events_archive"} {
-		if table == "usage_events_archive" && !staged.HasArchive(ctx) {
+		if table == "usage_events_archive" && !stagedHasArchive {
 			continue
 		}
 		if err := s.backfillTable(ctx, staged, table); err != nil {
@@ -404,7 +850,12 @@ func (s *Scheduler) backfillTable(ctx context.Context, staged *SourceReader, tab
 // reconcileAffectedTables replaces affected tables transactionally from a
 // fresh snapshot, then incremental sync resumes from the cursor.
 func (s *Scheduler) reconcileAffectedTables(ctx context.Context) error {
-	snapshot, err := NewBackupSnapshot(ctx, s.source)
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
+	snapshot, err := NewBackupSnapshot(ctx, src, s.workDir)
 	if err != nil {
 		return err
 	}
@@ -414,8 +865,12 @@ func (s *Scheduler) reconcileAffectedTables(ctx context.Context) error {
 		return err
 	}
 	defer staged.Close()
+	hasArchive, err := staged.HasArchive(ctx)
+	if err != nil {
+		return err
+	}
 	tables := []string{"usage_events"}
-	if staged.HasArchive(ctx) {
+	if hasArchive {
 		tables = append(tables, "usage_events_archive")
 	}
 	// 幻影判定必须以两条 lane 的并集为准：source_event_id 身份跨 lane 全局唯一，
@@ -582,17 +1037,26 @@ func (s *Scheduler) notifyReplacedTables(ctx context.Context, tables []string) e
 // The window is unbounded by design, so reads page with the same keyset
 // contract as incremental sync instead of one capped query.
 func (s *Scheduler) repairInterval(ctx context.Context, lookback time.Duration) error {
+	src := s.acquireSource()
+	if src == nil {
+		return ErrSourceUnavailable
+	}
+	defer s.releaseSource(src)
 	if completed, err := s.repairCompleted(lookback); err != nil {
 		return fmt.Errorf("check repair marker: %w", err)
 	} else if completed {
 		return nil
 	}
 	since := time.Now().Add(-lookback)
+	hasArchive, err := src.HasArchive(ctx)
+	if err != nil {
+		return fmt.Errorf("probe archive table: %w", err)
+	}
 	for _, table := range []string{"usage_events", "usage_events_archive"} {
-		if table == "usage_events_archive" && !s.source.HasArchive(ctx) {
+		if table == "usage_events_archive" && !hasArchive {
 			continue
 		}
-		if err := s.repairTable(ctx, table, since); err != nil {
+		if err := s.repairTableWithSource(ctx, src, table, since); err != nil {
 			return fmt.Errorf("repair %s interval: %w", table, err)
 		}
 	}
@@ -604,14 +1068,14 @@ func (s *Scheduler) repairInterval(ctx context.Context, lookback time.Duration) 
 // present in the source (upsert already rewrites every source-mutable column),
 // while reinsertion would rewrite immutable insertion-time pricing. Rows the
 // source no longer holds are phantoms only a full reconcile may remove.
-func (s *Scheduler) repairTable(ctx context.Context, table string, since time.Time) error {
+func (s *Scheduler) repairTableWithSource(ctx context.Context, src *SourceReader, table string, since time.Time) error {
 	// afterID 固定为 MaxInt64，让 id 子句永不命中：修复窗口只按时间戳重读
 	// 选定区间。用 0 会让 id > 0 吸进整张表，区间替换就退化成全表重写。
 	var keysetTimestamp string
 	var keysetID int64
 	total := 0
 	for {
-		batch, err := s.source.ReadEventsAfter(ctx, table, math.MaxInt64, since, keysetTimestamp, keysetID, s.pageSize)
+		batch, err := src.ReadEventsAfter(ctx, table, math.MaxInt64, since, keysetTimestamp, keysetID, s.pageSize)
 		if err != nil {
 			return err
 		}
@@ -676,30 +1140,27 @@ func (s *Scheduler) markRepairCompleted(lookback time.Duration) error {
 		repairStateTable, now, AdapterVersion, int64(lookback), now).Error
 }
 
-
-// warmUpPricingWithRetry keeps retrying a transient warmup failure with capped
-// backoff until it succeeds or the context ends. A credit-manager restart or
-// deploy-order inversion must never permanently kill the sync scheduler.
-func warmUpPricingWithRetry(ctx context.Context, warmup func(context.Context) error) error {
-	delay := time.Second
-	for {
-		err := warmup(ctx)
-		if err == nil {
-			return nil
-		}
-		logrus.WithError(err).Warn("coworker pricing warmup failed; retrying")
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(delay):
-		}
-		if delay < 30*time.Second {
-			delay *= 2
-		}
+// DistinctProviderModels exposes Main distinct provider/model pairs for the
+// pricing union; a closed or unavailable source returns ErrSourceUnavailable.
+func (s *Scheduler) DistinctProviderModels(ctx context.Context) ([]ProviderModelPair, error) {
+	src := s.acquireSource()
+	if src == nil {
+		return nil, ErrSourceUnavailable
 	}
+	defer s.releaseSource(src)
+	pairs, err := src.ReadDistinctProviderModels(ctx, 0)
+	if err != nil {
+		if class := classifySourceError(err); class == ErrorClassSourceIO {
+			return nil, fmt.Errorf("%w: %v", ErrSourceUnavailable, err)
+		}
+		return nil, err
+	}
+	return pairs, nil
 }
 
 // LastError surfaces the most recent sync failure for status APIs.
 func (s *Scheduler) LastError() string {
+	s.lastErrorMu.Lock()
+	defer s.lastErrorMu.Unlock()
 	return s.lastError
 }

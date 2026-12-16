@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/auth"
+	"cpa-usage-keeper/internal/coworkerauth"
 	"cpa-usage-keeper/internal/coworkersync"
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/logging"
@@ -61,6 +62,11 @@ type CoworkerProviders struct {
 	SyncState      *coworkersync.SyncStateStore
 	SyncStaleAfter time.Duration
 	Upstream       *coworkerupstream.Client
+	// SyncStatus 返回调度器运行状态；缺席时 API 报告 source_available=false
+	// 与尚未尝试同步，UI 显示等待首次同步。
+	SyncStatus func() CoworkerSyncStatus
+	// Authority 是离线会话权威；缺席时保持在线校验路径。
+	Authority *coworkerauth.Authority
 	// RevalidateInterval 是 coworker 会话最长重新验证间隔，默认 60 秒。
 	RevalidateInterval  time.Duration
 	AccountsCache       *ConnectedAccountsCache
@@ -225,14 +231,22 @@ func NewRouter(
 		// 连接的账户缓存缺省按 SyncStaleAfter 构建，构造方无需感知内部缓存。
 		coworkerProviders := optionalProviders[0].Coworker
 		authHandler.setCoworkerAuth(coworkerProviders.Upstream, coworkerProviders.RevalidateInterval)
+		if coworkerProviders.Authority != nil {
+			authHandler.setCoworkerAuthority(coworkerProviders.Authority)
+		}
 		if coworkerProviders.AccountsCache == nil {
 			coworkerProviders.AccountsCache = NewConnectedAccountsCache(coworkerProviders.SyncStaleAfter)
 		}
 		coworkerProtected := apiV1.Group("/coworker")
 		coworkerProtected.Use(authHandler.coworkerMiddleware())
 		coworkerProtected.Use(coworkerRoleRequiredMiddleware())
-		registerCoworkerUsageRoutes(coworkerProtected, optionalProviders[0].Coworker.DB, optionalProviders[0].Coworker.SyncState, optionalProviders[0].Coworker.SyncStaleAfter)
-		registerCoworkerQuotaRoutes(coworkerProtected, optionalProviders[0].Coworker)
+		registerCoworkerUsageRoutes(coworkerProtected, coworkerProviders.DB, coworkerProviders.SyncState, coworkerProviders.SyncStaleAfter, func() CoworkerSyncStatus {
+			if coworkerProviders.SyncStatus == nil {
+				return CoworkerSyncStatus{}
+			}
+			return coworkerProviders.SyncStatus()
+		})
+		registerCoworkerQuotaRoutes(coworkerProtected, coworkerProviders)
 	}
 
 	registerStaticRoutes(router, appGroup, staticFS, authConfig.FrameAncestorOrigins, basePath, nil)

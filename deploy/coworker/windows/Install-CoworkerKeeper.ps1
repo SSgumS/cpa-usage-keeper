@@ -43,10 +43,19 @@
     CPA management key (the `secret-key` under `management` in CPA's
     config.yaml; `remote-management` is the legacy path CPA still accepts).
     Credit Manager is a CPA plugin and adds no auth of its own, so the same key
-    serves both. Written only into the ACL-protected env file.
+    serves both. Written only into the ACL-protected env file. A SecureString;
+    when omitted the script prompts with hidden input, so the key never
+    appears on the command line, in history or in logs.
 
 .PARAMETER LoginPassword
-    Coworker admin login password.
+    Coworker admin login password. A SecureString; prompted with hidden input
+    when omitted.
+
+.PARAMETER ApproveIncumbentDirectoryRead
+    Approves the inherited Read ACE on the incumbent database directory. SQLite
+    recreates app.db-wal/-shm, so per-file grants cannot last; the directory
+    grant exposes every file in it to the service identity. Without this
+    switch the install lists the directory's direct files and stops.
 
 .PARAMETER PricingModel
     A model name from your Credit Manager pricing list, used by the pre-install
@@ -55,7 +64,8 @@
 .EXAMPLE
     .\Install-CoworkerKeeper.ps1 `
         -MainSqlitePath 'C:\Users\saeids\.cpa-usage-keeper\app.db' `
-        -ManagementKey '<cpa-management-key>' -LoginPassword '<password>'
+        -ApproveIncumbentDirectoryRead
+    # Prompts for the management key and login password with hidden input.
 #>
 [CmdletBinding()]
 param(
@@ -65,8 +75,9 @@ param(
     [string] $ParserPath,
     [string] $ParserSha256,
     [string] $MainSqlitePath,
-    [Parameter(Mandatory)] [string] $ManagementKey,
-    [Parameter(Mandatory)] [string] $LoginPassword,
+    [securestring] $ManagementKey,
+    [securestring] $LoginPassword,
+    [switch] $ApproveIncumbentDirectoryRead,
     [string] $CreditManagerBaseUrl = 'http://127.0.0.1:8317',
     [string] $PricingModel = 'low'
 )
@@ -76,6 +87,23 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+
+$promptedManagementKey = -not $PSBoundParameters.ContainsKey('ManagementKey')
+$promptedLoginPassword = -not $PSBoundParameters.ContainsKey('LoginPassword')
+if ($promptedManagementKey) {
+    $ManagementKey = Read-Host 'CPA management key' -AsSecureString
+}
+if ($promptedLoginPassword) {
+    $LoginPassword = Read-Host 'Coworker admin login password' -AsSecureString
+}
+if (-not $ManagementKey -or $ManagementKey.Length -eq 0) {
+    throw 'ManagementKey is required.'
+}
+if (-not $LoginPassword -or $LoginPassword.Length -eq 0) {
+    throw 'LoginPassword is required.'
+}
+$managementKeyPlain = [System.Net.NetworkCredential]::new('', $ManagementKey).Password
+$loginPasswordPlain = [System.Net.NetworkCredential]::new('', $LoginPassword).Password
 
 if (-not $MainSqlitePath) {
     $MainSqlitePath = 'C:\Users\saeids\.cpa-usage-keeper\app.db'
@@ -162,13 +190,13 @@ if (Test-Path -LiteralPath $canonSelf -PathType Leaf) {
 # The keeper trims LOGIN_PASSWORD and treats the result as required: a
 # whitespace-only password passes this script but kills the service on boot,
 # after every mutation. Validate the EFFECTIVE value now.
-if (-not $LoginPassword -or $LoginPassword.Trim().Length -eq 0) {
+if (-not $loginPasswordPlain -or $loginPasswordPlain.Trim().Length -eq 0) {
     throw 'LoginPassword is blank or whitespace-only — the keeper trims it and refuses an empty admin password. Supply a real password.'
 }
 # The pinned keeper also rejects the public example password — and it TRIMS
 # the value before comparing (internal/config/config.go), so a space-padded
 # spelling of the placeholder is equally invalid. Compare the same way.
-if ($LoginPassword.Trim() -ceq 'replace-with-your-login-password') {
+if ($loginPasswordPlain.Trim() -ceq 'replace-with-your-login-password') {
     throw 'LoginPassword is the public example value "replace-with-your-login-password" — the keeper trims and rejects it on boot. Supply a real password.'
 }
 
@@ -184,26 +212,86 @@ $incumbentEntries = Read-DotenvEntries -EnvFilePath $incumbentEnvPath -ParserPat
 Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $incumbentEntries }) -Source $incumbentEnvPath
 
 $foreignListener = Get-NetTCPConnection -LocalPort $script:CoworkerPort -State Listen -ErrorAction SilentlyContinue
+$portInUse = [bool]$foreignListener
 if ($foreignListener) {
     $ownerPid = $foreignListener[0].OwningProcess
     $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-    throw "Port $($script:CoworkerPort) is already in use by PID $ownerPid ($($ownerProc.ProcessName)). Free the port or change CoworkerPort in CoworkerKeeper.Common.ps1 before installing."
+    Write-Host "  port $($script:CoworkerPort) is already in use by PID $ownerPid ($($ownerProc.ProcessName))" -ForegroundColor DarkYellow
 }
+
+Write-Step 'Checking destination paths, profile, port and free space before touching anything'
+$incumbentWorkDir = ''
+$incumbentAppPort = ''
+foreach ($key in $incumbentEntries.Keys) {
+    if ($key -ieq 'WORK_DIR') { $incumbentWorkDir = [string]$incumbentEntries[$key] }
+    elseif ($key -ieq 'APP_PORT') { $incumbentAppPort = [string]$incumbentEntries[$key] }
+}
+$profileList = @()
+$profileListRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+try {
+    if (Test-Path -LiteralPath $profileListRoot) {
+        $profileList = @(Get-ChildItem -LiteralPath $profileListRoot -ErrorAction Stop | ForEach-Object {
+            $item = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+            if ($item -and $item.ProfileImagePath) { [string]$item.ProfileImagePath }
+        })
+    }
+}
+catch {
+    throw "Could not read Windows ProfileList: $($_.Exception.Message). Refusing to create any directories."
+}
+$profileParent = Split-Path -Path $script:CoworkerConfigRoot -Parent
+$profileParentExists = ($profileParent -and (Test-Path -LiteralPath $profileParent -PathType Container))
+$requiredFree = [long](Get-Item -LiteralPath $MainSqlitePath -ErrorAction Stop).Length
+foreach ($sidecar in @('-wal', '-shm')) {
+    $sidecarPath = "$MainSqlitePath$sidecar"
+    if (Test-Path -LiteralPath $sidecarPath -PathType Leaf) {
+        $requiredFree += [long](Get-Item -LiteralPath $sidecarPath -ErrorAction Stop).Length
+    }
+}
+$freeBytes = Get-CoworkerAvailableFreeBytes -Path $script:CoworkerConfigRoot
+if ($null -eq $freeBytes) {
+    throw "Could not determine available free space for $($script:CoworkerConfigRoot). Refusing to create any directories."
+}
+$destination = Test-CoworkerDestination -AppRoot $script:CoworkerAppRoot -ConfigRoot $script:CoworkerConfigRoot `
+    -MainSqlitePath $MainSqlitePath -IncumbentAppRoot $script:IncumbentAppRoot -IncumbentWorkDir $incumbentWorkDir `
+    -IncumbentAppPort $incumbentAppPort -CoworkerPort $script:CoworkerPort -ProfileList $profileList `
+    -ProfileParentExists $profileParentExists -PortInUse $portInUse -FreeBytes $freeBytes -RequiredBytes $requiredFree
+if (-not $destination.Ok) {
+    $details = (@($destination.Failures) | ForEach-Object { "  - $_" }) -join "`n"
+    throw "Destination preflight failed; no directories were created:`n$details"
+}
+# A surviving ledger from an earlier install is appended to, never replaced;
+# an unreadable one must stop the install before any grant is made.
+Read-CoworkerAclLedger | Out-Null
+
+# Directory Read is wider than the three SQLite files, but -wal/-shm are
+# recreated by SQLite and per-file ACEs die with them. The broader grant needs
+# informed approval: list the direct file names (never contents) and stop
+# here, before any mutation, unless the operator approved it.
+$incumbentDbDirForApproval = Split-Path -LiteralPath $MainSqlitePath
+$directFiles = @(Get-ChildItem -LiteralPath $incumbentDbDirForApproval -File -Force -ErrorAction Stop | Select-Object -ExpandProperty Name)
+$listedFiles = if ($directFiles.Count -gt 0) { $directFiles -join ', ' } else { '(no direct files)' }
+Write-Host "  incumbent database directory $incumbentDbDirForApproval holds: $listedFiles" -ForegroundColor DarkYellow
+if (-not $ApproveIncumbentDirectoryRead) {
+    throw "The coworker needs inherited Read on $incumbentDbDirForApproval, which exposes every file listed above to $($script:CoworkerServiceIdentity). Nothing was changed. Re-run with -ApproveIncumbentDirectoryRead to approve this broader grant."
+}
+
+Write-Step 'Checking for foreign firewall exposure'
+Assert-CoworkerNoForeignExposure
 
 Write-Step 'Checking effective pricing before installation'
 if (-not $PricingModel) {
     $PricingModel = Read-Host 'A model name from your Credit Manager pricing list'
 }
-$pricingKey = ConvertTo-SecureString -String $ManagementKey -AsPlainText -Force
 try {
     & (Join-Path $PSScriptRoot 'Test-CreditManagerPricingGate.ps1') `
-        -Model $PricingModel -BaseUrl $CreditManagerBaseUrl -ManagementKey $pricingKey
+        -Model $PricingModel -BaseUrl $CreditManagerBaseUrl -ManagementKey $ManagementKey
     if ($LASTEXITCODE -ne 0) {
         throw "Pricing pre-flight failed with exit code $LASTEXITCODE. No installation changes were made."
     }
 }
 finally {
-    $pricingKey.Dispose()
+    if ($promptedManagementKey -and $ManagementKey) { $ManagementKey.Dispose() }
 }
 
 Write-Step 'Resolving and verifying keeper package'
@@ -253,6 +341,8 @@ try {
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         throw "Binary --version output '$versionOutput' does not match the pinned $($script:KeeperVersion)"
     }
+    # TEMP is user-writable: the publish step re-proves these exact bytes.
+    $stagedExeSha256 = (Get-FileHash -LiteralPath $extractedExe.FullName -Algorithm SHA256).Hash
 }
 catch {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -273,9 +363,9 @@ $overrides = [ordered]@{
     'WORK_DIR'                        = ($script:CoworkerConfigRoot -replace '\\', '/')
     'TLS_ENABLED'                     = 'false'
     'AUTH_ENABLED'                    = 'true'
-    'LOGIN_PASSWORD'                  = $LoginPassword
+    'LOGIN_PASSWORD'                  = $loginPasswordPlain
     'CPA_BASE_URL'                    = $CreditManagerBaseUrl
-    'CPA_MANAGEMENT_KEY'              = $ManagementKey
+    'CPA_MANAGEMENT_KEY'              = $managementKeyPlain
     'CPA_REQUEST_LOG_ACCESS_ENABLED'  = 'false'
 }
 $coworkerOnly = [ordered]@{
@@ -287,7 +377,7 @@ $coworkerOnly = [ordered]@{
     'SYNC_STALE_AFTER'                = '15m'
     'SYNC_REPAIR_LOOKBACK'            = ''
     'CREDIT_MANAGER_BASE_URL'         = $CreditManagerBaseUrl
-    'CREDIT_MANAGER_ADMIN_KEY'        = $ManagementKey
+    'CREDIT_MANAGER_ADMIN_KEY'        = $managementKeyPlain
     'PRICING_STALE_AFTER'             = '180s'
     'COWORKER_REVALIDATE_INTERVAL'    = '60s'
     'CONNECTED_ACCOUNTS_PAGE_SIZE'    = '24'
@@ -352,11 +442,11 @@ try {
         $script:CoworkerAppRoot,
         $script:CoworkerConfigRoot,
         (Join-Path $script:CoworkerConfigRoot 'logs'),
-        (Join-Path $script:CoworkerConfigRoot 'backups'),
-        (Join-Path $script:CoworkerAppRoot 'versions')
+        (Join-Path $script:CoworkerConfigRoot 'backups')
     )) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }
+    New-CoworkerProtectedDirectory -Path (Join-Path $script:CoworkerAppRoot 'versions') | Out-Null
 
     Write-Step 'Creating service entry stopped so the virtual account becomes resolvable'
     # Ordering constraint that shapes this whole script: NT SERVICE\<name> only
@@ -446,7 +536,15 @@ try {
 
     Write-Step 'Installing the verified binary'
     $targetExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
-    & $writePayload $targetExe { Copy-Item -LiteralPath $extractedExe.FullName -Destination $targetExe -Force -ErrorAction Stop }
+    # Re-prove the staged bytes at the moment of publish: the phase-0 check is
+    # not enough when the staging folder is writable by the operator's account.
+    if ((Get-FileHash -LiteralPath $extractedExe.FullName -Algorithm SHA256).Hash -cne $stagedExeSha256) {
+        throw 'Staged keeper binary changed after verification — refusing to publish it.'
+    }
+    & $writePayload $targetExe {
+        Copy-Item -LiteralPath $extractedExe.FullName -Destination $targetExe -Force -ErrorAction Stop
+        Test-FileHash -Path $targetExe -ExpectedSha256 $stagedExeSha256 -Label 'published keeper binary'
+    }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Step 'Writing the pre-rendered coworker env'
@@ -457,70 +555,33 @@ try {
     Write-Step 'Granting read access to the incumbent database directory'
     # SQLite deletes -wal/-shm on clean close and recreates them on next open;
     # per-file ACEs die with the file. The grant therefore lands on the parent
-    # directory as an inherited read-only ACE — additive, never a write, never
-    # touching existing entries.
+    # directory as an inherited read-only ACE. Grant-CoworkerDirectoryAccess is a
+    # no-op when the directory already covers the service identity, and otherwise
+    # writes its ledger intent before the DACL changes.
     # LiteralPath alone already returns the parent; -Parent is not valid in
     # the LiteralPath parameter set (throws ParameterBindingException on pwsh 7).
     $incumbentDbDir = Split-Path -LiteralPath $MainSqlitePath
-    # Provenance-driven grant, not blind add-and-snapshot. Two rules:
-    #   RETRY: if a suitable inheritable read grant for the service identity
-    #     already exists, this is a no-op — .NET ACE merging would otherwise
-    #     create nothing distinguishable, and an undo that can't tell merged
-    #     from added is exactly the irreversibility the architect flagged.
-    #   UNDO: only an ACE this attempt verifiably added is ever removed, by
-    #     exact identity+mask+inheritance match — never a whole-DACL replay,
-    #     which would clobber intervening administrator edits.
     $serviceSid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    $dirAcl = Get-Acl -LiteralPath $incumbentDbDir
-    # Bitwise, not "-band nonzero": an ACE granting only a fragment of Read
-    # (e.g. attributes but not data) must NOT count as a suitable grant, or
-    # the retry would skip adding the one ACE the service actually needs.
-    $readMask = [int][System.Security.AccessControl.FileSystemRights]::Read
-    $alreadyGranted = $false
-    # Any same-SID Allow ACE on this dir that is NOT a full-Read grant is a
-    # merge hazard: .NET's AddAccessRule OR-s the masks of same-SID same-flags
-    # Allow ACEs, so adding Read would mutate the EXISTING ACE into the exact
-    # shape our undo deletes. Record its original mask so undo can put it back.
-    $mergeHazardAce = $null
-    foreach ($ace in $dirAcl.Access) {
-        if ($ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $serviceSid) { continue }
-        if ($ace.AccessControlType -ne 'Allow') { continue }
-        if (([int]$ace.FileSystemRights -band $readMask) -eq $readMask -and
-            ($ace.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)) {
-            $alreadyGranted = $true
-            break
-        }
-        # Same SID + same inheritance flags as the ACE we would add = mergeable.
-        if ($ace.InheritanceFlags -eq [System.Security.AccessControl.InheritanceFlags]::ObjectInherit -and
-            $ace.PropagationFlags -eq [System.Security.AccessControl.PropagationFlags]::None -and
-            -not $mergeHazardAce) {
-            $mergeHazardAce = $ace
+    $existingDbFiles = @($MainSqlitePath, "$MainSqlitePath-wal", "$MainSqlitePath-shm") |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    # A protected child DACL never receives the directory's inherited ACE. Refuse
+    # before granting over the directory if such a file lacks read of its own.
+    $childDecisions = @{}
+    foreach ($dbFile in $existingDbFiles) {
+        $childAcl = Get-Acl -LiteralPath $dbFile
+        $childDecisions[$dbFile] = Get-CoworkerChildReadDecision -AreAccessRulesProtected $childAcl.AreAccessRulesProtected `
+            -HasReadAccess (Test-CoworkerFileReadGranted -Path $dbFile -Sid $serviceSid)
+        if ($childDecisions[$dbFile] -eq 'FailClosed') {
+            throw "$dbFile has a protected DACL that grants the service identity no read, and the directory's inherited ACE cannot reach it. Refusing to grant over the directory; the install unwinds."
         }
     }
-    if ($alreadyGranted) {
-        Write-Host '  suitable inherited read grant already present — no-op' -ForegroundColor DarkYellow
-        $script:incumbentAceAddedByAttempt = $false
-    }
-    else {
-        # The incumbent directory is deliberately NOT in the generic snapshot
-        # list: the unwind's replay loop restores whole DACLs, and replaying
-        # this directory's would discard administrator edits made between
-        # install and rollback. Compensation here is only ever the targeted
-        # restoration of the one ACE this attempt touched.
-        $script:incumbentAcePriorMask = $null
-        if ($mergeHazardAce) {
-            # Remember the pre-merge mask so undo restores the operator's grant
-            # instead of deleting an ACE that predated this install.
-            $script:incumbentAcePriorMask = [int]$mergeHazardAce.FileSystemRights
-            Add-CoworkerJournalEntry "incumbent-ace-merge=$incumbentDbDir|priormask=$($script:incumbentAcePriorMask)"
-            Write-Host '  an existing grant will be merged with the read ACE — the original mask is recorded for undo' -ForegroundColor DarkYellow
+    Grant-CoworkerDirectoryAccess -Path $incumbentDbDir -Rights 'Read' -Inheritance 'ObjectInherit' -Propagation 'NoPropagateInherit' -AclSnapshots $aclSnapshots
+    # Inheritance is not assumed: every child that relies on it must now show read.
+    foreach ($dbFile in $existingDbFiles) {
+        if ($childDecisions[$dbFile] -eq 'Covered') { continue }
+        if (-not (Test-CoworkerFileReadGranted -Path $dbFile -Sid $serviceSid)) {
+            throw "Inherited read did not reach $dbFile after the directory grant — refusing to continue; the unwind reverts the directory grant."
         }
-        $inheritRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $script:CoworkerServiceIdentity, 'Read', 'ObjectInherit', 'None', 'Allow')
-        $dirAcl.AddAccessRule($inheritRule)
-        Set-Acl -LiteralPath $incumbentDbDir -AclObject $dirAcl
-        $script:incumbentAceAddedByAttempt = $true
-        Add-CoworkerJournalEntry "incumbent-ace-added=$incumbentDbDir"
     }
 
     Write-Step 'Deploying WinSW wrapper, deployment parser and scripts'
@@ -638,7 +699,7 @@ try {
     $script:xmlCreatedByRegister = [bool]$txState['XmlCreated']
 
     Write-Step 'Running deployment gates'
-    & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1') -PricingModel $PricingModel
+    & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1') -PricingModel $PricingModel -BeforeCommit
     if ($LASTEXITCODE -ne 0) {
         # Fail closed: a half-installed service is more dangerous than none,
         # because everything "looks successful".
@@ -903,91 +964,6 @@ catch {
         }
     }
 
-    # Incumbent-db grant: removed by EXACT ACE match, never whole-DACL replay.
-    # Replaying the snapshot would also discard administrator edits made
-    # between install and rollback; removing just the ACE this attempt added
-    # leaves everything else alone.
-    if ($script:incumbentAceAddedByAttempt) {
-        try {
-            $incumbentDir = Split-Path -LiteralPath $MainSqlitePath
-            $svcSid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-            $acl = Get-Acl -LiteralPath $incumbentDir
-            $readMaskU = [int][System.Security.AccessControl.FileSystemRights]::Read
-            $syncBit = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
-            $removed = $false
-            foreach ($ace in @($acl.Access)) {
-                # Compare rights with Synchronize masked off: .NET adds that bit
-                # to every Allow ACE it writes, so a bare-Read test never matches
-                # the ACE this attempt actually created.
-                $rightsNoSync = [int]$ace.FileSystemRights -band (-bnot $syncBit)
-                if ($ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $svcSid) { continue }
-                if ($ace.AccessControlType -ne 'Allow') { continue }
-                if ($ace.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) { continue }
-                if ($ace.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) { continue }
-                if ($script:incumbentAcePriorMask -ne $null) {
-                    # This ACE was MERGED with a pre-existing grant. Restore the
-                    # operator's original mask rather than deleting the ACE,
-                    # which would strip rights that predated this install. Bind
-                    # to the FIRST match only: applying the prior-mask branch
-                    # to every same-shape ACE would rewrite grants that never
-                    # belonged to this attempt.
-                    $restored = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                        $script:CoworkerServiceIdentity, $script:incumbentAcePriorMask, 'ObjectInherit', 'None', 'Allow')
-                    if ($acl.RemoveAccessRule($ace)) { [void]$acl.AddAccessRule($restored); $removed = $true }
-                    break
-                }
-                elseif ($rightsNoSync -eq ($readMaskU -band (-bnot $syncBit))) {
-                    if ($acl.RemoveAccessRule($ace)) { $removed = $true; break }
-                }
-            }
-            if ($removed) {
-                Set-Acl -LiteralPath $incumbentDir -AclObject $acl -ErrorAction Stop
-                # Verify, never assume: the post-state must show either the
-                # restored prior mask (merge lane) or no full-Read ACE at all.
-                # End-state proof, not assumption. Merge lane: an ACE with
-                # rights exactly equal to the recorded prior mask must exist,
-                # and no WIDER same-shape ACE of this SID may survive (that
-                # would be the widened one the undo failed to reverse).
-                # Non-merge lane: no full-Read ACE of this SID may survive.
-                $verifyAcl = Get-Acl -LiteralPath $incumbentDir
-                $fullReadMask = $readMaskU -band (-bnot $syncBit)
-                $isMergeLane = ($script:incumbentAcePriorMask -ne $null)
-                $priorMaskNoSync = 0
-                if ($isMergeLane) { $priorMaskNoSync = [int]$script:incumbentAcePriorMask -band (-bnot $syncBit) }
-                $priorRestored = $false
-                $verifyOk = $true
-                foreach ($vace in @($verifyAcl.Access)) {
-                    try {
-                        $vaceSid = $vace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-                    }
-                    catch { continue }
-                    if ($vaceSid -ne $svcSid -or $vace.AccessControlType -ne 'Allow') { continue }
-                    if ($vace.InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) { continue }
-                    $vRights = [int]$vace.FileSystemRights -band (-bnot $syncBit)
-                    if ($isMergeLane) {
-                        if ($vRights -eq $priorMaskNoSync) { $priorRestored = $true; continue }
-                        if (($vRights -band (-bnot $priorMaskNoSync)) -ne 0) { $verifyOk = $false; break }
-                    }
-                    else {
-                        if (($vRights -band $fullReadMask) -eq $fullReadMask) { $verifyOk = $false; break }
-                    }
-                }
-                if ($isMergeLane -and -not $priorRestored) { $verifyOk = $false }
-                if ($verifyOk) {
-                    Write-Host '  removed the inherited read grant this attempt added.' -ForegroundColor Yellow
-                }
-                else {
-                    Write-Host "WARNING: the incumbent read grant undo did not verify — inspect DACL on $incumbentDir manually." -ForegroundColor Red
-                    $compensationIncomplete = $true
-                }
-            }
-        }
-        catch {
-            Write-Host "WARNING: could not remove the inherited read grant this attempt added to the incumbent DB directory — remove it manually before retrying." -ForegroundColor Red
-            $compensationIncomplete = $true
-        }
-    }
-
     # Two disjoint lanes, never mixed — and they run BEFORE ACL restoration,
     # because restoring a permissive original ACL before restoring the file's
     # original bytes would leave the fresh secret bytes exposed under it.
@@ -1083,6 +1059,19 @@ catch {
             if (-not $undone) {
                 Write-Host "  directory grant on $($snap.Path) left in place — the live ACL no longer matches this attempt's recorded delta (intervening edits); review manually." -ForegroundColor Yellow
                 $compensationIncomplete = $true
+            }
+            elseif ($snap.LedgerEntryId) {
+                # The ledger entry describes a grant that no longer exists; drop it only
+                # once the undo verified, so an unverified grant stays reconcilable.
+                try {
+                    $ledgerNow = Read-CoworkerAclLedger
+                    $keptEntries = @(@($ledgerNow.Entries) | Where-Object { [string]$_.Id -ne $snap.LedgerEntryId })
+                    Save-CoworkerAclLedger -Entries $keptEntries
+                }
+                catch {
+                    Write-Host "WARNING: could not drop ledger entry $($snap.LedgerEntryId) from $(Get-CoworkerLedgerPath) — remove it manually." -ForegroundColor Red
+                    $compensationIncomplete = $true
+                }
             }
         }
         catch {

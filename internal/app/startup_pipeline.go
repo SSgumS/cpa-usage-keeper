@@ -117,6 +117,7 @@ func (a *App) installReadyApp(ready *App) {
 	a.CostReadGate, a.PricingCatalog, a.PricingService = ready.CostReadGate, ready.PricingCatalog, ready.PricingService
 	a.CoworkerSync, a.CoworkerPricingSync = ready.CoworkerSync, ready.CoworkerPricingSync
 	a.CoworkerAccountsSync = ready.CoworkerAccountsSync
+	a.CoworkerInventorySync = ready.CoworkerInventorySync
 	a.Router = ready.Router
 }
 

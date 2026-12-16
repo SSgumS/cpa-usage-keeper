@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // Effective pricing types project the credit-manager contract; additive
@@ -194,4 +195,105 @@ func validatePriceDimensions(model string, price EffectivePriceDimensions) error
 		}
 	}
 	return nil
+}
+
+// effectivePricingBatchSize is the credit-manager per-request pair cap; larger
+// pair sets are split so older models are never dropped by truncation.
+const effectivePricingBatchSize = 1000
+
+// FetchEffectivePricingBatched resolves every requested pair across batches of
+// at most 1000 pairs. Every batch must report the same revision and answer each
+// requested pair exactly once; a revision drift retries the whole round once so
+// a mixed-revision snapshot can never be assembled.
+// (ref: DL-004)
+func (c *Client) FetchEffectivePricingBatched(ctx context.Context, pairs []EffectivePair) (EffectiveResponse, error) {
+	unique := dedupeEffectivePairs(pairs)
+	for attempt := 0; attempt < 2; attempt++ {
+		response, drifted, err := c.fetchEffectivePricingRound(ctx, unique)
+		if err != nil {
+			return EffectiveResponse{}, err
+		}
+		if !drifted {
+			return response, nil
+		}
+	}
+	return EffectiveResponse{}, fmt.Errorf("effective pricing revision drifted across batches after retry")
+}
+
+func (c *Client) fetchEffectivePricingRound(ctx context.Context, pairs []EffectivePair) (EffectiveResponse, bool, error) {
+	chunks := chunkEffectivePairs(pairs)
+	merged := EffectiveResponse{Items: []EffectiveItem{}}
+	for _, chunk := range chunks {
+		response, err := c.FetchEffectivePricing(ctx, chunk)
+		if err != nil {
+			return EffectiveResponse{}, false, err
+		}
+		if merged.Revision == "" {
+			merged.Revision = response.Revision
+		} else if response.Revision != merged.Revision {
+			return EffectiveResponse{}, true, nil
+		}
+		if err := validateEffectiveBatchCoverage(chunk, response.Items); err != nil {
+			return EffectiveResponse{}, false, err
+		}
+		merged.Items = append(merged.Items, response.Items...)
+	}
+	return merged, false, nil
+}
+
+func chunkEffectivePairs(pairs []EffectivePair) [][]EffectivePair {
+	if len(pairs) == 0 {
+		// Empty input still resolves the current revision through one call.
+		return [][]EffectivePair{{}}
+	}
+	chunks := make([][]EffectivePair, 0, (len(pairs)+effectivePricingBatchSize-1)/effectivePricingBatchSize)
+	for start := 0; start < len(pairs); start += effectivePricingBatchSize {
+		end := min(start+effectivePricingBatchSize, len(pairs))
+		chunks = append(chunks, pairs[start:end])
+	}
+	return chunks
+}
+
+func dedupeEffectivePairs(pairs []EffectivePair) []EffectivePair {
+	seen := make(map[string]struct{}, len(pairs))
+	out := make([]EffectivePair, 0, len(pairs))
+	for _, pair := range pairs {
+		normalized := EffectivePair{Provider: strings.TrimSpace(pair.Provider), Model: pair.Model}
+		key := effectivePairKey(normalized.Provider, normalized.Model)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out
+}
+
+// validateEffectiveBatchCoverage requires each requested pair to be answered
+// exactly once, with no extra items; provider compares trimmed and model
+// compares exactly, matching credit-manager's projection.
+func validateEffectiveBatchCoverage(requested []EffectivePair, items []EffectiveItem) error {
+	remaining := make(map[string]struct{}, len(requested))
+	for _, pair := range requested {
+		remaining[effectivePairKey(pair.Provider, pair.Model)] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		key := effectivePairKey(item.Provider, item.Model)
+		if _, requestedKey := remaining[key]; !requestedKey {
+			return fmt.Errorf("effective pricing response carried unexpected item %q", item.Model)
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("effective pricing response repeated item %q", item.Model)
+		}
+		seen[key] = struct{}{}
+	}
+	if len(seen) != len(remaining) {
+		return fmt.Errorf("effective pricing response missing %d requested pairs", len(remaining)-len(seen))
+	}
+	return nil
+}
+
+func effectivePairKey(provider, model string) string {
+	return strings.TrimSpace(provider) + "\x00" + model
 }

@@ -87,10 +87,25 @@ if ($Commit) {
         throw "Cannot commit: service $script:CoworkerServiceName does not exist — install first."
     }
     Set-CoworkerServiceStartMode -ScStartMode 'auto'
-    # Two restarts (10s, 30s) then give up; failure counter resets after a day.
-    sc.exe failure $script:CoworkerServiceName reset= 86400 actions= restart/10000/restart/30000 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "sc.exe failure-actions configuration failed with exit code $LASTEXITCODE"
+    # Two restarts (10s, 30s) then an explicit terminal none; failure counter
+    # resets after a day. The terminal none is load-bearing: the SCM repeats
+    # the last failure action forever, so restart/restart would loop endlessly.
+    $savedFailurePref = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        sc.exe failure $script:CoworkerServiceName reset= 86400 actions= restart/10000/restart/30000/none | Out-Null
+        $failureExit = $LASTEXITCODE
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $savedFailurePref
+    }
+    if ($failureExit -ne 0) {
+        throw "sc.exe failure-actions configuration failed with exit code $failureExit"
+    }
+    $parsedFailure = Get-CoworkerServiceFailureActions
+    $shape = Test-CoworkerScFailureShape -Parsed $parsedFailure -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
+    if (-not $shape.Ok) {
+        throw "SCM failure-action verification failed: $($shape.Failure)"
     }
     # Proof, not assumption: read the configured start mode back from SCM.
     $svcNow = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
@@ -134,8 +149,7 @@ $xml = @"
     <sizeThreshold>10240</sizeThreshold>
     <keepFiles>8</keepFiles>
   </log>
-  <onfailure action="restart" delay="10 sec"/>
-  <onfailure action="restart" delay="30 sec"/>
+  <autoRefresh>false</autoRefresh>
 </service>
 "@
 # Parse before replacing anything: a malformed definition must never reach SCM.
@@ -216,6 +230,7 @@ if ($CreateOnly) {
     }
     $createdService = $true
     if ($TransactionState) { $TransactionState['ServiceCreated'] = $true }
+    Assert-CoworkerRegisteredService -ExpectedPathName $binPath | Out-Null
 }
 elseif ($existing) {
     # Full registration in repair mode: reconfigure in place, never owned.
@@ -278,6 +293,7 @@ elseif ($existing) {
         }
         throw "sc.exe config failed with exit code $configExit — service state unknown, refusing to continue."
     }
+    Assert-CoworkerRegisteredService -ExpectedPathName $binPath | Out-Null
 }
 else {
     sc.exe create $script:CoworkerServiceName binPath= $binPath start= demand obj= $script:CoworkerServiceIdentity | Out-Null
@@ -287,6 +303,7 @@ else {
     }
     $createdService = $true
     if ($TransactionState) { $TransactionState['ServiceCreated'] = $true }
+    Assert-CoworkerRegisteredService -ExpectedPathName $binPath | Out-Null
 }
 # From here the service exists in SCM. Every failure path below must leave no
 # half-registered service behind — a registered-but-unverified service with
@@ -304,17 +321,7 @@ try {
     Write-Step 'Verifying the service identity is the virtual account'
     # The whole isolation model rests on this. The gate must prove the truth
     # from SCM, not trust how the service was registered.
-    $serviceWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
-    if (-not $serviceWmi) {
-        throw 'Service was registered but SCM reports it missing — cannot verify identity; refusing to start it.'
-    }
-    if (-not $serviceWmi.StartName) {
-        throw 'SCM returned no service account name — cannot prove the least-privilege identity; refusing to start it.'
-    }
-    # SCM normalizes virtual accounts to the exact 'NT SERVICE\name' casing.
-    if ($serviceWmi.StartName -ne $script:CoworkerServiceIdentity) {
-        throw "Service runs as '$($serviceWmi.StartName)' but must run as '$($script:CoworkerServiceIdentity)'."
-    }
+    Assert-CoworkerRegisteredService -ExpectedPathName $binPath | Out-Null
 
     if ($CreateOnly) {
         # Installer phase boundary: identity is proven, the account now
@@ -324,6 +331,7 @@ try {
     }
 
     Write-Step 'Ensuring the port is reachable from the declared scope'
+    Assert-CoworkerNoForeignExposure
     $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
     # Ownership heuristic: firewall rules carry no owner field, so the exact
     # deployment-specific name plus our traffic shape is the only available

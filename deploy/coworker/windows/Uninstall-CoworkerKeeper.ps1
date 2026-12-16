@@ -10,6 +10,10 @@
     runs BEFORE anything is removed: if the target cannot be proven safe,
     the service, firewall rule, and program tree are left fully intact.
     Program files are always removed; the incumbent keeper is never touched.
+    Refuses while an operation journal exists and never deletes it. Grants
+    recorded in acl-ledger.json are reverted only while the live ACE still
+    matches the record; ambiguous entries are reported, kept in the ledger,
+    and keep the app root in place.
 
 .PARAMETER PurgeData
     Also delete the coworker config/data directory.
@@ -33,6 +37,28 @@ Assert-Administrator
 if ($PurgeData -and -not $ConfirmPurge) {
     throw '-PurgeData deletes the coworker database, logs, and backups irreversibly. Re-run with -ConfirmPurge to proceed.'
 }
+
+# An operation journal is the only record of an unfinished install, upgrade
+# or rollback. Removing the service or files under it would destroy what its
+# recovery needs, so uninstall refuses and never deletes the journal itself.
+$journalPath = Get-CoworkerJournalPath
+if (Test-Path -LiteralPath $journalPath) {
+    try {
+        $journal = Get-CoworkerJournal -Path $journalPath
+    }
+    catch {
+        throw "Refusing to uninstall: an unreadable operation journal exists at $journalPath ($($_.Exception.Message)). Inspect and resolve it manually; uninstall never deletes it. Nothing was removed."
+    }
+    Write-Host "Unfinished $($journal.Operation) journal at $($journal.Path):" -ForegroundColor Red
+    foreach ($line in @($journal.Entries)) {
+        Write-Host "    $line"
+    }
+    throw "Refusing to uninstall while the $($journal.Operation) journal exists. $(Get-CoworkerJournalGuidance -Journal $journal) Uninstall never deletes the journal. Nothing was removed."
+}
+
+# The ACL ledger is read before anything is removed: an unreadable ledger
+# means the recorded grants cannot be reverted safely, so stop intact.
+$aclLedger = Read-CoworkerAclLedger
 
 # ---------------------------------------------------------------------------
 # Purge validation — runs BEFORE any removal. If anything here throws, the
@@ -315,6 +341,37 @@ if ($rule) {
     }
 }
 
+Write-Step 'Reverting recorded ACL grants'
+# Only a live ACE that still matches its ledger entry is reverted; anything an
+# administrator changed since install is reported and left untouched. The
+# service is gone by now, so no running keeper loses access mid-read.
+$unresolvedEntries = [System.Collections.Generic.List[object]]::new()
+foreach ($entry in @($aclLedger.Entries)) {
+    $entryPath = [string]$entry.Path
+    try {
+        $outcome = Invoke-CoworkerAclLedgerRevert -Entry $entry
+    }
+    catch {
+        $outcome = 'Failed'
+        Write-Host "  could not revert the grant on ${entryPath}: $($_.Exception.Message)" -ForegroundColor Red
+    }
+    switch ($outcome) {
+        'Remove' { Write-Host "  removed the recorded read grant on $entryPath" -ForegroundColor Green }
+        'Restore' { Write-Host "  restored the prior grant mask on $entryPath" -ForegroundColor Green }
+        'NoOp' { Write-Host "  recorded grant on $entryPath is already gone — nothing to revert" -ForegroundColor DarkYellow }
+        default {
+            Write-Host "  AMBIGUOUS: the live ACE on $entryPath no longer matches the ledger (or could not be verified) — left untouched; review it manually" -ForegroundColor Yellow
+            $unresolvedEntries.Add($entry)
+        }
+    }
+}
+if ($aclLedger.Exists) {
+    Save-CoworkerAclLedger -Entries @($unresolvedEntries) -Path $aclLedger.Path
+}
+if ($unresolvedEntries.Count -gt 0) {
+    Write-Host "  $($unresolvedEntries.Count) ledger entr$(if ($unresolvedEntries.Count -eq 1) { 'y' } else { 'ies' }) kept in $($aclLedger.Path) with the app root" -ForegroundColor Yellow
+}
+
 Write-Step 'Removing program files'
 # The .env now lives in the app root, so the root is NEVER recursively deleted:
 # unknown content (or another attempt's files) must not go with it, and on an
@@ -348,17 +405,15 @@ if ($PurgeData) {
         Remove-Item -LiteralPath $envFile -Force -ErrorAction Stop
     }
     Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force -ErrorAction Stop
-    # The app root itself goes only when it is empty (or holds nothing but the
-    # install journal of a failed attempt) — never recursively.
+    # The app root itself goes only when it is empty — never recursively. An
+    # unresolved ACL ledger keeps it alive on purpose.
     if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
         $remaining = @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force -ErrorAction SilentlyContinue)
-        $onlyJournal = ($remaining.Count -eq 0) -or
-            ($remaining.Count -eq 1 -and $remaining[0].Name -eq 'install-journal.txt')
-        if ($onlyJournal) {
-            Remove-Item -LiteralPath $script:CoworkerAppRoot -Recurse -Force -ErrorAction SilentlyContinue
+        if ($remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $script:CoworkerAppRoot -Force -ErrorAction SilentlyContinue
         }
         else {
-            Write-Host "  app root $($script:CoworkerAppRoot) still holds unmanaged files — leaving it in place" -ForegroundColor DarkYellow
+            Write-Host "  app root $($script:CoworkerAppRoot) still holds unmanaged files or the ACL ledger — leaving it in place" -ForegroundColor DarkYellow
         }
     }
 }

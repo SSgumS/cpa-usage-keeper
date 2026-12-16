@@ -41,6 +41,9 @@ func TestAllIncludesCoreModels(t *testing.T) {
 		&CoworkerSyncState{},
 		&CoworkerUsageIdentity{},
 		&CoworkerPricingSnapshot{},
+		&CoworkerKeyInventoryRow{},
+		&CoworkerKeyInventoryMeta{},
+		&CoworkerKeyVerifier{},
 	}
 	if len(items) != len(expected) {
 		t.Fatalf("expected %d registered models, got %d", len(expected), len(items))

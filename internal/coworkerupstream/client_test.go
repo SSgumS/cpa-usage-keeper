@@ -2,6 +2,8 @@ package coworkerupstream
 
 import (
 	"context"
+	"encoding/base32"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -272,5 +274,166 @@ func TestFetchAuthQuotasDecodesRealCreditManagerShape(t *testing.T) {
 	// Pseudonymization must hold: nothing upstream-identifying in the output.
 	if item.Pseudonym == "" || item.Pseudonym == "auth-1" || item.Pseudonym == "claude-main" {
 		t.Fatalf("pseudonym must be opaque, got %q", item.Pseudonym)
+	}
+}
+
+func testKID(index byte) string {
+	raw := []byte{index, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw))
+}
+
+func inventoryPageJSON(page, pageSize, total, totalPages int, items string) string {
+	return fmt.Sprintf(`{"items":%s,"page":%d,"page_size":%d,"total":%d,"total_pages":%d,"extra":"ignored"}`,
+		items, page, pageSize, total, totalPages)
+}
+
+func inventoryItemJSON(id, kid string, enabled bool, revoked string) string {
+	return fmt.Sprintf(`{"id":%q,"kid":%q,"enabled":%t,"revoked_at":%s,"expires_at":null,"created_at":"2026-12-01T00:00:00Z","label":"public-label","key_hash":"raw-material-must-not-escape"}`,
+		id, kid, enabled, revoked)
+}
+
+func inventoryItemsRange(start, count int, firstKID string) []string {
+	items := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		kid := testKID(byte(10 + start + index))
+		if index == 0 {
+			kid = firstKID
+		}
+		items = append(items, inventoryItemJSON(fmt.Sprintf("key-%03d", start+index), kid, index%2 == 0, "null"))
+	}
+	return items
+}
+
+func TestFetchKeyInventoryValidatesCompletePagedRound(t *testing.T) {
+	firstKID, lastKID := testKID(1), testKID(250)
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/v0/management/credit-manager/keys" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer "+testAdminKey {
+			t.Errorf("expected admin bearer, got %q", r.Header.Get("Authorization"))
+		}
+		if r.URL.Query().Get("page_size") != "100" {
+			t.Errorf("expected page_size=100, got %q", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("page") {
+		case "1":
+			items := inventoryItemsRange(0, 99, firstKID)
+			items = append(items, inventoryItemJSON("key-099", testKID(200), false, `"2026-12-02T00:00:00Z"`))
+			fmt.Fprint(w, inventoryPageJSON(1, 100, 101, 2, `[`+strings.Join(items, ",")+`]`))
+		case "2":
+			fmt.Fprint(w, inventoryPageJSON(2, 100, 101, 2, `[`+inventoryItemJSON("key-100", lastKID, true, "null")+`]`))
+		default:
+			t.Errorf("unexpected page %q", r.URL.RawQuery)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	items, err := client.FetchKeyInventory(context.Background())
+	if err != nil {
+		t.Fatalf("expected complete round to succeed: %v", err)
+	}
+	if len(items) != 101 || requests != 2 {
+		t.Fatalf("expected 101 items over 2 requests, got %d items / %d requests", len(items), requests)
+	}
+	if items[0].KID != firstKID || !items[0].Enabled || items[0].KeyID != "key-000" {
+		t.Fatalf("unexpected first item: %+v", items[0])
+	}
+	if items[99].RevokedAt == nil || items[99].Enabled {
+		t.Fatalf("expected revoked disabled item: %+v", items[99])
+	}
+	if items[100].KID != lastKID {
+		t.Fatalf("expected last item kid %q, got %+v", lastKID, items[100])
+	}
+	encoded := fmt.Sprintf("%+v", items)
+	if strings.Contains(encoded, "raw-material") || strings.Contains(encoded, "public-label") {
+		t.Fatalf("non-allowlisted material escaped: %s", encoded)
+	}
+}
+
+func TestFetchKeyInventoryRejectsTornRounds(t *testing.T) {
+	kidA, kidB := testKID(1), testKID(2)
+	fullPage1 := func() string {
+		return inventoryPageJSON(1, 100, 101, 2, `[`+strings.Join(inventoryItemsRange(0, 100, kidA), ",")+`]`)
+	}
+	_ = fullPage1
+	cases := map[string]func(page string) (int, string){
+		"partial page": func(page string) (int, string) {
+			if page == "1" {
+				return http.StatusOK, fullPage1()
+			}
+			return http.StatusOK, inventoryPageJSON(2, 100, 101, 2, `[]`)
+		},
+		"changed total": func(page string) (int, string) {
+			if page == "1" {
+				return http.StatusOK, fullPage1()
+			}
+			return http.StatusOK, inventoryPageJSON(2, 100, 102, 2, `[`+inventoryItemJSON("key-100", kidB, true, "null")+`]`)
+		},
+		"duplicate id": func(page string) (int, string) {
+			if page == "1" {
+				return http.StatusOK, fullPage1()
+			}
+			return http.StatusOK, inventoryPageJSON(2, 100, 101, 2, `[`+inventoryItemJSON("key-000", kidB, true, "null")+`]`)
+		},
+		"duplicate kid": func(page string) (int, string) {
+			if page == "1" {
+				return http.StatusOK, fullPage1()
+			}
+			return http.StatusOK, inventoryPageJSON(2, 100, 101, 2, `[`+inventoryItemJSON("key-100", kidA, true, "null")+`]`)
+		},
+		"malformed kid": func(page string) (int, string) {
+			return http.StatusOK, inventoryPageJSON(1, 100, 1, 1, `[`+inventoryItemJSON("key-1", "not-a-kid", true, "null")+`]`)
+		},
+		"wrong page echo": func(page string) (int, string) {
+			return http.StatusOK, inventoryPageJSON(2, 100, 1, 1, `[`+inventoryItemJSON("key-1", kidA, true, "null")+`]`)
+		},
+		"second page error": func(page string) (int, string) {
+			if page == "1" {
+				return http.StatusOK, fullPage1()
+			}
+			return http.StatusServiceUnavailable, `{"error":"upstream-secret-body"}`
+		},
+		"missing pagination": func(page string) (int, string) {
+			return http.StatusOK, `{"items":[` + inventoryItemJSON("key-1", kidA, true, "null") + `]}`
+		},
+		"missing enabled": func(page string) (int, string) {
+			return http.StatusOK, inventoryPageJSON(1, 100, 1, 1, `[{"id":"key-1","kid":"`+kidA+`","created_at":"2026-12-01T00:00:00Z"}]`)
+		},
+	}
+	for name, respond := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				status, body := respond(r.URL.Query().Get("page"))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
+			}))
+			t.Cleanup(server.Close)
+			client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+			_, err := client.FetchKeyInventory(context.Background())
+			if err == nil {
+				t.Fatal("expected torn round to fail")
+			}
+			if strings.Contains(err.Error(), "upstream-secret-body") || strings.Contains(err.Error(), testAdminKey) {
+				t.Fatalf("error leaked upstream detail: %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchKeyInventoryRejectsExcessivePageCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, inventoryPageJSON(1, 100, 1000000, 10000, `[`+inventoryItemJSON("key-1", testKID(1), true, "null")+`]`))
+	}))
+	t.Cleanup(server.Close)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	if _, err := client.FetchKeyInventory(context.Background()); err == nil {
+		t.Fatal("expected page cap to reject oversized inventory")
 	}
 }

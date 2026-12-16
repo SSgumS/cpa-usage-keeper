@@ -3,12 +3,14 @@
     Runs the coworker keeper deployment gates.
 
 .DESCRIPTION
-    Non-mutating verification: service identity proven from SCM, listener owned
-    by the actual keeper binary (not any process squatting the port), bounded
+    Non-mutating verification: service identity and quoted WinSW PathName
+    proven from SCM, failure actions restart/restart/none, listener owned by
+    the actual keeper binary (not any process squatting the port), bounded
     health/readiness waits, exact version match, health of BOTH keepers, the
-    credit-manager effective-pricing contract, honest sync state, and firewall
-    coverage computed by the same probe Register uses. Exits nonzero when any
-    gate fails.
+    credit-manager effective-pricing contract, ACL ledger consistency, honest
+    sync state, firewall coverage computed by the same probe Register uses,
+    and no exposure beyond the Private profile and declared scope. Exits
+    nonzero when any gate fails.
 
 .PARAMETER PricingModel
     Optional model name for the pricing gate. Without it the gate proves the
@@ -22,11 +24,15 @@
 [CmdletBinding()]
 param(
     [string] $ExpectedVersion,
-    # Optional: also prove this model prices as usable (explicit free passes;
-    # denied/disabled fail; bootstrap allowed-zero passes with a warning).
+    # Optional: also prove this model gets a well-formed pricing answer
+    # (explicit free passes; denied/disabled/unpriced and bootstrap
+    # allowed-zero pass with a warning; malformed answers fail).
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}\z')]
     [string] $PricingModel,
-    [string] $ParserPath
+    [string] $ParserPath,
+    # Install runs these gates before Register -Commit sets the SCM failure
+    # actions; Commit verifies them itself, so the gate here would only fail.
+    [switch] $BeforeCommit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,11 +65,22 @@ Gate 'service exists, running, identity proven from SCM' {
     if ((Test-CoworkerServicePresence) -ne 'Present') { throw 'service not installed (or state indeterminate)' }
     $service = Get-Service -Name $script:CoworkerServiceName -ErrorAction Stop
     if ($service.Status -ne 'Running') { throw "status is $($service.Status)" }
-    $serviceWmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
-    if (-not $serviceWmi) { throw 'SCM reports the service missing — identity unverifiable' }
-    if (-not $serviceWmi.StartName) { throw 'SCM returned no account name — identity unverifiable' }
-    if ($serviceWmi.StartName -ne $script:CoworkerServiceIdentity) {
-        throw "service runs as '$($serviceWmi.StartName)', expected '$($script:CoworkerServiceIdentity)'"
+    # PathName must be the quoted WinSW path: an unquoted path under
+    # 'Program Files' lets SCM launch a planted 'C:\Program.exe' instead.
+    $winswExe = Join-Path $script:CoworkerAppRoot 'winsw.exe'
+    Assert-CoworkerRegisteredService -ExpectedPathName "`"$winswExe`"" | Out-Null
+}
+
+if ($BeforeCommit) {
+    Write-Host '  INFO  SCM failure actions are configured and verified by Register -Commit' -ForegroundColor DarkYellow
+}
+else {
+    Gate 'SCM failure actions are restart 10s, restart 30s, then none' {
+        $parsed = Get-CoworkerServiceFailureActions
+        $shape = Test-CoworkerScFailureShape -Parsed $parsed -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
+        if (-not $shape.Ok) {
+            throw "$($shape.Failure) — re-run Register-CoworkerKeeperService.ps1 -Commit"
+        }
     }
 }
 
@@ -97,8 +114,16 @@ Gate 'coworker readiness endpoint answers 200' {
 Gate 'incumbent keeper health endpoint answers 200' {
     # The incumbent's own .env may carry APP_BASE_PATH — derive its health URL
     # from that config rather than assuming a root-level endpoint.
+    # The port comes from the incumbent's validated APP_PORT, as Install's preflight reads it.
     $incumbentEnv = Join-Path $script:IncumbentAppRoot '.env'
-    Assert-HealthyEndpoint -Url (Get-KeeperHealthUrl -EnvFilePath $incumbentEnv -Port 8318 -ParserPath $ParserPath) -Label 'incumbent keeper'
+    $incumbentEntries = Read-DotenvEntries -EnvFilePath $incumbentEnv -ParserPath $ParserPath
+    Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $incumbentEntries }) -Source $incumbentEnv
+    $incumbentPort = Get-CoworkerIncumbentAppPort -Entries $incumbentEntries
+    Assert-HealthyEndpoint -Url (Get-KeeperHealthUrl -EnvFilePath $incumbentEnv -Port $incumbentPort -ParserPath $ParserPath) -Label 'incumbent keeper'
+}
+
+Gate 'deployed WinSW definition has autoRefresh=false' {
+    Assert-CoworkerWinSwAutoRefreshDisabled -XmlPath (Join-Path $script:CoworkerAppRoot 'winsw.xml')
 }
 
 Gate 'credit-manager pricing/effective contract live' {
@@ -144,11 +169,45 @@ Gate 'service identity has inherited read ACE on incumbent database directory' {
         if (($ace.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Read) -ne [System.Security.AccessControl.FileSystemRights]::Read) { continue }
         # Must propagate to files in the directory or recreated -wal/-shm lose coverage.
         if (($ace.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) { continue }
+        # NoPropagateInherit: direct child files only, never subfolders or their contents.
+        if (($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -ne [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) { continue }
         $inheritedRead = $true
         break
     }
     if (-not $inheritedRead) {
         throw "no inherited Read ACE for $($script:CoworkerServiceIdentity) on $dbDir — the service cannot sync; rerun Install or add the ACE manually"
+    }
+}
+
+Gate 'service identity can read every existing incumbent database file' {
+    # The directory ACE is necessary but not sufficient: each DB, -wal and -shm
+    # that exists must itself grant read, explicitly or inherited.
+    $env = Read-CoworkerEnv -ParserPath $ParserPath
+    $mainDb = $env['MAIN_SQLITE_PATH']
+    if (-not $mainDb) { throw 'env missing MAIN_SQLITE_PATH' }
+    $serviceSid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $existing = @($mainDb, "$mainDb-wal", "$mainDb-shm") | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    foreach ($dbFile in $existing) {
+        if (-not (Test-CoworkerFileReadGranted -Path $dbFile -Sid $serviceSid)) {
+            throw "$dbFile does not grant read to $($script:CoworkerServiceIdentity) — the service cannot sync from it."
+        }
+    }
+}
+
+Gate 'ACL ledger consistent with the live incumbent directory ACE' {
+    # No ledger entry means the grant predated the install (install was a
+    # no-op) and uninstall leaves it alone. Every recorded entry must still
+    # match the live DACL exactly, or uninstall could not revert it.
+    $ledger = Read-CoworkerAclLedger
+    foreach ($entry in @($ledger.Entries)) {
+        $entryPath = [string]$entry.Path
+        if (-not $entryPath -or -not $entry.Sid) { throw "ledger $($ledger.Path) has an entry without Path or Sid" }
+        if (-not (Test-Path -LiteralPath $entryPath -PathType Container)) { throw "ledger entry path $entryPath no longer exists" }
+        $live = Get-CoworkerSidAclState -Path $entryPath -Sid ([string]$entry.Sid)
+        $decision = Get-CoworkerAclLedgerDecision -Entry $entry -LiveAces $live
+        if ($decision -notin @('Remove', 'Restore')) {
+            throw "ledger entry for $entryPath no longer matches the live ACE (decision: $decision) — reconcile the DACL or the ledger manually"
+        }
     }
 }
 
@@ -168,6 +227,11 @@ Gate 'firewall coverage matches declared scope' {
     if (-not (Test-CoworkerPortCovered)) {
         throw "port $($script:CoworkerPort) is not reachable under the declared scope '$($script:CoworkerAllowedRemoteAddress)' — no effective allow rule covers it (or a block rule overrides one). Re-run Register-CoworkerKeeperService.ps1."
     }
+}
+
+Gate 'no firewall rule exposes the port beyond Private and the declared scope' {
+    # The installer's own rule is evaluated too: it must stay Private-only.
+    Assert-CoworkerNoForeignExposure -IncludeOwnedRule
 }
 
 if ($failures.Count -gt 0) {

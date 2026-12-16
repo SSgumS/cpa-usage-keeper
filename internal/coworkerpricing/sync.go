@@ -7,6 +7,7 @@ import (
 
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 )
 
 // SyncRunner refreshes the effective pricing snapshot on the sync interval.
@@ -17,19 +18,29 @@ type SyncRunner struct {
 	client   *coworkerupstream.Client
 	store    *SnapshotStore
 	interval time.Duration
-	// pairsProvider supplies the provider/model pairs to resolve; static config
-	// or the union of models seen in recent coworker events.
-	pairsProvider func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)
+	// mainPairs supplies Main's distinct pairs when the source reader is open;
+	// errors are logged and ignored so local pairs still quote.
+	mainPairs func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)
+	// settlement runs after each successful snapshot replacement.
+	settlement func(ctx context.Context) error
 }
 
 func NewSyncRunner(client *coworkerupstream.Client, store *SnapshotStore, interval time.Duration) *SyncRunner {
 	return &SyncRunner{client: client, store: store, interval: interval}
 }
 
-// SetPairsProvider wires the pair source at startup; nil means revision-only
-// refresh, which the contract allows (empty input returns revision only).
-func (r *SyncRunner) SetPairsProvider(provider func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)) {
-	r.pairsProvider = provider
+// SetMainPairs wires the Main distinct-pair source; the runner unions it with
+// local pairs through LocalPairs.
+// (ref: DL-005)
+func (r *SyncRunner) SetMainPairs(provider func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)) {
+	r.mainPairs = provider
+}
+
+// SetSettlement wires the post-replacement settlement callback; it is invoked
+// only after a successful snapshot replacement and its error is returned.
+// (ref: DL-004, DL-021)
+func (r *SyncRunner) SetSettlement(settle func(ctx context.Context) error) {
+	r.settlement = settle
 }
 
 // RefreshNow performs one synchronous refresh before the background loop
@@ -58,17 +69,43 @@ func (r *SyncRunner) Run(ctx context.Context) error {
 	}
 }
 
-func (r *SyncRunner) refreshOnce(ctx context.Context) error {
-	var pairs []coworkerupstream.EffectivePair
-	if r.pairsProvider != nil {
-		resolved, err := r.pairsProvider(ctx)
-		if err != nil {
-			logrus.WithError(err).Warn("coworker pricing pair resolution failed; retaining previous snapshot")
-			return err
-		}
-		pairs = resolved
+// cachedPairs returns the pairs of the last complete snapshot so every refresh
+// requests them alongside local pairs; a round that starts before backfill or
+// Main is open must not price previously quoted pairs out of the snapshot.
+func (r *SyncRunner) cachedPairs() ([]coworkerupstream.EffectivePair, error) {
+	if r.store == nil {
+		return nil, nil
 	}
-	response, err := r.client.FetchEffectivePricing(ctx, pairs)
+	snapshot, found, err := r.store.Current()
+	if err != nil || !found {
+		return nil, err
+	}
+	var pairs []coworkerupstream.EffectivePair
+	if err := json.Unmarshal(snapshot.ItemsJSON, &pairs); err != nil {
+		// The payload is never logged; the round rebuilds from local and Main pairs.
+		logrus.Warn("cached coworker pricing pairs are malformed; rebuilding from local pairs")
+		return nil, nil
+	}
+	return pairs, nil
+}
+
+func (r *SyncRunner) refreshOnce(ctx context.Context) error {
+	var db *gorm.DB
+	if r.store != nil {
+		db = r.store.DB()
+	}
+	pairs, err := LocalPairs(ctx, db, r.mainPairs)
+	if err != nil {
+		logrus.WithError(err).Warn("local coworker pricing pair resolution failed; retaining previous snapshot")
+		return err
+	}
+	cached, err := r.cachedPairs()
+	if err != nil {
+		logrus.WithError(err).Warn("cached coworker pricing pairs unreadable; retaining previous snapshot")
+		return err
+	}
+	pairs = append(pairs, cached...)
+	response, err := r.client.FetchEffectivePricingBatched(ctx, pairs)
 	if err != nil {
 		// Any upstream error or partial response keeps the last complete
 		// snapshot; no partial degradation state is ever constructed.
@@ -83,6 +120,12 @@ func (r *SyncRunner) refreshOnce(ctx context.Context) error {
 	if err := r.store.Replace(response.Revision, itemsJSON, time.Now()); err != nil {
 		logrus.WithError(err).Error("pricing snapshot replace failed")
 		return err
+	}
+	if r.settlement != nil {
+		if err := r.settlement(ctx); err != nil {
+			logrus.WithError(err).Warn("coworker pricing settlement failed")
+			return err
+		}
 	}
 	return nil
 }

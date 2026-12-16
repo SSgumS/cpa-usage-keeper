@@ -47,17 +47,464 @@ param(
     [string] $BackupName,
     [string] $CreditManagerVersion,
     [switch] $RestoreBackup,
+    [switch] $RecordActivePath,
     [switch] $CreateTarget,
-    [string] $ParserPath
+    [string] $ParserPath,
+    [switch] $FunctionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
+# ---------------------------------------------------------------------------
+# DL-019 helpers: sanitized active path, flushed protected swap record,
+# backup hash verification, and atomic swap/restore with post-swap hash
+# verification. The record is durable BEFORE any mutation so it always
+# proves which file was active and which backup is valid.
+# ---------------------------------------------------------------------------
+function Get-CmSanitizedActivePath {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not $Path -or $Path.Trim().Length -eq 0) {
+        throw 'Active DLL path is empty — refusing to persist or mutate an unnamed target.'
+    }
+    if ($Path -match "[\r\n\0]") {
+        throw 'Active DLL path contains control characters — refusing to persist or mutate it.'
+    }
+    try {
+        $full = [IO.Path]::GetFullPath($Path)
+    }
+    catch {
+        throw "Active DLL path '$Path' is not a valid filesystem path: $($_.Exception.Message)"
+    }
+    if ($full -match "[\r\n\0]") {
+        throw 'Resolved active DLL path contains control characters — refusing.'
+    }
+    return $full
+}
+
+function Get-CmFileSha256 {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "File not found for SHA-256: $Path"
+    }
+    return ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash).ToLowerInvariant()
+}
+
+function Assert-CmBackupHash {
+    param(
+        [Parameter(Mandatory)] [string] $BackupPath,
+        [Parameter(Mandatory)] [string] $ExpectedSha256
+    )
+    if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
+        throw "Backup file $BackupPath is missing — aborting before swap."
+    }
+    $actual = Get-CmFileSha256 -Path $BackupPath
+    if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+        throw "Backup hash mismatch for $BackupPath (expected $($ExpectedSha256.ToLowerInvariant()), actual $actual) — aborting before swap."
+    }
+    return $actual
+}
+
+function New-CmProtectedRecordSecurity {
+    $sec = [System.Security.AccessControl.FileSecurity]::new()
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($grant in @(
+        @{ Identity = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'); Rights = 'FullControl' },
+        @{ Identity = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'); Rights = 'FullControl' }
+    )) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $grant.Identity, $grant.Rights, 'None', 'None', 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    return ,$sec
+}
+
+# Protected, durable write shared by every DL-019 file: temp file beside the
+# destination, flushed to disk, then renamed over it. The destination is either
+# the old content or the new content, never a partial file.
+function Write-CmProtectedFile {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Text
+    )
+    $fullPath = Get-CmSanitizedActivePath -Path $Path
+    $parent = Split-Path -Path $fullPath -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
+    $temp = "$fullPath.tmp-$([guid]::NewGuid().ToString('N'))"
+    try {
+        if ($IsWindows) {
+            $sec = New-CmProtectedRecordSecurity
+            $fs = [System.IO.FileSystemAclExtensions]::Create(
+                [System.IO.FileInfo]::new($temp),
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None,
+                4096,
+                [System.IO.FileOptions]::None,
+                $sec)
+        }
+        else {
+            $fs = [System.IO.File]::Open($temp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        }
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        }
+        finally { $fs.Close() }
+        [System.IO.File]::Move($temp, $fullPath, $true)
+    }
+    finally {
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        throw "$fullPath could not be verified after writing."
+    }
+    return $fullPath
+}
+
+# Operator-declared active DLL. Written only by -RecordActivePath, before CPA is
+# stopped. It is a declaration, not swap metadata: it is never written by a swap
+# or restore, and a later mutation must target exactly this path.
+function Set-CmDeclaredActivePath {
+    param(
+        [Parameter(Mandatory)] [string] $DeclarationPath,
+        [Parameter(Mandatory)] [string] $ActivePath
+    )
+    $full = Get-CmSanitizedActivePath -Path $ActivePath
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "Declared DLL $full does not exist — declare only a DLL that is present and loaded by CPA."
+    }
+    $observed = Get-CmFileSha256 -Path $full
+    $text = "active_path=$full`nobserved_sha256=$observed`ndeclared_at=$((Get-Date).ToUniversalTime().ToString('o'))`n"
+    return (Write-CmProtectedFile -Path $DeclarationPath -Text $text)
+}
+
+# Admin-controlled location of the operator declaration: app root, not the plugin tree.
+function Get-CmDeclarationPath {
+    return Join-Path $script:CoworkerAppRoot 'credit-manager-active-path.txt'
+}
+
+# Returns the declared active DLL path, or $null when nothing was declared.
+function Read-CmDeclaredActivePath {
+    param([Parameter(Mandatory)] [string] $DeclarationPath)
+    $declared = Read-CmSwapRecord -Path $DeclarationPath
+    if (-not $declared) { return $null }
+    return [string]$declared.Fields['active_path']
+}
+
+# Every mutation must target the declared path when one exists. A different
+# path means the operator's verified running DLL is not the one being touched.
+function Assert-CmDeclaredActivePath {
+    param(
+        [Parameter(Mandatory)] [string] $DeclarationPath,
+        [Parameter(Mandatory)] [string] $ActivePath
+    )
+    $declaredPath = Read-CmDeclaredActivePath -DeclarationPath $DeclarationPath
+    if (-not $declaredPath) { return }
+    $full = Get-CmSanitizedActivePath -Path $ActivePath
+    if (-not [string]::Equals($declaredPath, $full, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Operator declared active DLL '$declaredPath' but this run targets '$full' — refusing. Re-run -RecordActivePath for the verified running path first."
+    }
+}
+
+# Backup trust ledger: one `backup=<name> sha256=<hex>` line per backup, written
+# durably BEFORE the DLL is replaced and never rewritten. A restore is allowed
+# only when the backup's bytes match the hash recorded here.
+function Get-CmBackupLedgerPath {
+    param([Parameter(Mandatory)] [string] $RecordDir)
+    return Join-Path $RecordDir 'credit-manager.backup-ledger.txt'
+}
+
+function Read-CmBackupLedger {
+    param([Parameter(Mandatory)] [string] $Path)
+    $entries = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $entries }
+    $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    if ($text.Contains("`r")) { throw "Backup ledger $Path has CR line endings — refusing to trust it." }
+    foreach ($line in ($text -split "`n")) {
+        if ($line -eq '') { continue }
+        if ($line -cnotmatch '^backup=([^\s=\\/]+) sha256=([0-9a-f]{64})$') {
+            throw "Backup ledger $Path has a malformed line — refusing to trust it."
+        }
+        $name = $Matches[1]
+        if ($entries.ContainsKey($name)) { throw "Backup ledger $Path lists '$name' twice — refusing to trust it." }
+        $entries[$name] = $Matches[2]
+    }
+    return $entries
+}
+
+function Add-CmBackupLedgerEntry {
+    param(
+        [Parameter(Mandatory)] [string] $RecordDir,
+        [Parameter(Mandatory)] [string] $BackupName,
+        [Parameter(Mandatory)] [string] $Sha256
+    )
+    if ($Sha256 -cnotmatch '^[0-9a-f]{64}$') { throw "Invalid ledger SHA-256 '$Sha256'." }
+    $path = Get-CmBackupLedgerPath -RecordDir $RecordDir
+    $entries = Read-CmBackupLedger -Path $path
+    if ($entries.ContainsKey($BackupName)) {
+        throw "Backup ledger already records '$BackupName' — refusing to rewrite an existing backup entry."
+    }
+    $existing = if (Test-Path -LiteralPath $path -PathType Leaf) { [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) } else { '' }
+    Write-CmProtectedFile -Path $path -Text ($existing + "backup=$BackupName sha256=$Sha256`n") | Out-Null
+}
+
+# Fail closed: a backup with no trusted recorded hash is never restored.
+function Get-CmTrustedBackupHash {
+    param(
+        [Parameter(Mandatory)] [string] $BackupPath,
+        [Parameter(Mandatory)] [string] $RecordDir
+    )
+    $backupDir = Join-Path $RecordDir '.backup'
+    if (-not [string]::Equals((Split-Path -Path $BackupPath -Parent), $backupDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Backup $BackupPath is not inside $backupDir — refusing to restore it."
+    }
+    $name = Split-Path -Path $BackupPath -Leaf
+    $entries = Read-CmBackupLedger -Path (Get-CmBackupLedgerPath -RecordDir $RecordDir)
+    if (-not $entries.ContainsKey($name)) {
+        throw "No trusted recorded SHA-256 for backup '$name' — refusing to restore it (fail closed). Backups taken before the ledger existed cannot be restored by this script."
+    }
+    return $entries[$name]
+}
+
+# Attempt intent lives in its own file so a failed or pre-stop attempt can never
+# overwrite the last successful swap record.
+function Get-CmAttemptRecordPath {
+    param([Parameter(Mandatory)] [string] $RecordPath)
+    return Join-Path (Split-Path -Path (Get-CmSanitizedActivePath -Path $RecordPath) -Parent) 'credit-manager.swap-attempt.txt'
+}
+
+function Get-CmSwapRecordText {
+    param(
+        [Parameter(Mandatory)] [ValidateSet('swap', 'restore')] [string] $Operation,
+        [Parameter(Mandatory)] [string] $ActivePath,
+        [Parameter(Mandatory)] [string] $OriginalSha256,
+        [Parameter(Mandatory)] [string] $CandidateSha256,
+        [Parameter(Mandatory)] [string] $BackupPath
+    )
+    $sanitizedActive = Get-CmSanitizedActivePath -Path $ActivePath
+    $sanitizedBackup = if ($BackupPath -eq '(none)') { '(none)' } else { Get-CmSanitizedActivePath -Path $BackupPath }
+    if ($OriginalSha256 -ne 'none' -and $OriginalSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid original SHA-256 '$OriginalSha256'."
+    }
+    if ($CandidateSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid candidate SHA-256 '$CandidateSha256'."
+    }
+    $lines = @(
+        "operation=$Operation",
+        "active_path=$sanitizedActive",
+        "original_sha256=$OriginalSha256",
+        "candidate_sha256=$CandidateSha256",
+        "backup_path=$sanitizedBackup",
+        "recorded_at=$((Get-Date).ToUniversalTime().ToString('o'))"
+    )
+    return (($lines -join "`n") + "`n")
+}
+
+function Write-CmSwapRecord {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [ValidateSet('swap', 'restore')] [string] $Operation,
+        [Parameter(Mandatory)] [string] $ActivePath,
+        [Parameter(Mandatory)] [string] $OriginalSha256,
+        [Parameter(Mandatory)] [string] $CandidateSha256,
+        [Parameter(Mandatory)] [string] $BackupPath
+    )
+    $recordPath = Get-CmSanitizedActivePath -Path $Path
+    $parent = Split-Path -Path $recordPath -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $text = Get-CmSwapRecordText -Operation $Operation -ActivePath $ActivePath -OriginalSha256 $OriginalSha256 `
+        -CandidateSha256 $CandidateSha256 -BackupPath $BackupPath
+    return (Write-CmProtectedFile -Path $recordPath -Text $text)
+}
+
+function Read-CmSwapRecord {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $fields = [ordered]@{}
+    $lines = [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)
+    foreach ($line in $lines) {
+        if ($line -eq '') { continue }
+        $idx = $line.IndexOf('=')
+        if ($idx -lt 1) { throw "Swap record $Path is malformed (line '$line')." }
+        $fields[$line.Substring(0, $idx)] = $line.Substring($idx + 1)
+    }
+    return [pscustomobject]@{ Path = $Path; Fields = $fields }
+}
+
+function Assert-CpaStopped {
+    # Fail closed: an unreadable process or service table is not proof that CPA
+    # is stopped, so a query failure refuses the change instead of passing.
+    try {
+        $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='cli-proxy-api.exe'")
+        $services = @(Get-CimInstance -ClassName Win32_Service)
+    }
+    catch {
+        throw "Could not prove CPA is stopped ($($_.Exception.Message)). Refusing to change the Credit Manager DLL."
+    }
+    if ($processes.Count -gt 0) {
+        $pids = ($processes | ForEach-Object ProcessId) -join ', '
+        throw "CPA is still running (cli-proxy-api.exe PID $pids). Stop CPA completely before changing the Credit Manager DLL."
+    }
+    $runningServices = @($services | Where-Object {
+        $_.PathName -and $_.State -ne 'Stopped' -and $_.PathName -match '(?i)(^|[\\/"\s])cli-proxy-api\.exe([" ]|$)'
+    })
+    if ($runningServices.Count -gt 0) {
+        throw "CPA service '$($runningServices[0].Name)' is still $($runningServices[0].State). Stop CPA completely before changing the Credit Manager DLL."
+    }
+}
+
+# Structural validation for every backup, including older named ones that have
+# no swap-record hash: a DOS 'MZ' header and a PE signature at e_lfanew.
+function Assert-CmPortableExecutable {
+    param([Parameter(Mandatory)] [string] $Path)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "Backup $Path is not a Windows PE image (missing MZ header) — refusing to use it."
+    }
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($peOffset -lt 64 -or $peOffset -gt ($bytes.Length - 4)) {
+        throw "Backup $Path has an invalid PE header offset — refusing to use it."
+    }
+    if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "Backup $Path has no PE signature — refusing to use it."
+    }
+}
+
+# Exclusive copy of the live DLL into a planned backup name, stamped with the
+# time the backup was taken. Called only after the CPA stop gate has passed.
+function New-CmDllBackup {
+    param(
+        [Parameter(Mandatory)] [string] $SourcePath,
+        [Parameter(Mandatory)] [string] $BackupPath
+    )
+    $backupDir = Split-Path -Path $BackupPath -Parent
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+    [IO.File]::Copy($SourcePath, $BackupPath, $false)
+    [IO.File]::SetCreationTimeUtc($BackupPath, [DateTime]::UtcNow)
+}
+
+function Invoke-CmDllSwap {
+    param(
+        [Parameter(Mandatory)] [string] $TargetPath,
+        [Parameter(Mandatory)] [string] $CandidatePath,
+        [string] $BackupPath,
+        [Parameter(Mandatory)] [string] $RecordPath
+    )
+    $activePath = Get-CmSanitizedActivePath -Path $TargetPath
+    if (-not (Test-Path -LiteralPath $CandidatePath -PathType Leaf)) {
+        throw "Candidate DLL not found: $CandidatePath"
+    }
+    $candidateHash = Get-CmFileSha256 -Path $CandidatePath
+    $targetExists = Test-Path -LiteralPath $activePath -PathType Leaf
+    if ($targetExists) {
+        $originalHash = Get-CmFileSha256 -Path $activePath
+        if ($candidateHash -eq $originalHash) {
+            return [pscustomobject]@{ Changed = $false; TargetPath = $activePath; OriginalSha256 = $originalHash; CandidateSha256 = $candidateHash; BackupPath = $BackupPath }
+        }
+        if (-not $BackupPath -or $BackupPath -eq '(none)') {
+            throw 'An existing DLL requires a planned backup path before it can be swapped.'
+        }
+        $backupFull = Get-CmSanitizedActivePath -Path $BackupPath
+        if ([string]::Equals($backupFull, $activePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Backup path must not be the active DLL path.'
+        }
+        $recordBackup = $backupFull
+    }
+    else {
+        $originalHash = 'none'
+        $recordBackup = '(none)'
+    }
+    $recordDir = Split-Path -Path (Get-CmSanitizedActivePath -Path $RecordPath) -Parent
+    # Intent goes to the attempt file only. The last successful swap record is
+    # not touched until the post-swap hash has verified.
+    Write-CmSwapRecord -Path (Get-CmAttemptRecordPath -RecordPath $RecordPath) -Operation 'swap' -ActivePath $activePath `
+        -OriginalSha256 $originalHash -CandidateSha256 $candidateHash -BackupPath $recordBackup | Out-Null
+    # Fail closed before the backup is taken and before any byte of the live DLL moves.
+    Assert-CpaStopped
+    Assert-CoworkerFileNotInUse -Path $activePath
+    if ($targetExists) {
+        New-CmDllBackup -SourcePath $activePath -BackupPath $recordBackup
+        Assert-CmPortableExecutable -Path $recordBackup
+        Assert-CmBackupHash -BackupPath $recordBackup -ExpectedSha256 $originalHash | Out-Null
+        # Trust entry durable before the live DLL is replaced.
+        Add-CmBackupLedgerEntry -RecordDir $recordDir -BackupName (Split-Path -Path $recordBackup -Leaf) -Sha256 $originalHash
+    }
+    Invoke-CoworkerAtomicFileReplace -SourcePath $CandidatePath -TargetPath $activePath -ExpectedSha256 $candidateHash
+    $finalHash = Get-CmFileSha256 -Path $activePath
+    if ($finalHash -ne $candidateHash) {
+        throw "Post-swap hash verification failed for $activePath (expected $candidateHash, actual $finalHash)."
+    }
+    Write-CmSwapRecord -Path $RecordPath -Operation 'swap' -ActivePath $activePath `
+        -OriginalSha256 $originalHash -CandidateSha256 $candidateHash -BackupPath $recordBackup | Out-Null
+    return [pscustomobject]@{ Changed = $true; TargetPath = $activePath; OriginalSha256 = $originalHash; CandidateSha256 = $candidateHash; BackupPath = $recordBackup }
+}
+
+function Invoke-CmDllRestore {
+    param(
+        [Parameter(Mandatory)] [string] $TargetPath,
+        [Parameter(Mandatory)] [string] $BackupPath,
+        [Parameter(Mandatory)] [string] $RecordPath
+    )
+    $activePath = Get-CmSanitizedActivePath -Path $TargetPath
+    $backupFull = Get-CmSanitizedActivePath -Path $BackupPath
+    if (-not (Test-Path -LiteralPath $backupFull -PathType Leaf)) {
+        throw "Backup DLL not found: $backupFull"
+    }
+    if ([string]::Equals($backupFull, $activePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Backup path must not be the active DLL path.'
+    }
+    $recordDir = Split-Path -Path (Get-CmSanitizedActivePath -Path $RecordPath) -Parent
+    # Every restore, older named backups included, needs a trusted recorded hash
+    # and a matching backup. Valid PE structure alone is never sufficient.
+    $trustedHash = Get-CmTrustedBackupHash -BackupPath $backupFull -RecordDir $recordDir
+    Assert-CmPortableExecutable -Path $backupFull
+    $backupHash = Get-CmFileSha256 -Path $backupFull
+    if ($backupHash -ne $trustedHash) {
+        throw "Backup hash mismatch for $backupFull (trusted $trustedHash, actual $backupHash) — aborting before restore."
+    }
+    $currentHash = if (Test-Path -LiteralPath $activePath -PathType Leaf) { Get-CmFileSha256 -Path $activePath } else { 'none' }
+    if ($currentHash -eq $backupHash) {
+        return [pscustomobject]@{ Changed = $false; TargetPath = $activePath; OriginalSha256 = $currentHash; CandidateSha256 = $backupHash; BackupPath = $backupFull }
+    }
+    Assert-CpaStopped
+    Assert-CoworkerFileNotInUse -Path $activePath
+    Write-CmSwapRecord -Path (Get-CmAttemptRecordPath -RecordPath $RecordPath) -Operation 'restore' -ActivePath $activePath `
+        -OriginalSha256 $currentHash -CandidateSha256 $backupHash -BackupPath $backupFull | Out-Null
+    Invoke-CoworkerAtomicFileReplace -SourcePath $backupFull -TargetPath $activePath -ExpectedSha256 $backupHash
+    $finalHash = Get-CmFileSha256 -Path $activePath
+    if ($finalHash -ne $backupHash) {
+        throw "Post-restore hash verification failed for $activePath (expected $backupHash, actual $finalHash)."
+    }
+    Write-CmSwapRecord -Path $RecordPath -Operation 'restore' -ActivePath $activePath `
+        -OriginalSha256 $currentHash -CandidateSha256 $backupHash -BackupPath $backupFull | Out-Null
+    return [pscustomobject]@{ Changed = $true; TargetPath = $activePath; OriginalSha256 = $currentHash; CandidateSha256 = $backupHash; BackupPath = $backupFull }
+}
+
+if ($FunctionsOnly) { return }
+
 Assert-Pwsh7
 
 # Validated before any path derivation or filesystem work. Restore needs no
 # release, so the tag is only required (and checked) for the download path.
+# Operator-declared active DLL: record the verified running path BEFORE CPA is
+# stopped. Declaration only. No backup, no swap, no stop check, no swap metadata.
+if ($RecordActivePath) {
+    if ($RestoreBackup -or $CreditManagerVersion -or -not $CreditTargetPath) {
+        throw '-RecordActivePath records only an explicit -CreditTargetPath. It does not download, restore or derive a path.'
+    }
+    Assert-Administrator
+    $declaredFile = Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $CreditTargetPath
+    Write-Host "Declared active Credit Manager DLL: $CreditTargetPath"
+    Write-Host "  declaration: $declaredFile"
+    Write-Host 'Stop CPA, then run the swap or restore with the same -CreditTargetPath (or with no path to use this declaration).'
+    return
+}
 $creditRelease = $null
 if (-not $RestoreBackup) {
     if (-not $CreditManagerVersion) {
@@ -67,7 +514,6 @@ if (-not $RestoreBackup) {
 }
 
 Assert-Administrator
-
 
 # ---------------------------------------------------------------------------
 # Derivation. CPA resolves a relative plugins.dir against its process working
@@ -307,9 +753,22 @@ function Resolve-CreditTargetPath {
     throw "Ambiguous credit-manager.dll location — found $($unique.Count) candidates:`n$($unique -join "`n")`nPass -CreditTargetPath explicitly to pick one."
 }
 
+$declarationPath = Get-CmDeclarationPath
 if (-not $CreditTargetPath) {
-    $CreditTargetPath = Resolve-CreditTargetPath
+    $declaredTarget = Read-CmDeclaredActivePath -DeclarationPath $declarationPath
+    if ($declaredTarget) {
+        Write-Host "  using the operator-declared active DLL: $declaredTarget"
+        $CreditTargetPath = $declaredTarget
+    }
+    else {
+        $CreditTargetPath = Resolve-CreditTargetPath
+    }
 }
+Assert-CmDeclaredActivePath -DeclarationPath $declarationPath -ActivePath $CreditTargetPath
+# Sanitize BEFORE any path-derived record or file work: a path with control
+# characters could otherwise break the swap record's line grammar or point at
+# something other than the intended active DLL.
+$CreditTargetPath = Get-CmSanitizedActivePath -Path $CreditTargetPath
 if (-not (Test-Path -LiteralPath $CreditTargetPath -PathType Leaf) -and -not $RestoreBackup) {
     if ($CreateTarget) {
         # LiteralPath alone already returns the parent; -Parent is not valid
@@ -328,6 +787,7 @@ Write-Host "  target: $CreditTargetPath"
 
 $targetDir = Split-Path -LiteralPath $CreditTargetPath
 $backupDir = Join-Path $targetDir '.backup'
+$swapRecordPath = Join-Path $targetDir 'credit-manager.swap-record.txt'
 
 if ($RestoreBackup) {
     if (-not (Test-Path -LiteralPath $backupDir -PathType Container)) {
@@ -353,8 +813,15 @@ if ($RestoreBackup) {
         $backupFile = $candidates[0].FullName
     }
     Write-Step "Restoring Credit Manager DLL from $backupFile"
-    Copy-Item -LiteralPath $backupFile -Destination $CreditTargetPath -Force -ErrorAction Stop
-    Write-Host 'Credit Manager DLL restored. Start CPA and pass the pricing gate before running Coworker — the probe is the proof the right DLL is live.' -ForegroundColor Green
+    # Invoke-CmDllRestore enforces the CPA stop gate before touching the record or bytes.
+    $restoreResult = Invoke-CmDllRestore -TargetPath $CreditTargetPath -BackupPath $backupFile -RecordPath $swapRecordPath
+    Write-Host "  swap record: $swapRecordPath"
+    if ($restoreResult.Changed) {
+        Write-Host 'Credit Manager DLL restored. Start CPA and pass the pricing gate before running Coworker — the probe is the proof the right DLL is live.' -ForegroundColor Green
+    }
+    else {
+        Write-Host 'No change: the live Credit Manager DLL is already byte-identical to the selected backup. Nothing was written.' -ForegroundColor Green
+    }
     return
 }
 
@@ -376,47 +843,34 @@ try {
     $candidate = Get-ChildItem -Path $stageDir -Recurse -Filter 'credit-manager.dll' | Select-Object -First 1
     if (-not $candidate) { throw 'credit-manager.dll missing inside the release zip' }
 
-    # No-op detection: identical bytes means there is nothing to swap, and no
-    # backup should be burned on a no-op.
-    $candidateHash = (Get-FileHash -LiteralPath $candidate.FullName -Algorithm SHA256).Hash
+    # No-op detection before any backup or stop gate: identical bytes mean there
+    # is nothing to swap and no backup should be burned on a no-op.
+    $candidateHash = Get-CmFileSha256 -Path $candidate.FullName
     if (Test-Path -LiteralPath $CreditTargetPath -PathType Leaf) {
-        $targetHash = (Get-FileHash -LiteralPath $CreditTargetPath -Algorithm SHA256).Hash
+        $targetHash = Get-CmFileSha256 -Path $CreditTargetPath
         if ($candidateHash -eq $targetHash) {
-            Write-Host 'Target DLL is already byte-identical to the requested release — nothing to do.' -ForegroundColor Green
+            Write-Host 'No change: the live Credit Manager DLL is already byte-identical to the requested release. Nothing was backed up, swapped or recorded.' -ForegroundColor Green
             return
         }
-
-        Write-Step "Backing up current DLL into $backupDir"
-        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-        # Exclusive create: Test-Path-then-copy has a race where two invocations
-        # pick the same absent name and one silently overwrites the other's
-        # backup. [IO.File]::Copy with overwrite=false fails instead, and the
-        # collision path then earns a unique suffix.
+        # Planned name only: the backup is created by Invoke-CmDllSwap after the
+        # CPA stop gate. The exclusive copy never overwrites an existing backup.
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
         $backupFile = Join-Path $backupDir "credit-manager-$stamp.dll"
-        try {
-            [IO.File]::Copy($CreditTargetPath, $backupFile, $false)
-            # Copy preserves the source's write time but NOT creation time;
-            # restore ordering relies on creation time meaning "when this
-            # backup was taken", so stamp it explicitly right after creation.
-            [IO.File]::SetCreationTimeUtc($backupFile, [DateTime]::UtcNow)
-        }
-        catch [System.IO.IOException] {
+        if (Test-Path -LiteralPath $backupFile) {
             $backupFile = Join-Path $backupDir ("credit-manager-$stamp-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.dll')
-            [IO.File]::Copy($CreditTargetPath, $backupFile, $false)
-            # Copy preserves the source's write time but NOT creation time;
-            # restore ordering relies on creation time meaning "when this
-            # backup was taken", so stamp it explicitly right after creation.
-            [IO.File]::SetCreationTimeUtc($backupFile, [DateTime]::UtcNow)
         }
     }
     else {
         # First-time install: there is no previous DLL to preserve.
-        $backupFile = '(none — first install)'
+        $backupFile = '(none)'
     }
 
     Write-Step "Swapping DLL at $CreditTargetPath"
-    Copy-Item -LiteralPath $candidate.FullName -Destination $CreditTargetPath -Force -ErrorAction Stop
+    $swapResult = Invoke-CmDllSwap -TargetPath $CreditTargetPath -CandidatePath $candidate.FullName -BackupPath $backupFile -RecordPath $swapRecordPath
+    if (-not $swapResult.Changed) {
+        Write-Host 'No change: the live Credit Manager DLL is already byte-identical to the requested release.' -ForegroundColor Green
+        return
+    }
 }
 finally {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -426,4 +880,5 @@ Write-Host ''
 Write-Host 'Credit Manager DLL updated.' -ForegroundColor Green
 Write-Host "  target: $CreditTargetPath"
 Write-Host "  backup: $backupFile"
+Write-Host "  record: $swapRecordPath"
 Write-Host 'Next: start CPA and pass the pricing/effective gate. The probe is the ground truth — a wrong target would still serve the old plugin.'

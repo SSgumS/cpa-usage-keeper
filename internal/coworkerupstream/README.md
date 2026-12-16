@@ -25,6 +25,13 @@ effective pricing — passes through this package (ref: DL-004, DL-005, DL-007).
 - Key revalidation probes `lookup/data?recent_only=1&page_size=1`; zero usage
   and zero balance are valid states, and errors classify into invalid key
   (401) versus upstream failure (503) (ref: DL-004).
+- Key inventory fetch pages admin `GET credit-manager/keys` with
+  `page_size=100` and caps at 1000 pages. A round is complete only when every
+  page is 200 with echoed `page`/`page_size`/`total`/`total_pages` staying
+  constant, unique ids equal `total`, and kids are unique and well-formed
+  base32 (16 chars, 10-byte decoded). Items decode only `id`, `kid`,
+  `enabled`, `revoked_at`, `expires_at`, and `created_at`; bodies and keys
+  never appear in errors (ref: DL-008).
 - History stays with the original key identity: a replacement key (new `kid`)
   is a new principal (`cmk:<kid>`) and does not inherit the prior key's
   events — deliberate spec decision, not a gap.

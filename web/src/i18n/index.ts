@@ -114,7 +114,22 @@ const resources = {
         sync: {
           never: 'never synced',
           stale: 'stale',
-          data_stale: 'Data is stale — showing last complete sync state'
+          data_stale: 'Data is stale — showing last complete sync state',
+          state_awaiting_first_sync: 'Awaiting first sync',
+          state_fresh: 'Fresh',
+          state_stale: 'Stale',
+          awaiting_first_sync: 'Awaiting first sync — local data will appear after the first successful read from Main Keeper',
+          source_unavailable: 'Main Keeper source is unavailable — retrying automatically',
+          last_attempt: 'Last attempt',
+          last_attempt_none: 'No sync attempt yet'
+        },
+        cost: {
+          provisional: 'provisional',
+          unknown: 'unknown',
+          pending: 'awaiting price',
+          provisional_hint: 'Pricing service is unreachable; shown at the last known rate and will be revised on recovery',
+          unknown_hint: 'Model has no valid price — amount is unknown, not zero',
+          pending_hint: 'No rate is available yet — amount is awaiting price, not zero'
         },
         units: {
           ms: '{{value}} ms',
@@ -130,7 +145,11 @@ const resources = {
           input_tokens: 'Input',
           output_tokens: 'Output',
           cost_partial: '+{{count}} unpriced',
-          cost_partial_hint: 'Some events have unknown cost — the total is partial'
+          cost_partial_hint: 'Some events have unknown cost — the total is partial',
+          cost_provisional: '{{count}} provisional',
+          cost_provisional_hint: 'Some amounts are provisional and will be revised after pricing recovers',
+          cost_pending: '{{count}} awaiting price',
+          cost_pending_hint: 'Some events have no rate yet; amounts will be settled after pricing recovers'
         },
         realtime: {
           title: 'Realtime',
@@ -1423,7 +1442,22 @@ const resources = {
         sync: {
           never: '从未同步',
           stale: '已过期',
-          data_stale: '数据已过期——展示最近一次完整同步的状态'
+          data_stale: '数据已过期——展示最近一次完整同步的状态',
+          state_awaiting_first_sync: '等待首次同步',
+          state_fresh: '最新',
+          state_stale: '已过期',
+          awaiting_first_sync: '等待首次同步——首次成功读取 Main Keeper 后才会显示本地数据',
+          source_unavailable: 'Main Keeper 数据源不可用——正在自动重试',
+          last_attempt: '最近尝试',
+          last_attempt_none: '尚未尝试同步'
+        },
+        cost: {
+          provisional: '暂定',
+          unknown: '未知',
+          pending: '等待定价',
+          provisional_hint: '定价服务不可达；按最近已知费率显示，恢复后将重新计算',
+          unknown_hint: '该模型没有有效价格——金额未知，并非零',
+          pending_hint: '暂无费率——金额等待定价，并非零'
         },
         units: {
           ms: '{{value}} 毫秒',
@@ -1439,7 +1473,11 @@ const resources = {
           input_tokens: '输入',
           output_tokens: '输出',
           cost_partial: '+{{count}} 未计价',
-          cost_partial_hint: '部分事件费用未知——总额为不完全统计'
+          cost_partial_hint: '部分事件费用未知——总额为不完全统计',
+          cost_provisional: '{{count}} 暂定',
+          cost_provisional_hint: '部分金额为暂定值，定价恢复后将重新计算',
+          cost_pending: '{{count}} 等待定价',
+          cost_pending_hint: '部分事件暂无费率，定价恢复后将结算'
         },
         realtime: {
           title: '实时',
@@ -2732,7 +2770,22 @@ const resources = {
         sync: {
           never: '從未同步',
           stale: '已過期',
-          data_stale: '資料已過期——顯示最近一次完整同步的狀態'
+          data_stale: '資料已過期——顯示最近一次完整同步的狀態',
+          state_awaiting_first_sync: '等待首次同步',
+          state_fresh: '最新',
+          state_stale: '已過期',
+          awaiting_first_sync: '等待首次同步——首次成功讀取 Main Keeper 後才會顯示本機資料',
+          source_unavailable: 'Main Keeper 資料來源不可用——正在自動重試',
+          last_attempt: '最近嘗試',
+          last_attempt_none: '尚未嘗試同步'
+        },
+        cost: {
+          provisional: '暫定',
+          unknown: '未知',
+          pending: '等待定價',
+          provisional_hint: '定價服務不可達；依最近已知費率顯示，恢復後將重新計算',
+          unknown_hint: '該模型沒有有效價格——金額未知，並非零',
+          pending_hint: '尚無費率——金額等待定價，並非零'
         },
         units: {
           ms: '{{value}} 毫秒',
@@ -2748,7 +2801,11 @@ const resources = {
           input_tokens: '輸入',
           output_tokens: '輸出',
           cost_partial: '+{{count}} 未計價',
-          cost_partial_hint: '部分事件費用未知——總額為不完全統計'
+          cost_partial_hint: '部分事件費用未知——總額為不完全統計',
+          cost_provisional: '{{count}} 暫定',
+          cost_provisional_hint: '部分金額為暫定值，定價恢復後將重新計算',
+          cost_pending: '{{count}} 等待定價',
+          cost_pending_hint: '部分事件尚無費率，定價恢復後將結算'
         },
         realtime: {
           title: '即時',

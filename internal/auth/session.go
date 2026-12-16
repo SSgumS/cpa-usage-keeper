@@ -30,6 +30,12 @@ type SessionStore interface {
 	DeleteExpired(time.Time) error
 }
 
+// coworkerKIDDeleter is implemented by stores that can revoke persisted coworker
+// sessions for one key id, optionally only those created before a cutoff.
+type coworkerKIDDeleter interface {
+	DeleteByCoworkerKID(string, time.Time) (int64, error)
+}
+
 type GormSessionStore struct {
 	db *gorm.DB
 }
@@ -143,6 +149,34 @@ func (s *GormSessionStore) DeleteByTokenHash(tokenHash string) (int64, error) {
 		return 0, fmt.Errorf("auth session store is not configured")
 	}
 	result := s.db.Unscoped().Where("token_hash = ?", tokenHash).Delete(&entities.AuthSession{})
+	return result.RowsAffected, result.Error
+}
+
+// DeleteByCoworkerKID removes persisted coworker sessions for a kid; a
+// non-zero createdBefore limits deletion to sessions created before the cutoff.
+// (ref: DL-009)
+func (s *GormSessionStore) DeleteByCoworkerKID(kid string, createdBefore time.Time) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, fmt.Errorf("auth session store is not configured")
+	}
+	if kid == "" {
+		return 0, nil
+	}
+	var rows []entities.AuthSession
+	if err := s.db.Where("role = ? AND coworker_kid = ?", string(RoleCoworker), kid).Find(&rows).Error; err != nil {
+		return 0, err
+	}
+	hashes := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if !createdBefore.IsZero() && !row.CreatedAt.Before(createdBefore) {
+			continue
+		}
+		hashes = append(hashes, row.TokenHash)
+	}
+	if len(hashes) == 0 {
+		return 0, nil
+	}
+	result := s.db.Unscoped().Where("token_hash IN ?", hashes).Delete(&entities.AuthSession{})
 	return result.RowsAffected, result.Error
 }
 
@@ -312,6 +346,11 @@ type SessionManager struct {
 	pendingActivity       map[string]sessionActivityUpdate
 	activityWriterRunning bool
 	oidcPolicy            OIDCSessionPolicy
+	// pendingCoworkerRevocations holds, per kid, the widest cutoff whose store
+	// deletion has not succeeded yet. Sessions created before the cutoff stay
+	// denied, so a failed delete cannot resurrect them; sessions created after
+	// it (a later re-enable login) are unaffected. Bounded by maxPendingCoworkerRevocations.
+	pendingCoworkerRevocations map[string]time.Time
 }
 
 // OIDCSessionPolicy 只用当前启动配置复检本地会话，不调用身份平台。
@@ -329,6 +368,9 @@ func (m *SessionManager) SetOIDCPolicy(policy OIDCSessionPolicy) {
 }
 
 func (m *SessionManager) sessionAllowedLocked(session Session) bool {
+	if m.coworkerRevokedLocked(session) {
+		return false
+	}
 	if session.Source == SessionSourceStandard || session.Source == SessionSourceEmbed {
 		return true
 	}
@@ -415,10 +457,7 @@ func (m *SessionManager) create(session Session, metadata SessionClientMetadata)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.cleanupExpiredLocked()
-	if !m.sessionAllowedLocked(session) {
-		return "", time.Time{}, fmt.Errorf("OIDC session is not permitted by current configuration")
-	}
+	logExpiredCleanupFailure(m.cleanupExpiredLocked())
 	now := m.now()
 	expiresAt := now.Add(m.ttl)
 	metadata = normalizeSessionClientMetadata(metadata)
@@ -429,6 +468,12 @@ func (m *SessionManager) create(session Session, metadata SessionClientMetadata)
 	session.LastSeenAt = now
 	session.ExpiresAt = expiresAt
 	session.CreatedAt = now
+	if session.Role == RoleCoworker {
+		m.retryPendingCoworkerRevocationLocked(session.CoworkerKID)
+	}
+	if !m.sessionAllowedLocked(session) {
+		return "", time.Time{}, fmt.Errorf("OIDC session is not permitted by current configuration")
+	}
 	if m.store != nil {
 		if err := m.store.Save(token, session); err != nil {
 			return "", time.Time{}, fmt.Errorf("save auth session: %w", err)
@@ -537,7 +582,7 @@ func (m *SessionManager) List() []SessionRecord {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.cleanupExpiredLocked()
+	logExpiredCleanupFailure(m.cleanupExpiredLocked())
 	if m.store != nil {
 		records, err := m.store.List(m.now())
 		if err != nil {
@@ -606,7 +651,7 @@ func (m *SessionManager) UpdateAdminAliasByTokenHash(tokenHash, alias string) bo
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanupExpiredLocked()
+	logExpiredCleanupFailure(m.cleanupExpiredLocked())
 
 	updated := false
 	if m.store != nil {
@@ -640,7 +685,7 @@ func (m *SessionManager) getPersisted(token string) (Session, bool) {
 		if !session.ExpiresAt.After(m.now()) || !m.sessionAllowedLocked(session) {
 			delete(m.sessions, token)
 			if err := m.store.Delete(token); err != nil {
-				panic(fmt.Errorf("delete auth session: %w", err))
+				logrus.WithError(err).Warn("delete denied auth session failed; request remains denied")
 			}
 			return Session{}, false
 		}
@@ -649,14 +694,16 @@ func (m *SessionManager) getPersisted(token string) (Session, bool) {
 
 	session, ok, err := m.store.Get(token)
 	if err != nil {
-		panic(fmt.Errorf("load auth session: %w", err))
+		// Fail closed: a load failure denies the request instead of crashing the server.
+		logrus.WithError(err).Warn("load auth session failed; denying request")
+		return Session{}, false
 	}
 	if !ok {
 		return Session{}, false
 	}
 	if !session.ExpiresAt.After(m.now()) || !m.sessionAllowedLocked(session) {
 		if err := m.store.Delete(token); err != nil {
-			panic(fmt.Errorf("delete auth session: %w", err))
+			logrus.WithError(err).Warn("delete denied auth session failed; session stays denied and is retried on next load")
 		}
 		return Session{}, false
 	}
@@ -672,7 +719,7 @@ func (m *SessionManager) DeleteByTokenHash(tokenHash string) RevokeResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.cleanupExpiredLocked()
+	logExpiredCleanupFailure(m.cleanupExpiredLocked())
 	result := RevokeResult{}
 	for token := range m.sessions {
 		if sessionTokenHash(token) != tokenHash {
@@ -693,11 +740,137 @@ func (m *SessionManager) DeleteByTokenHash(tokenHash string) RevokeResult {
 	return result
 }
 
+// DeleteCoworkerSessionsByKID revokes every coworker session for kid in cache
+// and store, optionally only those created before a cutoff. Cache revocation
+// is applied even when the store fails; persisted rows left behind by a failed
+// store delete are retried by the next inventory refresh that observes them.
+// (ref: DL-009)
+func (m *SessionManager) DeleteCoworkerSessionsByKID(kid string, createdBefore time.Time) (RevokeResult, error) {
+	if m == nil || kid == "" {
+		return RevokeResult{}, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var errs []error
+	if err := m.cleanupExpiredLocked(); err != nil {
+		errs = append(errs, err)
+	}
+	result := RevokeResult{}
+	for token, session := range m.sessions {
+		if session.Role != RoleCoworker || session.CoworkerKID != kid {
+			continue
+		}
+		if !createdBefore.IsZero() && !session.CreatedAt.Before(createdBefore) {
+			continue
+		}
+		delete(m.sessions, token)
+		delete(m.pendingActivity, token)
+		result.Deleted++
+	}
+	if m.store != nil {
+		deleter, ok := m.store.(coworkerKIDDeleter)
+		var deleteErr error
+		if !ok {
+			deleteErr = fmt.Errorf("auth session store lacks coworker kid deletion")
+		} else if deleted, err := deleter.DeleteByCoworkerKID(kid, createdBefore); err != nil {
+			deleteErr = fmt.Errorf("delete coworker sessions by kid: %w", err)
+		} else {
+			m.settlePendingCoworkerRevocationLocked(kid, createdBefore)
+			if int(deleted) > result.Deleted {
+				result.Deleted = int(deleted)
+			}
+		}
+		if deleteErr != nil {
+			errs = append(errs, deleteErr)
+			if err := m.recordPendingCoworkerRevocationLocked(kid, createdBefore); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		logrus.WithError(err).WithField("kid", kid).Warn("coworker session revocation incomplete; retry on next inventory refresh")
+		return result, err
+	}
+	return result, nil
+}
+
+// maxPendingCoworkerRevocations bounds the retry set. Kids come from the local key
+// inventory, so reaching the bound means that many coworker revocations are failing.
+const maxPendingCoworkerRevocations = 1024
+
+// pendingRevocationMargin keeps a zero-cutoff revocation from covering a login
+// that happens within the same storage-precision tick as the revocation.
+const pendingRevocationMargin = time.Second
+
+// recordPendingCoworkerRevocationLocked keeps the widest outstanding cutoff per kid.
+// A zero cutoff (every session) is stored as the current instant, so logins made
+// after the revocation are never covered by it.
+func (m *SessionManager) recordPendingCoworkerRevocationLocked(kid string, createdBefore time.Time) error {
+	cutoff := createdBefore
+	if cutoff.IsZero() {
+		cutoff = m.now().Add(pendingRevocationMargin)
+	}
+	if m.pendingCoworkerRevocations == nil {
+		m.pendingCoworkerRevocations = make(map[string]time.Time)
+	}
+	if existing, ok := m.pendingCoworkerRevocations[kid]; ok {
+		if cutoff.After(existing) {
+			m.pendingCoworkerRevocations[kid] = cutoff
+		}
+		return nil
+	}
+	if len(m.pendingCoworkerRevocations) >= maxPendingCoworkerRevocations {
+		return fmt.Errorf("pending coworker revocation capacity %d reached; kid revocation not tracked for retry", maxPendingCoworkerRevocations)
+	}
+	m.pendingCoworkerRevocations[kid] = cutoff
+	return nil
+}
+
+// settlePendingCoworkerRevocationLocked clears pending revocations that a
+// successful store delete with this cutoff has fully covered.
+func (m *SessionManager) settlePendingCoworkerRevocationLocked(kid string, createdBefore time.Time) {
+	pending, ok := m.pendingCoworkerRevocations[kid]
+	if !ok {
+		return
+	}
+	if createdBefore.IsZero() || !pending.After(createdBefore) {
+		delete(m.pendingCoworkerRevocations, kid)
+	}
+}
+
+// retryPendingCoworkerRevocationLocked re-attempts the persisted delete for one kid
+// before a login is issued, including kids that were re-enabled. On failure the
+// older sessions stay denied and the new login (created after the cutoff) proceeds.
+func (m *SessionManager) retryPendingCoworkerRevocationLocked(kid string) {
+	cutoff, ok := m.pendingCoworkerRevocations[kid]
+	if !ok || m.store == nil {
+		return
+	}
+	deleter, ok := m.store.(coworkerKIDDeleter)
+	if !ok {
+		return
+	}
+	if _, err := deleter.DeleteByCoworkerKID(kid, cutoff); err != nil {
+		logrus.WithError(err).WithField("kid", kid).Warn("pending coworker revocation retry failed; older sessions stay denied")
+		return
+	}
+	delete(m.pendingCoworkerRevocations, kid)
+}
+
+func (m *SessionManager) coworkerRevokedLocked(session Session) bool {
+	if session.Role != RoleCoworker {
+		return false
+	}
+	cutoff, ok := m.pendingCoworkerRevocations[session.CoworkerKID]
+	return ok && session.CreatedAt.Before(cutoff)
+}
+
 func (m *SessionManager) DeleteByRole(role Role) RevokeResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.cleanupExpiredLocked()
+	logExpiredCleanupFailure(m.cleanupExpiredLocked())
 	result := RevokeResult{}
 	for token, session := range m.sessions {
 		if session.Role != role {
@@ -732,23 +905,36 @@ func (m *SessionManager) Delete(token string) {
 	}
 }
 
-func (m *SessionManager) CleanupExpired() {
+// CleanupExpired removes expired sessions from memory and store and returns a
+// store failure instead of panicking.
+func (m *SessionManager) CleanupExpired() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanupExpiredLocked()
+	return m.cleanupExpiredLocked()
 }
 
-func (m *SessionManager) cleanupExpiredLocked() {
+// cleanupExpiredLocked drops expired sessions from memory and store. Expired
+// rows are inert because validation checks ExpiresAt, so a store failure is
+// returned for the caller to decide rather than aborting unrelated work.
+func (m *SessionManager) cleanupExpiredLocked() error {
 	now := m.now()
 	for token, session := range m.sessions {
 		if !session.ExpiresAt.After(now) {
 			delete(m.sessions, token)
 		}
 	}
-	if m.store != nil {
-		if err := m.store.DeleteExpired(now); err != nil {
-			panic(fmt.Errorf("delete expired auth sessions: %w", err))
-		}
+	if m.store == nil {
+		return nil
+	}
+	if err := m.store.DeleteExpired(now); err != nil {
+		return fmt.Errorf("delete expired auth sessions: %w", err)
+	}
+	return nil
+}
+
+func logExpiredCleanupFailure(err error) {
+	if err != nil {
+		logrus.WithError(err).Warn("auth session expiry cleanup failed")
 	}
 }
 

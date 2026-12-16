@@ -5,6 +5,14 @@
 # The gates below prove DL-010 independence and the DL-002 read-only boundary on a live host.
 set -euo pipefail
 
+# The check starts the coworker service, waits through a sync round, and swaps
+# the live binary for a rollback drill. It is safe only on a disposable host;
+# require an explicit acknowledgement before anything else runs.
+if [[ "${COWORKER_DEPLOY_CHECK_DISPOSABLE_HOST:-}" != "1" ]]; then
+  echo "REFUSING: coworker_deploy_check.sh starts services and performs a live binary rollback drill. Run it only on a disposable host, with COWORKER_DEPLOY_CHECK_DISPOSABLE_HOST=1 set." >&2
+  exit 1
+fi
+
 COWORKER_ENV="${1:-/srv/cpa-coworker-keeper/.env}"
 INCUMBENT_DB="${INCUMBENT_DB:-/srv/cpa-usage-keeper/data/app.db}"
 INCUMBENT_PORT="${INCUMBENT_PORT:-8080}"

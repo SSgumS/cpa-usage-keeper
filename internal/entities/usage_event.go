@@ -55,9 +55,11 @@ type UsageEvent struct {
 	AccountingVersion json.RawMessage `gorm:"-" json:"-"`
 	TokenBreakdown    json.RawMessage `gorm:"-" json:"-"`
 	// 费用回填前保持 NULL；正常入库必须同时明确金额与可用性。
-	CostUSD       *float64  `gorm:"column:cost_usd;type:real"`
-	CostAvailable *bool     `gorm:"column:cost_available;type:boolean"`
-	CreatedAt     time.Time `gorm:"serializer:storageTime"`
+	CostUSD       *float64 `gorm:"column:cost_usd;type:real"`
+	CostAvailable *bool    `gorm:"column:cost_available;type:boolean"`
+	// CostStatus 取值 final/unknown/provisional/pending；NULL 表示历史行，按 cost_available 推导。
+	CostStatus *string   `gorm:"column:cost_status"`
+	CreatedAt  time.Time `gorm:"serializer:storageTime"`
 
 	// 以下列把 coworker 事件绑定到主库身份与插入时定价：历史费用不可变，
 	// pricing revision 只影响之后插入的事件。(ref: DL-003, DL-005, DL-006)

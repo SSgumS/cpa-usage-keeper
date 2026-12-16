@@ -8,10 +8,12 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"cpa-usage-keeper/internal/api"
 	"cpa-usage-keeper/internal/auth"
 	"cpa-usage-keeper/internal/config"
+	"cpa-usage-keeper/internal/coworkerauth"
 	"cpa-usage-keeper/internal/coworkerpricing"
 	"cpa-usage-keeper/internal/coworkersync"
 	"cpa-usage-keeper/internal/coworkerupstream"
@@ -95,6 +97,8 @@ type App struct {
 	CoworkerPricingSync Runner
 	// CoworkerAccountsSync 周期刷新连接账户快照；不完整抓取不会替换上一份完整快照。
 	CoworkerAccountsSync Runner
+	// CoworkerInventorySync 周期刷新本地 key 清单并触发吊销回调。
+	CoworkerInventorySync Runner
 
 	backgroundCancel  context.CancelFunc
 	backgroundContext context.Context
@@ -103,6 +107,9 @@ type App struct {
 	serveStartup      bool
 	ingestStarted     bool
 }
+
+// coworkerInventoryInterval 是离线条目 key 清单刷新周期；吊销在首次健康刷新后生效。
+const coworkerInventoryInterval = 5 * time.Minute
 
 // newUsageRecentEventCache 是最近事件缓存构造入口，测试可替换它来覆盖缓存初始化失败路径。
 var newUsageRecentEventCache = repository.NewUsageRecentEventCache
@@ -266,7 +273,9 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	var coworkerScheduler Runner
 	var pricingSyncRunner Runner
 	var coworkerAccountsSyncRunner Runner
+	var coworkerInventorySyncRunner Runner
 	var coworkerProviders *api.CoworkerProviders
+	var coworkerUpstreamClient *coworkerupstream.Client
 	defer func() {
 		if !prepared && coworkerScheduler != nil {
 			// Startup errors before ready transfer leave source ownership here rather than in App.Close.
@@ -277,19 +286,37 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	}()
 	if cfg.MainSQLitePath != "" {
 		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify)
+		coworkerUpstreamClient = upstreamClient
 		pricingSnapshotStore := coworkerpricing.NewSnapshotStore(db)
 		pricingSync := coworkerpricing.NewSyncRunner(upstreamClient, pricingSnapshotStore, cfg.SyncInterval)
 		pricingSyncRunner = pricingSync
 		costCalculator := coworkerpricing.NewCostEngine(pricingSnapshotStore, cfg.PricingStaleAfter)
-		sourceReader, err := coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
-		if err != nil {
-			return nil, fmt.Errorf("open coworker source sqlite: %w", err)
-		}
-		// 计价配对来自源库（不是 coworker 事件）：插入时计价不可变，若只在事件
-		// 落库后才发现配对，整个首次回填会永久缺失费用。同步快照本身仍是
-		// 全部或全无——配对解析失败时保留上一份完整快照。
-		pricingSync.SetPairsProvider(func(ctx context.Context) ([]coworkerupstream.EffectivePair, error) {
-			pairs, err := sourceReader.ReadDistinctProviderModels(ctx, 1000)
+		settler := coworkerpricing.NewSettler(coworkerpricing.SettlerOptions{
+			Store:      pricingSnapshotStore,
+			DB:         db,
+			Gate:       usageAggregationRunner,
+			StaleAfter: cfg.PricingStaleAfter,
+		})
+		pricingSync.SetSettlement(settler.Run)
+		// 主库在启动期可能缺席：打开器只创建惰性连接，同步调度器每轮重试；
+		// 路由装配与本地读取完全不依赖主库连接。
+		scheduler := coworkersync.NewSchedulerWithOpener(func(ctx context.Context) (*coworkersync.SourceReader, error) {
+			return coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
+		}, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
+			WarmupPricing:      func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
+			Interval:           cfg.SyncInterval,
+			ReadOverlap:        cfg.SyncReadOverlap,
+			StaleAfter:         cfg.SyncStaleAfter,
+			RepairLookback:     cfg.SyncRepairLookback,
+			WorkDir:            cfg.WorkDir,
+			MainSQLitePath:     cfg.MainSQLitePath,
+			CoworkerSQLitePath: cfg.SQLitePath,
+		})
+		coworkerScheduler = scheduler
+		// 计价配对来自本地待定价/临时行与主库已有配对的并集：插入时计价
+		// 不可变，主库缺席时本地配对仍保证可对账行继续请求报价。
+		pricingSync.SetMainPairs(func(ctx context.Context) ([]coworkerupstream.EffectivePair, error) {
+			pairs, err := scheduler.DistinctProviderModels(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -299,22 +326,24 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			}
 			return effective, nil
 		})
-		coworkerScheduler = coworkersync.NewScheduler(sourceReader, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
-			WarmupPricing:  func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
-			Interval:       cfg.SyncInterval,
-			ReadOverlap:    cfg.SyncReadOverlap,
-			StaleAfter:     cfg.SyncStaleAfter,
-			RepairLookback: cfg.SyncRepairLookback,
-		})
 		// 路由读取与后台刷新必须共享同一个快照缓存；否则后台任务写入的完整
 		// auth-quotas 快照永远不会到达 coworker API。刷新节奏沿用同步间隔，
 		// 15 分钟 stale 阈值只是展示语义，不是抓取节奏。
 		accountsCache := api.NewConnectedAccountsCache(cfg.SyncStaleAfter)
 		coworkerProviders = &api.CoworkerProviders{
-			DB:                  db,
-			SyncState:           coworkersync.NewSyncStateStore(db),
-			SyncStaleAfter:      cfg.SyncStaleAfter,
-			Upstream:            upstreamClient,
+			DB:             db,
+			SyncState:      coworkersync.NewSyncStateStore(db),
+			SyncStaleAfter: cfg.SyncStaleAfter,
+			Upstream:       upstreamClient,
+			SyncStatus: func() api.CoworkerSyncStatus {
+				status := scheduler.Status()
+				return api.CoworkerSyncStatus{
+					StartedAt:          status.StartedAt,
+					LastAttemptAt:      status.LastAttemptAt,
+					SourceAvailable:    status.SourceAvailable,
+					FirstSyncCompleted: status.FirstSyncCompleted,
+				}
+			},
 			RevalidateInterval:  cfg.CoworkerRevalidateInterval,
 			AccountsCache:       accountsCache,
 			AccountsPageSize:    cfg.ConnectedAccountsPageSize,
@@ -346,6 +375,11 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		sessionManager = auth.NewPersistentSessionManager(cfg.AuthSessionTTL, sessionStore)
 	}
 	authHandler := api.NewAuthHandler(authConfig, sessionManager)
+	if coworkerProviders != nil && coworkerUpstreamClient != nil {
+		authority := coworkerauth.NewAuthority(coworkerauth.NewStore(db), authHandler.RevokeCoworkerKID)
+		coworkerProviders.Authority = authority
+		coworkerInventorySyncRunner = coworkerauth.NewInventoryRunner(coworkerUpstreamClient, authority, coworkerInventoryInterval)
+	}
 
 	var rankingProvider api.RankingProvider
 	var rankingRunner Runner
@@ -377,24 +411,25 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		ReadDB: readDB,
 		Poller: backgroundPoller,
 		// Redis ingest/process 分成两个后台 runner，避免远端订阅拉取和本地 SQLite 处理互相等待。
-		RedisIngest:          ingestRunnerInterface,
-		RedisProcess:         redisProcessInterface,
-		CPAErrors:            redisErrorIngestInterface,
-		UsageAggregation:     usageAggregationRunner,
-		PluginAPIKeys:        pluginAPIKeyRunner,
-		Maintenance:          NewStorageCleanupRunner(syncService),
-		MetadataSync:         metadataSyncRunner,
-		QuotaService:         quotaService,
-		QuotaAutoRefresh:     quotaService,
-		BackupMaintenance:    backupMaintenance,
-		RecentUsageCache:     recentUsageCache,
-		CostReadGate:         costReadGate,
-		PricingCatalog:       pricingCatalog,
-		PricingService:       pricingService,
-		LogCloser:            logCloser,
-		CoworkerSync:         coworkerScheduler,
-		CoworkerPricingSync:  pricingSyncRunner,
-		CoworkerAccountsSync: coworkerAccountsSyncRunner,
+		RedisIngest:           ingestRunnerInterface,
+		RedisProcess:          redisProcessInterface,
+		CPAErrors:             redisErrorIngestInterface,
+		UsageAggregation:      usageAggregationRunner,
+		PluginAPIKeys:         pluginAPIKeyRunner,
+		Maintenance:           NewStorageCleanupRunner(syncService),
+		MetadataSync:          metadataSyncRunner,
+		QuotaService:          quotaService,
+		QuotaAutoRefresh:      quotaService,
+		BackupMaintenance:     backupMaintenance,
+		RecentUsageCache:      recentUsageCache,
+		CostReadGate:          costReadGate,
+		PricingCatalog:        pricingCatalog,
+		PricingService:        pricingService,
+		LogCloser:             logCloser,
+		CoworkerSync:          coworkerScheduler,
+		CoworkerPricingSync:   pricingSyncRunner,
+		CoworkerAccountsSync:  coworkerAccountsSyncRunner,
+		CoworkerInventorySync: coworkerInventorySyncRunner,
 		Router: api.NewRouter(
 			webui.Static,
 			backgroundPoller,
@@ -650,6 +685,13 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 		a.startBackgroundTask(func() {
 			if err := a.CoworkerAccountsSync.Run(ctx); err != nil {
 				logrus.Errorf("coworker connected accounts sync stopped: %v", err)
+			}
+		})
+	}
+	if a.CoworkerInventorySync != nil {
+		a.startBackgroundTask(func() {
+			if err := a.CoworkerInventorySync.Run(ctx); err != nil {
+				logrus.Errorf("coworker key inventory sync stopped: %v", err)
 			}
 		})
 	}

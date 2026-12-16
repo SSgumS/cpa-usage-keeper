@@ -120,16 +120,16 @@ func TestCostEngineStaleBoundaryDeterministic(t *testing.T) {
 
 	fresh := engineWithSnapshot(t, "sha256:fresh", pricedItemsJSON(t, 1_000_000), fixedNow.Add(-180*time.Second))
 	fresh.now = func() time.Time { return fixedNow }
-	cost, available, revision := fresh.CostForEvent(event)
-	if !available || cost != 1000 || revision != "sha256:fresh" {
-		t.Fatalf("exactly 180 seconds old must still price: cost=%d available=%v revision=%q", cost, available, revision)
+	cost, status, revision := fresh.CostForEvent(event)
+	if status != CostStatusFinal || cost != 1000 || revision != "sha256:fresh" {
+		t.Fatalf("exactly 180 seconds old must still price: cost=%d status=%q revision=%q", cost, status, revision)
 	}
 
 	stale := engineWithSnapshot(t, "sha256:stale", pricedItemsJSON(t, 1_000_000), fixedNow.Add(-181*time.Second))
 	stale.now = func() time.Time { return fixedNow }
-	cost, available, revision = stale.CostForEvent(event)
-	if available || cost != 0 {
-		t.Fatalf("older than 180 seconds must not price: cost=%d available=%v", cost, available)
+	cost, status, revision = stale.CostForEvent(event)
+	if status != CostStatusProvisional || cost != 1000 {
+		t.Fatalf("older than 180 seconds must stay provisional at prior rate: cost=%d status=%q", cost, status)
 	}
 	if revision != "sha256:stale" {
 		t.Fatalf("stale snapshot revision must still be recorded, got %q", revision)
@@ -142,14 +142,14 @@ func TestCostEngineUnavailableCases(t *testing.T) {
 	store := NewSnapshotStore(openSnapshotDatabase(t))
 	engine := NewCostEngine(store, 180*time.Second)
 	event := &entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1000}
-	if cost, available, revision := engine.CostForEvent(event); available || cost != 0 || revision != "" {
-		t.Fatalf("missing snapshot must yield unavailable empty revision: cost=%d available=%v revision=%q", cost, available, revision)
+	if cost, status, revision := engine.CostForEvent(event); status != CostStatusPending || cost != 0 || revision != "" {
+		t.Fatalf("missing snapshot must yield pending empty revision: cost=%d status=%q revision=%q", cost, status, revision)
 	}
 
 	engine = engineWithSnapshot(t, "sha256:rev", pricedItemsJSON(t, 1_000_000), time.Now())
 	unknown := &entities.UsageEvent{Provider: "openai", Model: "gpt-unknown", InputTokens: 1000}
-	if _, available, revision := engine.CostForEvent(unknown); available || revision != "sha256:rev" {
-		t.Fatalf("unknown model must be unavailable with revision attached: available=%v revision=%q", available, revision)
+	if _, status, revision := engine.CostForEvent(unknown); status != CostStatusPending || revision != "sha256:rev" {
+		t.Fatalf("absent model pair must stay pending with revision attached: status=%q revision=%q", status, revision)
 	}
 
 	perImage := []coworkerupstream.EffectiveItem{
@@ -164,8 +164,8 @@ func TestCostEngineUnavailableCases(t *testing.T) {
 	}
 	engine = engineWithSnapshot(t, "sha256:img", encoded, time.Now())
 	imageEvent := &entities.UsageEvent{Provider: "openai", Model: "gpt-image"}
-	if _, available, revision := engine.CostForEvent(imageEvent); available || revision != "sha256:img" {
-		t.Fatalf("per-image events cannot be honestly priced without image counts: available=%v revision=%q", available, revision)
+	if _, status, revision := engine.CostForEvent(imageEvent); status != CostStatusUnknown || revision != "sha256:img" {
+		t.Fatalf("per-image events cannot be honestly priced without image counts: status=%q revision=%q", status, revision)
 	}
 }
 
@@ -180,17 +180,17 @@ func TestRevisionChangeRefreshesSnapshotWithoutRewritingHistory(t *testing.T) {
 	engine := NewCostEngine(store, 180*time.Second)
 	event := &entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1000}
 
-	costBefore, available, revisionBefore := engine.CostForEvent(event)
-	if !available || revisionBefore != "sha256:rev1" {
-		t.Fatalf("rev1 pricing failed: cost=%d available=%v revision=%q", costBefore, available, revisionBefore)
+	costBefore, statusBefore, revisionBefore := engine.CostForEvent(event)
+	if statusBefore != CostStatusFinal || revisionBefore != "sha256:rev1" {
+		t.Fatalf("rev1 pricing failed: cost=%d status=%q revision=%q", costBefore, statusBefore, revisionBefore)
 	}
 
 	if err := store.Replace("sha256:rev2", pricedItemsJSON(t, 2_000_000), time.Now()); err != nil {
 		t.Fatalf("replace rev2: %v", err)
 	}
-	costAfter, available, revisionAfter := engine.CostForEvent(event)
-	if !available || revisionAfter != "sha256:rev2" {
-		t.Fatalf("rev2 pricing failed: cost=%d available=%v revision=%q", costAfter, available, revisionAfter)
+	costAfter, statusAfter, revisionAfter := engine.CostForEvent(event)
+	if statusAfter != CostStatusFinal || revisionAfter != "sha256:rev2" {
+		t.Fatalf("rev2 pricing failed: cost=%d status=%q revision=%q", costAfter, statusAfter, revisionAfter)
 	}
 	if costAfter != 2*costBefore {
 		t.Fatalf("new snapshot must price new events with new rates: before=%d after=%d", costBefore, costAfter)
@@ -332,6 +332,10 @@ func TestDefaultPricedRuleIDNullContract(t *testing.T) {
 		t.Fatalf("default_priced with rule_id must fail the round: found=%v err=%v", found, err)
 	}
 
+	// The refresh requests the previous snapshot's pairs, so the server may answer claude-test.
+	if err := store.Replace("sha256:previous", pricedItemsJSON(t, 1_000_000), time.Now()); err != nil {
+		t.Fatalf("seed previous snapshot: %v", err)
+	}
 	upstream.body = `{"revision":"sha256:default","items":[{"provider":"anthropic","model":"claude-test","status":"default_priced","allowed":true,"rule_id":null,"price":{"input":1000000,"output":1000000,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
 	runRefresh(t, store, server)
 	snapshot, found, err := store.Current()
@@ -340,9 +344,9 @@ func TestDefaultPricedRuleIDNullContract(t *testing.T) {
 	}
 
 	engine := NewCostEngine(store, 180*time.Second)
-	cost, available, revision := engine.CostForEvent(&entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1000})
-	if !available || cost != 1000 || revision != "sha256:default" {
-		t.Fatalf("default card must price events: cost=%d available=%v revision=%q", cost, available, revision)
+	cost, status, revision := engine.CostForEvent(&entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1000})
+	if status != CostStatusFinal || cost != 1000 || revision != "sha256:default" {
+		t.Fatalf("default card must price events: cost=%d status=%q revision=%q", cost, status, revision)
 	}
 }
 

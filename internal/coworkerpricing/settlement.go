@@ -1,0 +1,185 @@
+package coworkerpricing
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"cpa-usage-keeper/internal/coworkerupstream"
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/repository"
+	"gorm.io/gorm"
+	"gorm.io/plugin/dbresolver"
+)
+
+const settlementPageSize = 1000
+
+// AggregationGate is the pause/catch-up seam owned by the poller; settlement
+// pauses ordinary rollup turns and catches overview buckets to the fixed event
+// target before applying cost deltas. (ref: DL-003)
+type AggregationGate interface {
+	Pause(ctx context.Context) (func(), error)
+	CatchUpOverviewTo(ctx context.Context, targetEventID int64) error
+}
+
+// Settler reconciles provisional/pending events against a fresh pricing
+// snapshot and applies exactly-once deltas to generic overview buckets.
+// (ref: DL-003)
+type Settler struct {
+	store      *SnapshotStore
+	db         *gorm.DB
+	gate       AggregationGate
+	staleAfter time.Duration
+	now        func() time.Time
+}
+
+type SettlerOptions struct {
+	Store      *SnapshotStore
+	DB         *gorm.DB
+	Gate       AggregationGate
+	StaleAfter time.Duration
+	Now        func() time.Time
+}
+
+func NewSettler(options SettlerOptions) *Settler {
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	db := options.DB
+	if db == nil && options.Store != nil {
+		db = options.Store.DB()
+	}
+	return &Settler{store: options.Store, db: db, gate: options.Gate, staleAfter: options.StaleAfter, now: now}
+}
+
+// Run settles rows only when a fresh snapshot exists; it pauses aggregation,
+// catches overview up to the target event id, pages provisional/pending hot
+// rows at or below that target, then recomputes cost_stale quota cycles.
+// (ref: DL-003)
+func (s *Settler) Run(ctx context.Context) error {
+	if s == nil || s.store == nil || s.db == nil {
+		return fmt.Errorf("coworker pricing settler is not configured")
+	}
+	now := s.now()
+	snapshot, fresh, err := s.store.Fresh(now, s.staleAfter)
+	if err != nil {
+		return err
+	}
+	if !fresh {
+		return nil
+	}
+	var items []coworkerupstream.EffectiveItem
+	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
+		return fmt.Errorf("decode fresh pricing snapshot: %w", err)
+	}
+	candidates, err := s.hasCandidateRows(ctx)
+	if err != nil {
+		return err
+	}
+	if !candidates {
+		return nil
+	}
+	if s.gate == nil {
+		return fmt.Errorf("coworker pricing settlement gate is not configured")
+	}
+	resume, err := s.gate.Pause(ctx)
+	if err != nil {
+		return err
+	}
+	if resume != nil {
+		defer resume()
+	}
+	target, err := repository.LoadUsageAggregationTargetEventID(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	if err := s.gate.CatchUpOverviewTo(ctx, target); err != nil {
+		return err
+	}
+	if err := s.settlePages(ctx, snapshot, items, target, now); err != nil {
+		return err
+	}
+	if _, err := repository.RecomputeCostStaleQuotaCycles(ctx, s.db, now, target); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Settler) hasCandidateRows(ctx context.Context) (bool, error) {
+	var id int64
+	err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Model(&entities.UsageEvent{}).
+		Select("id").
+		Where("COALESCE(cost_status, '') IN ?", []string{CostStatusProvisional, CostStatusPending}).
+		Order("id ASC").Limit(1).Scan(&id).Error
+	if err != nil {
+		return false, fmt.Errorf("probe provisional/pending events: %w", err)
+	}
+	return id > 0, nil
+}
+
+func (s *Settler) settlePages(ctx context.Context, snapshot Snapshot, items []coworkerupstream.EffectiveItem, target int64, now time.Time) error {
+	engine := &CostEngine{}
+	for afterID := int64(0); afterID < target; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var page []entities.UsageEvent
+		if err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Model(&entities.UsageEvent{}).
+			Select("id, provider, model, effective_service_tier, input_tokens, output_tokens, cached_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, cost_available, cost_status").
+			Where("id > ? AND id <= ?", afterID, target).
+			Where("COALESCE(cost_status, '') IN ?", []string{CostStatusProvisional, CostStatusPending}).
+			Order("id ASC").Limit(settlementPageSize).Find(&page).Error; err != nil {
+			return fmt.Errorf("load settlement page: %w", err)
+		}
+		if len(page) == 0 {
+			return nil
+		}
+		updates := make([]repository.CoworkerCostSettlement, 0, len(page))
+		for i := range page {
+			event := page[i]
+			cost, status := engine.costForItems(&event, items, snapshot.Revision, now)
+			update := repository.CoworkerCostSettlement{
+				EventID:    event.ID,
+				CostUSD:    0,
+				CostStatus: status,
+			}
+			if status == CostStatusFinal {
+				update.CostMicroUSD = &cost
+				update.CostUSD = float64(cost) / 1_000_000
+				update.CostAvailable = true
+			}
+			if snapshot.Revision != "" {
+				revision := snapshot.Revision
+				update.PricingRevision = &revision
+			}
+			updates = append(updates, update)
+		}
+		if err := repository.ApplyCoworkerCostSettlementBatch(ctx, s.db, updates); err != nil {
+			return err
+		}
+		afterID = page[len(page)-1].ID
+		if len(page) < settlementPageSize {
+			return nil
+		}
+	}
+	return nil
+}
+
+// costForItems applies the fresh-answer matrix against decoded snapshot items:
+// a valid priced answer is final, a valid non-price answer (disabled/denied/
+// per_image/overflow) is unknown, and absence remains pending.
+func (e *CostEngine) costForItems(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem, revision string, now time.Time) (int64, string) {
+	item, ok := findEffectiveItem(items, event.Provider, event.Model)
+	if !ok {
+		return 0, CostStatusPending
+	}
+	if item.Allowed && item.Price != nil && item.Price.BillingMode != billingPerImage {
+		cost, usable := usableRateCost(event, item, tokenUsageOf(event))
+		if usable {
+			return cost, CostStatusFinal
+		}
+	}
+	return 0, CostStatusUnknown
+}

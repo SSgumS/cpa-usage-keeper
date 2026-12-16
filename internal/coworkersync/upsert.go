@@ -12,7 +12,7 @@ import (
 // coworkerpricing; the interface boundary keeps sync free of pricing logic.
 // costAvailable=false means honestly unknown — never zero, default, or estimate.
 type CostCalculator interface {
-	CostForEvent(event *entities.UsageEvent) (costMicroUSD int64, costAvailable bool, pricingRevision string)
+	CostForEvent(event *entities.UsageEvent) (costMicroUSD int64, costStatus string, pricingRevision string)
 }
 
 // UsageEventsCommitter mirrors service.UsageEventsNotifier; calling it after
@@ -23,7 +23,7 @@ type UsageEventsCommitter interface {
 }
 
 // sourceMutableColumns are the only columns a replayed conflict may overwrite.
-// cost_micro_usd, cost_available and pricing_revision are deliberately absent:
+// cost_micro_usd, cost_available, cost_status and pricing_revision are deliberately absent:
 // they are computed once at insertion and event cost history is immutable, so a
 // 30 minute replay window re-read after a pricing revision change must never
 // rewrite the cost of an already-inserted event. (ref: DL-006)
@@ -100,18 +100,22 @@ func UpsertEventsTx(tx *gorm.DB, cost CostCalculator, sourceTable string, batch 
 	out := make([]entities.UsageEvent, 0, len(batch))
 	for _, source := range batch {
 		event := mapSourceEvent(sourceTable, source)
-		costMicro, available, revision := cost.CostForEvent(&event)
-		// 既有 quota/rollup 聚合仍读取 REAL cost_usd，并用 cost_available=false
-		// 区分“未知费用”与真实零费用；micro-USD 是 coworker 的权威精确值，
-		// 不可用时保持 NULL。冲突更新列故意不含任一费用列，两个表示都随
-		// 插入时历史一起保持不可变。
+		costMicro, status, revision := cost.CostForEvent(&event)
+		// final/provisional carry an exact amount with cost_available=true so
+		// generic rollups include it; pending/unknown carry no micro amount and
+		// cost_available=false so the row stays reconcilable. cost_usd keeps the
+		// legacy aggregation-compatible projection (zero when unavailable).
+		available := status == "final" || status == "provisional"
 		costUSD := 0.0
 		if available {
 			event.CostMicroUSD = &costMicro
 			costUSD = float64(costMicro) / 1_000_000
+		} else if status == "" {
+			status = "pending"
 		}
 		event.CostUSD = &costUSD
 		event.CostAvailable = &available
+		event.CostStatus = &status
 		if revision != "" {
 			event.PricingRevision = &revision
 		}

@@ -356,3 +356,22 @@
   font-size: 0.85em;
   cursor: help;
 }
+
+.costStatus {
+  cursor: help;
+}
+
+.costBadge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--warning-color, $warning-color);
+  color: var(--warning-color, $warning-color);
+  font-size: 0.75em;
+  font-weight: 600;
+}
+
+.syncFreshnessState {
+  font-weight: 600;
+  color: var(--text-primary);
+}

@@ -31,5 +31,9 @@ func All() []any {
 		&CoworkerSyncState{},
 		&CoworkerUsageIdentity{},
 		&CoworkerPricingSnapshot{},
+		// 密钥权威表保存 CM 公共 key 元数据与本地 argon2id 校验串，绝不落原始密钥。
+		&CoworkerKeyInventoryRow{},
+		&CoworkerKeyInventoryMeta{},
+		&CoworkerKeyVerifier{},
 	}
 }

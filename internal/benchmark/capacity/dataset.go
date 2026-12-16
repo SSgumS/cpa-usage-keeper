@@ -560,7 +560,8 @@ func eventInsertArgs(event generatedEvent) []any {
 		nil, nil, nil, event.Model, event.ModelAlias, "", event.ReasoningEffort, event.ServiceTier, "", event.ResponseServiceTier,
 		event.ExecutorType, timestamp, event.Source, event.AuthIndex, event.Failed, event.StatusCode, true, event.Stream, event.LatencyMS, event.TTFTMS,
 		event.InputTokens, event.OutputTokens, event.ReasoningTokens, event.CachedTokens, event.CacheReadTokens,
-		event.CacheCreationTokens, event.TotalTokens, event.CostUSD, event.CostAvailable, timestamp,
+		// cost_status 保持 NULL，读取端按 cost_available 推导，与未迁移的历史行一致。
+		event.CacheCreationTokens, event.TotalTokens, event.CostUSD, event.CostAvailable, nil, timestamp,
 		// 合成数据是缺失 coworker 来源的旧事件：source_event_id/cost_micro_usd/pricing_revision
 		// 与生产库中未回填的历史行一样保持 NULL，source_table 受 NOT NULL 约束用空串。
 		nil, "", nil, nil,

@@ -9,6 +9,7 @@ Repository-layer tests for queries, rollups, pricing storage, and coworker event
 | File | Contents (WHAT) | Read When (WHEN) |
 | --- | --- | --- |
 | `coworker_event_storage_test.go` | Coworker event insert, cost immutability, cursor atomicity | Changing event storage |
+| `coworker_cost_settlement_test.go` | Exactly-once settlement deltas on overview buckets, batch rejection | Changing coworker cost settlement |
 | `usage_events_test.go`, `usage_events_query_test.go`, `usage_event_*_test.go` | Event persistence and query tests | Changing event storage or queries |
 | `usage_overview_*_test.go`, `usage_analysis_*_test.go` | Rollup and analysis tests | Changing rollups |
 | `usage_identity_*_test.go`, `usage_identities_test.go` | Identity tests | Changing identities |

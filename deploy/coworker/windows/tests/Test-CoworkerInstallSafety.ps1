@@ -1,0 +1,535 @@
+<#
+.SYNOPSIS
+    Synthetic-fixture tests for the install/registration/uninstall safety
+    helpers: firewall exposure evaluator, SCM failure-action parsers, ACL
+    ledger decisions and persistence, destination preflight, operation journal
+    reading, and static contracts of the deployment scripts. Pure functions
+    are dot-sourced from Common; nothing touches a real service, firewall or
+    DACL, and files are written only under a temp directory.
+
+.EXAMPLE
+    pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerInstallSafety.ps1
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$windowsDir = Split-Path -Parent $PSScriptRoot
+. (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1')
+
+$script:failed = 0
+$script:passed = 0
+function Check {
+    param([string] $Name, [scriptblock] $Body)
+    try {
+        & $Body
+        $script:passed++
+    }
+    catch {
+        $script:failed++
+        Write-Host "FAIL  $Name - $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+function Expect {
+    param([bool] $Condition, [string] $Message)
+    if (-not $Condition) { throw $Message }
+}
+
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) "coworker-install-safety-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+New-Item -ItemType Directory -Path $tempRoot | Out-Null
+
+try {
+    # --- Firewall exposure evaluator ----------------------------------------
+    function New-Rule {
+        param([hashtable] $Set = @{})
+        $rule = [ordered]@{
+            Name = 'Foreign-8319'; Direction = 'Inbound'; Action = 'Allow'; Enabled = $true
+            Profile = 'Private'; Protocol = 'TCP'; LocalPort = @('8319'); RemoteAddress = @('Any')
+            Program = 'Any'; Service = 'Any'
+        }
+        foreach ($key in $Set.Keys) { $rule[$key] = $Set[$key] }
+        return [pscustomobject]$rule
+    }
+    function Test-Exposure {
+        param([object[]] $Rules, [string] $Allowed = 'Any')
+        return Test-CoworkerForeignExposure -Rules $Rules -Port 8319 -OwnedRuleName 'CPAUsageKeeperCoworker-TCP8319' `
+            -AllowedRemoteAddress $Allowed -KeeperProgramPath 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker\cpa-usage-keeper.exe' `
+            -ServiceName 'CPAUsageKeeperCoworker'
+    }
+
+    Check 'exposure: Private rule inside the Any scope is not exposure' {
+        Expect (-not (Test-Exposure @(New-Rule)).Exposed) 'in-scope Private rule flagged'
+    }
+    Check 'exposure: Public profile is exposure' {
+        $r = Test-Exposure @(New-Rule @{ Profile = 'Public' })
+        Expect ($r.Exposed -and $r.Hits[0].Reason -match 'Public') "result: $($r.Hits | Out-String)"
+    }
+    Check 'exposure: Any profile and a Domain+Private profile are exposure' {
+        Expect (Test-Exposure @(New-Rule @{ Profile = 'Any' })).Exposed 'Any profile not flagged'
+        Expect (Test-Exposure @(New-Rule @{ Profile = 'Domain, Private' })).Exposed 'Domain, Private not flagged'
+    }
+    Check 'exposure: CIDR wider than the allowed subnet is exposure' {
+        $r = Test-Exposure @(New-Rule @{ RemoteAddress = @('192.168.0.0/16') }) -Allowed '192.168.1.0/24'
+        Expect ($r.Exposed -and $r.Hits[0].Reason -match 'wider') "result: $($r.Hits | Out-String)"
+    }
+    Check 'exposure: narrower CIDR inside the allowed subnet is not exposure' {
+        Expect (-not (Test-Exposure @(New-Rule @{ RemoteAddress = @('192.168.1.0/28') }) -Allowed '192.168.1.0/24').Exposed) 'narrow scope flagged'
+    }
+    Check 'exposure: Any remote scope against a narrow allowed subnet is exposure' {
+        Expect (Test-Exposure @(New-Rule @{ RemoteAddress = @('Any') }) -Allowed '192.168.1.0/24').Exposed 'Any remote not flagged'
+    }
+    Check 'exposure: the owned rule is ignored by name and by Owned flag' {
+        Expect (-not (Test-Exposure @(New-Rule @{ Name = 'CPAUsageKeeperCoworker-TCP8319'; Profile = 'Public' })).Exposed) 'owned name flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Owned = $true; Profile = 'Public' })).Exposed) 'Owned flag ignored'
+    }
+    Check 'exposure: unparseable remote scope or profile counts as exposure' {
+        Expect (Test-Exposure @(New-Rule @{ RemoteAddress = @('LocalSubnet') }) -Allowed '192.168.1.0/24').Exposed 'LocalSubnet not flagged'
+        Expect (Test-Exposure @(New-Rule @{ RemoteAddress = @() })).Exposed 'missing remote scope not flagged'
+        Expect (Test-Exposure @(New-Rule @{ Profile = '' })).Exposed 'missing profile not flagged'
+    }
+    Check 'exposure: port ranges, Any port and unparseable ports are in scope' {
+        Expect (Test-Exposure @(New-Rule @{ LocalPort = @('8000-9000'); Profile = 'Public' })).Exposed 'range not matched'
+        Expect (Test-Exposure @(New-Rule @{ LocalPort = @('Any'); Profile = 'Public' })).Exposed 'Any port not matched'
+        Expect (Test-Exposure @(New-Rule @{ LocalPort = @('RPC'); Profile = 'Public' })).Exposed 'keyword port not treated as in scope'
+    }
+    Check 'exposure: other ports, other protocols, disabled and block rules are ignored' {
+        Expect (-not (Test-Exposure @(New-Rule @{ LocalPort = @('443'); Profile = 'Public' })).Exposed) 'other port flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Protocol = 'UDP'; Profile = 'Public' })).Exposed) 'UDP flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Enabled = $false; Profile = 'Public' })).Exposed) 'disabled rule flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Action = 'Block'; Profile = 'Public' })).Exposed) 'block rule flagged'
+    }
+    Check 'exposure: rules bound to another program or service are ignored; the keeper program is not' {
+        Expect (-not (Test-Exposure @(New-Rule @{ Program = 'C:\Tools\other.exe'; Profile = 'Public'; LocalPort = @('Any') })).Exposed) 'foreign program rule flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Service = 'Spooler'; Profile = 'Public' })).Exposed) 'foreign service rule flagged'
+        Expect (Test-Exposure @(New-Rule @{ Program = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker\cpa-usage-keeper.exe'; Profile = 'Public' })).Exposed 'keeper program rule not flagged'
+        Expect (Test-Exposure @(New-Rule @{ Program = ''; Profile = 'Public' })).Exposed 'missing program filter not treated as unrestricted'
+    }
+
+    # --- SCM failure actions ------------------------------------------------
+    $qfailureGood = @'
+[SC] QueryServiceConfig2 SUCCESS
+
+SERVICE_NAME: CPAUsageKeeperCoworker
+        RESET_PERIOD (in seconds)    : 86400
+        REBOOT_MESSAGE               :
+        COMMAND_LINE                 :
+        FAILURE_ACTIONS              : RESTART -- Delay = 10000 milliseconds.
+                                       RESTART -- Delay = 30000 milliseconds.
+                                       NONE -- Delay = 0 milliseconds.
+'@
+    $qfailureNoNone = @'
+[SC] QueryServiceConfig2 SUCCESS
+
+SERVICE_NAME: CPAUsageKeeperCoworker
+        RESET_PERIOD (in seconds)    : 86400
+        REBOOT_MESSAGE               :
+        COMMAND_LINE                 :
+        FAILURE_ACTIONS              : RESTART -- Delay = 10000 milliseconds.
+                                       RESTART -- Delay = 30000 milliseconds.
+'@
+    Check 'qfailure: restart/restart/none parses and matches the required shape' {
+        $parsed = ConvertFrom-ScQFailure -Text $qfailureGood
+        Expect ($parsed.Ok -and $parsed.ResetSeconds -eq 86400 -and @($parsed.Actions).Count -eq 3) "parsed: $($parsed | ConvertTo-Json -Depth 4 -Compress)"
+        $shape = Test-CoworkerScFailureShape -Parsed $parsed -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
+        Expect $shape.Ok $shape.Failure
+    }
+    Check 'qfailure: missing terminal none fails' {
+        $parsed = ConvertFrom-ScQFailure -Text $qfailureNoNone
+        Expect (-not $parsed.Ok -and -not $parsed.HasTerminalNone) 'restart/restart accepted'
+        Expect (-not (Test-CoworkerScFailureShape -Parsed $parsed).Ok) 'shape accepted restart/restart'
+    }
+    Check 'qfailure: none before a restart, wrong delays, wrong reset and empty output fail' {
+        Expect (-not (ConvertFrom-ScQFailure -Text ($qfailureGood -replace 'RESTART -- Delay = 10000', 'NONE -- Delay = 10000')).Ok) 'non-terminal none accepted'
+        Expect (-not (Test-CoworkerScFailureShape -Parsed (ConvertFrom-ScQFailure -Text ($qfailureGood -replace '30000', '60000'))).Ok) 'wrong delay accepted'
+        Expect (-not (Test-CoworkerScFailureShape -Parsed (ConvertFrom-ScQFailure -Text ($qfailureGood -replace '86400', '0'))).Ok) 'wrong reset accepted'
+        Expect (-not (ConvertFrom-ScQFailure -Text '').Ok) 'empty output accepted'
+        Expect (-not (ConvertFrom-ScQFailure -Text "[SC] QueryServiceConfig2 SUCCESS`n`nSERVICE_NAME: X`n        RESET_PERIOD (in seconds)    : 0").Ok) 'no actions accepted'
+    }
+    function New-FailureActionsBytes {
+        param([uint32] $Reset, [object[]] $Actions, [uint32] $Offset = 20)
+        $bytes = [System.Collections.Generic.List[byte]]::new()
+        foreach ($value in @($Reset, [uint32]0, [uint32]0, [uint32]$Actions.Count, $Offset)) { $bytes.AddRange([BitConverter]::GetBytes([uint32]$value)) }
+        foreach ($action in $Actions) {
+            $bytes.AddRange([BitConverter]::GetBytes([uint32]$action[0]))
+            $bytes.AddRange([BitConverter]::GetBytes([uint32]$action[1]))
+        }
+        return , $bytes.ToArray()
+    }
+    Check 'stored FailureActions: restart/restart/none parses and matches the required shape' {
+        $parsed = ConvertFrom-ScFailureActionsBinary -Bytes (New-FailureActionsBytes -Reset 86400 -Actions @(@(1, 10000), @(1, 30000), @(0, 0)))
+        Expect $parsed.Ok $parsed.Failure
+        Expect (Test-CoworkerScFailureShape -Parsed $parsed).Ok 'stored shape rejected'
+    }
+    Check 'stored FailureActions: missing none, bad offset, truncation and unknown type fail' {
+        Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes (New-FailureActionsBytes -Reset 86400 -Actions @(@(1, 10000), @(1, 30000)))).Ok) 'restart/restart accepted'
+        Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes (New-FailureActionsBytes -Reset 86400 -Actions @(@(1, 10000), @(0, 0)) -Offset 24)).Ok) 'bad offset accepted'
+        $truncated = New-FailureActionsBytes -Reset 86400 -Actions @(@(1, 10000), @(0, 0))
+        Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes $truncated[0..23]).Ok) 'truncated value accepted'
+        Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes (New-FailureActionsBytes -Reset 86400 -Actions @(@(9, 0)))).Ok) 'unknown type accepted'
+        Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes $null).Ok) 'null value accepted'
+    }
+
+    # --- ACL ledger ---------------------------------------------------------
+    $readNoSync = [int][System.Security.AccessControl.FileSystemRights]::Read -band (-bnot [int][System.Security.AccessControl.FileSystemRights]::Synchronize)
+    $writeData = [int][System.Security.AccessControl.FileSystemRights]::WriteData
+    $added = [pscustomobject]@{ Id = 'a1'; Kind = 'added'; Path = 'C:\Users\FixtureUser\.cpa-usage-keeper'; Sid = 'S-1-5-80-1'; Rights = $readNoSync; Inheritance = 1; Propagation = 0; PriorRights = $null }
+    $merged = [pscustomobject]@{ Id = 'm1'; Kind = 'merged'; Path = 'C:\Users\FixtureUser\.cpa-usage-keeper'; Sid = 'S-1-5-80-1'; Rights = ($readNoSync -bor $writeData); Inheritance = 1; Propagation = 0; PriorRights = $writeData }
+    function Ace { param([int] $Rights, [int] $Inheritance = 1, [int] $Propagation = 0) [pscustomobject]@{ Rights = $Rights; Inheritance = $Inheritance; Propagation = $Propagation } }
+
+    Check 'ledger decision: exact live match of an added ACE removes it' {
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $added -LiveAces @(Ace $readNoSync)) -eq 'Remove') 'exact match not removed'
+    }
+    Check 'ledger decision: a changed mask is reported, never touched' {
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $added -LiveAces @(Ace ($readNoSync -bor $writeData))) -eq 'Report') 'changed mask not reported'
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $merged -LiveAces @(Ace ([int][System.Security.AccessControl.FileSystemRights]::Modify))) -eq 'Report') 'changed merged mask not reported'
+    }
+    Check 'ledger decision: a merged ACE still at the recorded mask restores the prior mask' {
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $merged -LiveAces @(Ace ($readNoSync -bor $writeData))) -eq 'Restore') 'merged match not restored'
+    }
+    Check 'ledger decision: already-reverted states are no-ops; duplicates are reported' {
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $added -LiveAces @()) -eq 'NoOp') 'absent added ACE not a no-op'
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $added -LiveAces @(Ace $readNoSync -Inheritance 3)) -eq 'NoOp') 'other-shape ACE not ignored'
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $merged -LiveAces @(Ace $writeData)) -eq 'NoOp') 'restored prior mask not a no-op'
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $added -LiveAces @((Ace $readNoSync), (Ace $readNoSync))) -eq 'Report') 'duplicate same-shape ACEs not reported'
+    }
+    Check 'ledger persistence: round-trip, append and delete-when-empty' {
+        $ledgerPath = Join-Path $tempRoot 'acl-ledger.json'
+        $missing = Read-CoworkerAclLedger -Path $ledgerPath
+        Expect (-not $missing.Exists -and @($missing.Entries).Count -eq 0) 'missing ledger not empty'
+        Write-CoworkerAclLedger -Entries @($added) -Path $ledgerPath
+        $one = Read-CoworkerAclLedger -Path $ledgerPath
+        Expect ($one.Exists -and @($one.Entries).Count -eq 1 -and $one.Entries[0].Id -eq 'a1' -and [int]$one.Entries[0].Rights -eq $readNoSync) 'round-trip lost data'
+        Save-CoworkerAclLedger -Entries (@($one.Entries) + @($merged)) -Path $ledgerPath
+        Expect (@((Read-CoworkerAclLedger -Path $ledgerPath).Entries).Count -eq 2) 'append lost an entry'
+        Save-CoworkerAclLedger -Entries @() -Path $ledgerPath
+        Expect (-not (Test-Path -LiteralPath $ledgerPath)) 'empty ledger left on disk'
+    }
+    Check 'ledger persistence: malformed ledgers are refused' {
+        $badPath = Join-Path $tempRoot 'bad-ledger.json'
+        foreach ($text in '{not json', '{"version":1}', '{"version":1,"entries":"x"}', '{"version":1,"entries":[1]}') {
+            [IO.File]::WriteAllText($badPath, $text)
+            $threw = $false
+            try { Read-CoworkerAclLedger -Path $badPath | Out-Null } catch { $threw = $true }
+            Expect $threw "malformed ledger accepted: $text"
+        }
+    }
+
+    # --- Destination preflight ----------------------------------------------
+    $destinationBase = @{
+        AppRoot             = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker'
+        ConfigRoot          = 'C:\Users\FixtureUser\.cpa-usage-keeper-coworker'
+        MainSqlitePath      = 'C:\Users\FixtureUser\.cpa-usage-keeper\app.db'
+        IncumbentAppRoot    = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper'
+        IncumbentWorkDir    = 'C:/Users/FixtureUser/.cpa-usage-keeper'
+        IncumbentAppPort    = '8318'
+        CoworkerPort        = 8319
+        ProfileList         = @('C:\Windows\ServiceProfiles\LocalService', 'C:\Users\FixtureUser')
+        ProfileParentExists = $true
+        PortInUse           = $false
+        FreeBytes           = 10GB
+        RequiredBytes       = 1GB
+    }
+    function Test-Destination {
+        param([hashtable] $Set = @{})
+        $arguments = $destinationBase.Clone()
+        foreach ($key in $Set.Keys) { $arguments[$key] = $Set[$key] }
+        return Test-CoworkerDestination @arguments
+    }
+    Check 'destination: the standard layout passes' {
+        $r = Test-Destination
+        Expect $r.Ok ($r.Failures -join '; ')
+    }
+    $destinationFailures = [ordered]@{
+        'profile parent missing'               = @{ ProfileParentExists = $false }
+        'profile parent not in ProfileList'    = @{ ProfileList = @('C:\Users\other') }
+        'config root in another profile'       = @{ ConfigRoot = 'C:\Users\other\.cpa-usage-keeper-coworker' }
+        'app root inside the incumbent root'   = @{ AppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper\coworker' }
+        'config root inside incumbent WORK_DIR' = @{ ConfigRoot = 'C:\Users\FixtureUser\.cpa-usage-keeper\coworker' }
+        'app and config roots overlap'         = @{ AppRoot = 'C:\Users\FixtureUser\.cpa-usage-keeper-coworker\bin' }
+        'main db outside incumbent WORK_DIR'   = @{ MainSqlitePath = 'D:\data\app.db' }
+        'incumbent WORK_DIR missing'           = @{ IncumbentWorkDir = '' }
+        'incumbent port equals coworker port'  = @{ IncumbentAppPort = '8319' }
+        'incumbent port missing'               = @{ IncumbentAppPort = '' }
+        'incumbent port zero'                  = @{ IncumbentAppPort = '0' }
+        'incumbent port negative'              = @{ IncumbentAppPort = '-1' }
+        'incumbent port above 65535'           = @{ IncumbentAppPort = '70000' }
+        'coworker port in use'                 = @{ PortInUse = $true }
+        'free space below main db size'        = @{ FreeBytes = 1MB }
+    }
+    foreach ($destinationKey in $destinationFailures.Keys) {
+        Check "destination: refused when $destinationKey" {
+            $r = Test-Destination -Set $destinationFailures[$destinationKey]
+            Expect (-not $r.Ok -and $r.Failure) 'unsafe destination accepted'
+        }
+    }
+    Check 'destination: profile and path comparison ignores case and separators' {
+        $r = Test-Destination -Set @{ ProfileList = @('c:/users/FIXTUREUSER/') }
+        Expect $r.Ok ($r.Failures -join '; ')
+    }
+
+    # --- Protected directory shape ------------------------------------------
+    $protectedInheritance = [int]([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $fullControlRights = [int][System.Security.AccessControl.FileSystemRights]::FullControl
+    $modifyRights = [int][System.Security.AccessControl.FileSystemRights]::Modify
+    function New-DirectoryAce {
+        param(
+            [string] $Sid,
+            [string] $Type = 'Allow',
+            [int] $Rights = $fullControlRights,
+            [int] $Inheritance = $protectedInheritance,
+            [int] $Propagation = 0,
+            [bool] $IsInherited = $false
+        )
+        [pscustomobject]@{ Sid = $Sid; Type = $Type; Rights = $Rights; Inheritance = $Inheritance; Propagation = $Propagation; IsInherited = $IsInherited }
+    }
+    $secureDirectoryAces = @((New-DirectoryAce 'S-1-5-18'), (New-DirectoryAce 'S-1-5-32-544'))
+    Check 'protected directory: exactly SYSTEM and Administrators FullControl is reusable' {
+        $r = Test-CoworkerProtectedDirectoryShape -AreAccessRulesProtected $true -Aces $secureDirectoryAces
+        Expect $r.Ok $r.Reason
+    }
+    Check 'protected directory: any broader, inheriting or differently shaped DACL is refused' {
+        $usersAce = New-DirectoryAce 'S-1-5-32-545'
+        $denyAdmins = @((New-DirectoryAce 'S-1-5-18'), (New-DirectoryAce 'S-1-5-32-544' -Type 'Deny'))
+        $modifyAdmins = @((New-DirectoryAce 'S-1-5-18'), (New-DirectoryAce 'S-1-5-32-544' -Rights $modifyRights))
+        $inheritedAdmins = @((New-DirectoryAce 'S-1-5-18'), (New-DirectoryAce 'S-1-5-32-544' -IsInherited $true))
+        $objectOnlyAdmins = @((New-DirectoryAce 'S-1-5-18'), (New-DirectoryAce 'S-1-5-32-544' -Inheritance 2))
+        $cases = [ordered]@{
+            'unprotected DACL'            = @{ Protected = $false; Aces = $secureDirectoryAces }
+            'extra Users entry'           = @{ Protected = $true; Aces = @($secureDirectoryAces + $usersAce) }
+            'deny entry'                  = @{ Protected = $true; Aces = $denyAdmins }
+            'Modify instead of FullControl' = @{ Protected = $true; Aces = $modifyAdmins }
+            'inherited entry'             = @{ Protected = $true; Aces = $inheritedAdmins }
+            'object-only inheritance'     = @{ Protected = $true; Aces = $objectOnlyAdmins }
+            'SYSTEM entry missing'        = @{ Protected = $true; Aces = @((New-DirectoryAce 'S-1-5-32-544')) }
+            'no entries'                  = @{ Protected = $true; Aces = @() }
+        }
+        foreach ($name in $cases.Keys) {
+            $r = Test-CoworkerProtectedDirectoryShape -AreAccessRulesProtected $cases[$name].Protected -Aces $cases[$name].Aces
+            Expect (-not $r.Ok) "accepted: $name"
+        }
+    }
+    Check 'protected directory: DACL built first, directory created with it in one call, then read back; no Set-Acl' {
+        $common = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
+        $securityAt = $common.IndexOf('function New-CoworkerProtectedDirectorySecurity {')
+        $fnAt = $common.IndexOf('function New-CoworkerProtectedDirectory {')
+        $nextFnAt = $common.IndexOf('function Assert-CoworkerFileNotInUse', $fnAt)
+        $builtAt = $common.IndexOf('$sec = New-CoworkerProtectedDirectorySecurity', $fnAt)
+        $createAt = $common.IndexOf('[System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $sec)', $fnAt)
+        $readBackAt = $common.IndexOf('Assert-CoworkerProtectedDirectoryAtPath -Path $Path', $fnAt)
+        Expect ($securityAt -gt 0 -and $fnAt -gt $securityAt -and $builtAt -gt $fnAt -and $createAt -gt $builtAt -and $readBackAt -gt $createAt -and $readBackAt -lt $nextFnAt) 'protected directory is not built, created with its DACL, then read back in that order'
+        $helpers = $common.Substring($securityAt, $nextFnAt - $securityAt)
+        Expect ($helpers -notmatch 'Set-Acl') 'protected directory helpers still rewrite a DACL with Set-Acl'
+    }
+
+    # --- Operation journal --------------------------------------------------
+    Check 'journal: fields, entries and operation-aware guidance' {
+        $journalPath = Join-Path $tempRoot 'install-journal.txt'
+        [IO.File]::WriteAllText($journalPath, "operation=install`nstarted=x`nstatus=in-progress`nincumbent-ace-added=C:\db`n")
+        $journal = Get-CoworkerJournal -Path $journalPath
+        Expect ($journal.Operation -eq 'install' -and $journal.Status -eq 'in-progress' -and @($journal.Entries).Count -eq 4) 'journal not parsed'
+        Expect ((Get-CoworkerJournalGuidance -Journal $journal) -match 'Resolve every entry') 'install guidance missing'
+        Expect ((Get-CoworkerJournalGuidance -Journal ([pscustomobject]@{ Operation = 'upgrade' })) -match 'RecoverInterrupted') 'upgrade guidance missing'
+    }
+    Check 'journal: malformed or incomplete journals are refused' {
+        $journalPath = Join-Path $tempRoot 'bad-journal.txt'
+        foreach ($text in '', "operation=install`n", "status=in-progress`n", "operation=install`nstatus=x`nno separator`n") {
+            [IO.File]::WriteAllText($journalPath, $text)
+            $threw = $false
+            try { Get-CoworkerJournal -Path $journalPath | Out-Null } catch { $threw = $true }
+            Expect $threw "malformed journal accepted: $($text -replace "`n", '\n')"
+        }
+    }
+
+    # --- Directory grant planning, ledger intent and gate helpers -----------
+    $syncBitForPlan = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
+    $modifyNoSync = [int][System.Security.AccessControl.FileSystemRights]::Modify -band (-bnot $syncBitForPlan)
+    $containerObject = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    $objectOnly = [System.Security.AccessControl.InheritanceFlags]'ObjectInherit'
+    Check 'grant plan: no existing ACE is an added grant with the exact expected post-state' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @() -Rights 'Modify' -Inheritance $containerObject
+        Expect (-not $plan.Covered -and $plan.Kind -eq 'added' -and $null -eq $plan.PriorRights) "kind $($plan.Kind)"
+        Expect ($plan.ExpectedRights -eq $modifyNoSync -and @($plan.ExpectedAces).Count -eq 1) 'expected post-state wrong'
+    }
+    Check 'grant plan: an existing full grant with container+object inheritance is covered' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $modifyNoSync 3 0) -Rights 'Modify' -Inheritance $containerObject
+        Expect $plan.Covered 'covering grant not recognized as covered'
+    }
+    Check 'grant plan: inherit-only propagation and partial rights do not count as coverage' {
+        $inheritOnly = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $modifyNoSync 3 2) -Rights 'Modify' -Inheritance $containerObject
+        Expect (-not $inheritOnly.Covered -and $inheritOnly.Kind -eq 'added') 'inherit-only ACE counted as coverage'
+        $partial = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $readNoSync 3 0) -Rights 'Modify' -Inheritance $containerObject
+        Expect (-not $partial.Covered -and $partial.Kind -eq 'merged') 'partial read counted as Modify coverage'
+    }
+    Check 'grant plan: a same-shape explicit ACE is merged and its prior mask recorded' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $readNoSync 3 0) -Rights 'Modify' -Inheritance $containerObject
+        Expect ($plan.Kind -eq 'merged' -and $plan.PriorRights -eq $readNoSync) 'prior mask not recorded'
+        Expect ($plan.ExpectedRights -eq ($readNoSync -bor $modifyNoSync)) 'merged expected rights wrong'
+        Expect (@($plan.ExpectedAces).Count -eq 1 -and $plan.ExpectedAces[0].Rights -eq ($readNoSync -bor $modifyNoSync)) 'merged post-state wrong'
+    }
+    Check 'grant plan: unrelated ACEs of the same SID survive into the expected post-state' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $readNoSync 1 0) -Rights 'Modify' -Inheritance $containerObject
+        Expect (@($plan.ExpectedAces).Count -eq 2 -and $plan.Kind -eq 'added') 'unrelated ACE dropped or grant mis-kinded'
+    }
+    Check 'grant plan: incumbent read reaches direct child files only (ObjectInherit + NoPropagateInherit)' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @() -Rights 'Read' -Inheritance $objectOnly -Propagation 'NoPropagateInherit'
+        $expectedInheritance = [int][System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $expectedPropagation = [int][System.Security.AccessControl.PropagationFlags]::NoPropagateInherit
+        Expect ($plan.ExpectedAces[0].Inheritance -eq $expectedInheritance -and $plan.ExpectedAces[0].Propagation -eq $expectedPropagation) "shape $($plan.ExpectedAces[0].Inheritance)/$($plan.ExpectedAces[0].Propagation) is not direct-child-only"
+        Expect (-not ($plan.ExpectedAces[0].Inheritance -band [int][System.Security.AccessControl.InheritanceFlags]::ContainerInherit)) 'container inheritance would reach subfolders'
+    }
+    Check 'grant plan: a propagating ObjectInherit ACE does not cover the direct-child-only shape' {
+        $propagating = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $readNoSync 2 0) -Rights 'Read' -Inheritance $objectOnly -Propagation 'NoPropagateInherit'
+        Expect (-not $propagating.Covered -and $propagating.Kind -eq 'added') 'wider propagating ACE counted as direct-child coverage'
+    }
+    Check 'grant plan: two same-shape explicit ACEs are ambiguous and refused' {
+        $threw = $false
+        try { New-CoworkerDirectoryGrantPlan -BeforeAces @((Ace $readNoSync 3 0), (Ace $writeData 3 0)) -Rights 'Modify' -Inheritance $containerObject | Out-Null } catch { $threw = $true }
+        Expect $threw 'ambiguous same-shape ACEs were granted over'
+    }
+    Check 'grant intent: a ledger entry written before a failed Set-Acl decides as a no-op' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @() -Rights 'Modify' -Inheritance $containerObject
+        $intent = [pscustomobject]@{ Kind = $plan.Kind; Rights = $plan.ExpectedRights; Inheritance = 3; Propagation = 0; PriorRights = $plan.PriorRights }
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $intent -LiveAces @()) -eq 'NoOp') 'untouched DACL not a no-op'
+        $mergedPlan = New-CoworkerDirectoryGrantPlan -BeforeAces @(Ace $readNoSync 3 0) -Rights 'Modify' -Inheritance $containerObject
+        $mergedIntent = [pscustomobject]@{ Kind = $mergedPlan.Kind; Rights = $mergedPlan.ExpectedRights; Inheritance = 3; Propagation = 0; PriorRights = $mergedPlan.PriorRights }
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $mergedIntent -LiveAces @(Ace $readNoSync 3 0)) -eq 'NoOp') 'untouched merged DACL not a no-op'
+    }
+    Check 'grant verification: the applied post-state reverts exactly through the ledger' {
+        $plan = New-CoworkerDirectoryGrantPlan -BeforeAces @() -Rights 'Modify' -Inheritance $containerObject
+        Expect (Test-CoworkerAclStateEqual -A $plan.ExpectedAces -B $plan.ExpectedAces) 'state not equal to itself'
+        Expect (-not (Test-CoworkerAclStateEqual -A @() -B $plan.ExpectedAces)) 'missing ACE compared equal'
+        $entry = [pscustomobject]@{ Kind = 'added'; Rights = $plan.ExpectedRights; Inheritance = 3; Propagation = 0; PriorRights = $null }
+        Expect ((Get-CoworkerAclLedgerDecision -Entry $entry -LiveAces $plan.ExpectedAces) -eq 'Remove') 'applied grant not removable'
+    }
+    Check 'child read: covered, inherited and protected-without-read decisions' {
+        Expect ((Get-CoworkerChildReadDecision -AreAccessRulesProtected $false -HasReadAccess $true) -eq 'Covered') 'readable child not covered'
+        Expect ((Get-CoworkerChildReadDecision -AreAccessRulesProtected $false -HasReadAccess $false) -eq 'Inherits') 'unprotected child not inheriting'
+        Expect ((Get-CoworkerChildReadDecision -AreAccessRulesProtected $true -HasReadAccess $false) -eq 'FailClosed') 'protected child not failed closed'
+        Expect ((Get-CoworkerChildReadDecision -AreAccessRulesProtected $true -HasReadAccess $true) -eq 'Covered') 'protected readable child not covered'
+    }
+    Check 'ledger revert: a directory removed by uninstall is already resolved' {
+        $gone = [pscustomobject]@{ Path = (Join-Path $tempRoot 'removed-dir'); Sid = 'S-1-5-80-1'; Rights = $modifyNoSync; Inheritance = 3; Propagation = 0; PriorRights = $null; Kind = 'added' }
+        Expect ((Invoke-CoworkerAclLedgerRevert -Entry $gone) -eq 'NoOp') 'missing directory not treated as resolved'
+    }
+    Check 'incumbent port: derived from APP_PORT with the preflight rules' {
+        Expect ((Get-CoworkerIncumbentAppPort -Entries @{ 'APP_PORT' = '8318' }) -eq 8318) 'APP_PORT 8318 not derived'
+        Expect ((Get-CoworkerIncumbentAppPort -Entries @{ 'app_port' = ' 8320 ' }) -eq 8320) 'case or whitespace not handled'
+    }
+    Check 'incumbent port: missing, non-numeric, out-of-range or coworker-port values are refused' {
+        foreach ($entries in @(@{}, @{ 'APP_PORT' = '' }, @{ 'APP_PORT' = 'abc' }, @{ 'APP_PORT' = '0' }, @{ 'APP_PORT' = '70000' }, @{ 'APP_PORT' = '8319' })) {
+            $threw = $false
+            try { Get-CoworkerIncumbentAppPort -Entries $entries | Out-Null } catch { $threw = $true }
+            Expect $threw "accepted: $($entries | Out-String)"
+        }
+    }
+    Check 'WinSW definition: exactly one autoRefresh=false under service is accepted' {
+        $xmlPath = Join-Path $tempRoot 'winsw-good.xml'
+        [IO.File]::WriteAllText($xmlPath, "<service><id>x</id><autoRefresh>false</autoRefresh></service>")
+        Assert-CoworkerWinSwAutoRefreshDisabled -XmlPath $xmlPath
+    }
+    Check 'WinSW definition: true, duplicate, nested, missing, malformed and absent files are refused' {
+        $cases = [ordered]@{
+            'true'      = '<service><autoRefresh>true</autoRefresh></service>'
+            'duplicate' = '<service><autoRefresh>false</autoRefresh><autoRefresh>false</autoRefresh></service>'
+            'nested'    = '<service><x><autoRefresh>false</autoRefresh></x></service>'
+            'missing'   = '<service><id>x</id></service>'
+            'malformed' = '<service><autoRefresh>false</service>'
+        }
+        foreach ($name in $cases.Keys) {
+            $xmlPath = Join-Path $tempRoot "winsw-$name.xml"
+            [IO.File]::WriteAllText($xmlPath, $cases[$name])
+            $threw = $false
+            try { Assert-CoworkerWinSwAutoRefreshDisabled -XmlPath $xmlPath } catch { $threw = $true }
+            Expect $threw "accepted: $name"
+        }
+        $threw = $false
+        try { Assert-CoworkerWinSwAutoRefreshDisabled -XmlPath (Join-Path $tempRoot 'winsw-absent.xml') } catch { $threw = $true }
+        Expect $threw 'absent definition accepted'
+    }
+    Check 'static: the grant writes its ledger intent before the DACL is set' {
+        $common = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
+        $grantAt = $common.IndexOf('function Grant-CoworkerDirectoryAccess')
+        $ledgerAt = $common.IndexOf('Write-CoworkerAclLedger -Entries (@($ledger.Entries) + @($ledgerEntry))', $grantAt)
+        $setAt = $common.IndexOf('Set-Acl -LiteralPath $Path -AclObject $acl', $grantAt)
+        Expect ($grantAt -gt 0 -and $ledgerAt -gt $grantAt -and $setAt -gt $ledgerAt) 'ledger intent does not precede Set-Acl'
+    }
+    Check 'static: installer publishes only re-proven staged bytes and mutates ACLs only through the grant' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+        Expect ((@([regex]::Matches($source, 'Get-FileHash -LiteralPath \$extractedExe\.FullName')).Count -ge 2)) 'staged binary not re-hashed before publish'
+        Expect ($source -notmatch 'Set-Acl') 'installer mutates a DACL directly'
+        Expect ($source.Contains('Grant-CoworkerDirectoryAccess -Path $incumbentDbDir -Rights ''Read'' -Inheritance ''ObjectInherit'' -Propagation ''NoPropagateInherit''')) 'incumbent grant not routed through the ledgered direct-child grant'
+    }
+    Check 'static: deployment gate derives the incumbent port and checks each database file' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1') -Raw
+        Expect ($source -notmatch '-Port 8318') 'hardcoded incumbent port remains'
+        foreach ($marker in 'Get-CoworkerIncumbentAppPort', 'Assert-CoworkerWinSwAutoRefreshDisabled', 'Test-CoworkerFileReadGranted') {
+            Expect ($source.Contains($marker)) "'$marker' missing"
+        }
+    }
+
+    # --- Static script contracts --------------------------------------------
+    $scriptNames = @($script:CoworkerManagedScriptNames)
+    Check 'all nine managed scripts parse with the pwsh 7 parser' {
+        Expect ($scriptNames.Count -eq 9) "managed inventory has $($scriptNames.Count) scripts"
+        foreach ($name in $scriptNames) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir $name), [ref]$null, [ref]$errors) | Out-Null
+            Expect (@($errors).Count -eq 0) "$name has parse errors: $(@($errors) | ForEach-Object Message)"
+        }
+    }
+    Check 'no script declares a [string] ManagementKey or LoginPassword parameter' {
+        foreach ($name in $scriptNames) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir $name), [ref]$null, [ref]$null)
+            $parameters = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.ParameterAst] }, $true)
+            foreach ($parameter in $parameters) {
+                if ($parameter.Name.VariablePath.UserPath -notin @('ManagementKey', 'LoginPassword')) { continue }
+                Expect ($parameter.StaticType -eq [securestring]) "$name declares $($parameter.Name) as $($parameter.StaticType)"
+            }
+        }
+    }
+    Check 'Register: WinSW XML has autoRefresh=false and no onfailure; SCM actions end in none' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Register-CoworkerKeeperService.ps1') -Raw
+        Expect ($source -match '<autoRefresh>false</autoRefresh>') 'autoRefresh=false missing'
+        Expect ($source -notmatch '<onfailure') 'WinSW onfailure still present'
+        Expect ($source -match 'actions= restart/10000/restart/30000/none') 'terminal none missing from sc.exe failure'
+        Expect ($source -match 'Test-CoworkerScFailureShape') 'failure actions not verified'
+        Expect ($source -match '\$binPath = "`"\$winswExe`""') 'PathName not quoted'
+        Expect ($source -match 'Assert-CoworkerRegisteredService -ExpectedPathName \$binPath') 'PathName/StartName not verified'
+        Expect ($source -match 'Assert-CoworkerNoForeignExposure') 'exposure probe missing'
+    }
+    Check 'Install: secrets, preflight and approval all precede the journal' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+        $journalAt = $source.IndexOf("Start-CoworkerJournal -Operation 'install'")
+        Expect ($journalAt -gt 0) 'journal start missing'
+        foreach ($marker in "Read-Host 'CPA management key' -AsSecureString", 'Test-CoworkerDestination', 'Assert-CoworkerNoForeignExposure', 'if (-not $ApproveIncumbentDirectoryRead)') {
+            $at = $source.IndexOf($marker)
+            Expect ($at -gt 0 -and $at -lt $journalAt) "'$marker' does not precede the journal"
+        }
+        Expect ($source -match 'New-CoworkerProtectedDirectory -Path \(Join-Path \$script:CoworkerAppRoot ''versions''\)') 'versions not created protected'
+        Expect ($source -match 'Grant-CoworkerDirectoryAccess -Path \$incumbentDbDir') 'incumbent grant not written through the ledgered grant'
+        Expect ($source -match 'Test-CoworkerKeeperDeployment\.ps1''\) -PricingModel \$PricingModel -BeforeCommit') 'pre-commit gate switch missing'
+    }
+    Check 'Deployment gate: identity, failure actions, exposure and ledger gates present' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1') -Raw
+        foreach ($marker in 'Assert-CoworkerRegisteredService', 'Get-CoworkerServiceFailureActions', 'Assert-CoworkerNoForeignExposure -IncludeOwnedRule', 'Read-CoworkerAclLedger', 'Get-CoworkerAclLedgerDecision') {
+            Expect ($source.Contains($marker)) "'$marker' missing"
+        }
+    }
+    Check 'Uninstall: refuses on a journal, never deletes it, reverts through the ledger' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1') -Raw
+        $refuseAt = $source.IndexOf('Refusing to uninstall while the')
+        $removeAt = $source.IndexOf("Write-Step 'Removing service'")
+        Expect ($refuseAt -gt 0 -and $refuseAt -lt $removeAt) 'journal refusal does not precede removal'
+        Expect ($source -notmatch 'Remove-Item[^\r\n]*journal') 'uninstall deletes a journal'
+        Expect ($source -notmatch 'install-journal\.txt') 'uninstall still special-cases the journal file'
+        Expect ($source -match 'Invoke-CoworkerAclLedgerRevert') 'ledger revert missing'
+        Expect ($source -match 'Save-CoworkerAclLedger') 'unresolved ledger entries not persisted'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "$($script:passed) passed, $($script:failed) failed"
+if ($script:failed -gt 0) { exit 1 }
+exit 0

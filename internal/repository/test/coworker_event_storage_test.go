@@ -69,8 +69,8 @@ func TestCoworkerEventStorageInvariants(t *testing.T) {
 // coverage here is about storage identity, not pricing.
 type storageTestCost struct{}
 
-func (storageTestCost) CostForEvent(event *entities.UsageEvent) (int64, bool, string) {
-	return 0, false, ""
+func (storageTestCost) CostForEvent(event *entities.UsageEvent) (int64, string, string) {
+	return 0, "pending", ""
 }
 
 // newCoworkerTestDB migrates the coworker event tables in memory and adds the

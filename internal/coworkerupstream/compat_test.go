@@ -331,3 +331,150 @@ func TestFetchAuthQuotasMidWalkMalformedPageStaysIncomplete(t *testing.T) {
 		t.Fatalf("a malformed later page must mark the whole result incomplete: %v %+v", err, page)
 	}
 }
+
+// Batched fetch splits pairs into requests of at most 1000, requires one
+// revision across batches, retries a drifted round once, and fails a round
+// whose response misses or duplicates a requested pair.
+func TestFetchEffectivePricingBatchedContract(t *testing.T) {
+	revision := `"sha256:` + strings.Repeat("b", 64) + `"`
+	zero := `{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}`
+	responseFor := func(items []EffectivePair, rev string) string {
+		var parts []string
+		for _, pair := range items {
+			parts = append(parts, fmt.Sprintf(`{"provider":%q,"model":%q,"status":"priced","allowed":true,"rule_id":"r","price":%s}`, pair.Provider, pair.Model, zero))
+		}
+		return `{"revision":` + rev + `,"items":[` + strings.Join(parts, ",") + `]}`
+	}
+	pairs := make([]EffectivePair, 2500)
+	for i := range pairs {
+		pairs[i] = EffectivePair{Provider: "anthropic", Model: fmt.Sprintf("m-%04d", i)}
+	}
+
+	t.Run("three bounded requests", func(t *testing.T) {
+		var sizes []int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Items []EffectivePair `json:"items"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			sizes = append(sizes, len(body.Items))
+			_, _ = io.WriteString(w, responseFor(body.Items, revision))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		response, err := client.FetchEffectivePricingBatched(context.Background(), pairs)
+		if err != nil {
+			t.Fatalf("batched fetch: %v", err)
+		}
+		if len(response.Items) != 2500 {
+			t.Fatalf("merged items = %d", len(response.Items))
+		}
+		if len(sizes) != 3 || sizes[0] != 1000 || sizes[1] != 1000 || sizes[2] != 500 {
+			t.Fatalf("batch sizes = %v, want [1000 1000 500]", sizes)
+		}
+	})
+
+	t.Run("revision drift retries round once", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			var body struct {
+				Items []EffectivePair `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			current := revision
+			if requests == 2 {
+				current = `"sha256:` + strings.Repeat("c", 64) + `"`
+			}
+			_, _ = io.WriteString(w, responseFor(body.Items, current))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		response, err := client.FetchEffectivePricingBatched(context.Background(), pairs)
+		if err != nil {
+			t.Fatalf("drift retry must succeed: %v", err)
+		}
+		if response.Revision == "" || requests != 5 {
+			t.Fatalf("requests = %d revision=%q, want drifted round aborted then one full retry", requests, response.Revision)
+		}
+	})
+
+	t.Run("empty request accepts empty items", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Items []EffectivePair `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = io.WriteString(w, responseFor(body.Items, revision))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		response, err := client.FetchEffectivePricingBatched(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("revision-only request with no items must succeed: %v", err)
+		}
+		if response.Revision == "" || len(response.Items) != 0 {
+			t.Fatalf("revision=%q items=%d, want revision with no items", response.Revision, len(response.Items))
+		}
+	})
+
+	t.Run("empty request rejects unexpected item", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, responseFor([]EffectivePair{{Provider: "anthropic", Model: "extra"}}, revision))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		if _, err := client.FetchEffectivePricingBatched(context.Background(), nil); err == nil {
+			t.Fatalf("unexpected item on a revision-only request must fail the round")
+		}
+	})
+
+	t.Run("unexpected item fails round", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Items []EffectivePair `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			items := append(append([]EffectivePair{}, body.Items...), EffectivePair{Provider: "anthropic", Model: "extra"})
+			_, _ = io.WriteString(w, responseFor(items, revision))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		if _, err := client.FetchEffectivePricingBatched(context.Background(), []EffectivePair{{Model: "a"}}); err == nil {
+			t.Fatalf("unexpected item must fail the round")
+		}
+	})
+
+	t.Run("missing pair fails round", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Items []EffectivePair `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = io.WriteString(w, responseFor(body.Items[1:], revision))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		if _, err := client.FetchEffectivePricingBatched(context.Background(), []EffectivePair{{Model: "a"}, {Model: "b"}}); err == nil {
+			t.Fatalf("missing pair must fail the round")
+		}
+	})
+
+	t.Run("duplicate pair fails round", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Items []EffectivePair `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			items := append(append([]EffectivePair{}, body.Items...), body.Items[0])
+			_, _ = io.WriteString(w, responseFor(items, revision))
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		if _, err := client.FetchEffectivePricingBatched(context.Background(), []EffectivePair{{Model: "a"}}); err == nil {
+			t.Fatalf("duplicate pair must fail the round")
+		}
+	})
+}

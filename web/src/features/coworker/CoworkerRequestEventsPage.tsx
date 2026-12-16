@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../components/ui/Button';
 import { coworkerApi, type CoworkerEvent } from './coworkerApi';
 import { useCoworkerResource } from './useCoworkerResource';
-import { CoworkerResourceView, SyncFreshnessBanner, formatCost } from './shared';
+import { CoworkerResourceView, CostValue, SyncFreshnessBanner, formatCost } from './shared';
 import styles from './Coworker.module.scss';
 
 // Re-exports keep the existing import surface stable for tests and pages.
@@ -145,8 +145,8 @@ export function CoworkerRequestEventsPage({ onAuthRequired, refreshNonce }: { on
                           })}>
                             {event.total_tokens.toLocaleString()}
                           </td>
-                          <td title={event.cost_available ? undefined : t('coworker.event.cost_unavailable_hint')}>
-                            {formatCost(event)}
+                          <td>
+                            <CostValue event={event} />
                           </td>
                         </tr>
                         {expanded && (

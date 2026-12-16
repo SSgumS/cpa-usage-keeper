@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Card } from '../../components/ui/Card';
 import { coworkerApi, type PersonalQuota } from './coworkerApi';
 import { useCoworkerResource } from './useCoworkerResource';
-import { CoworkerResourceView, SyncFreshnessBanner, formatCost, formatMicroUsd } from './shared';
+import { CoworkerResourceView, CostValue, SyncFreshnessBanner, costCounters, formatMicroUsd } from './shared';
 import styles from './Coworker.module.scss';
 
 // All coworker pages share the same freshness and incomplete conventions:
@@ -14,6 +14,26 @@ import styles from './Coworker.module.scss';
 interface CoworkerPageProps {
   onAuthRequired: () => void;
   refreshNonce: number;
+}
+
+export function formatOverviewCost(summary: {
+  cost_available?: boolean;
+  cost_micro_usd?: number;
+  cost_covered?: number;
+  cost_unknown_count?: number;
+}): string {
+  if (summary.cost_available === false || summary.cost_micro_usd == null) return '—';
+  if ((summary.cost_covered ?? 0) === 0 && (summary.cost_unknown_count ?? 0) > 0) return '—';
+  return formatMicroUsd(summary.cost_micro_usd);
+}
+
+export function formatAnalysisRowCost(row: {
+  cost_micro_usd: number;
+  cost_covered?: number;
+  cost_unknown_count?: number;
+}): string {
+  if ((row.cost_covered ?? 0) === 0 && (row.cost_unknown_count ?? 0) > 0) return '—';
+  return formatMicroUsd(row.cost_micro_usd);
 }
 
 function StatCard({ label, value, meta, accent }: { label: string; value: string; meta?: ReactNode; accent?: string }) {
@@ -63,8 +83,34 @@ export function CoworkerOverviewPage({ onAuthRequired, refreshNonce }: CoworkerP
             />
             <StatCard
               label={t('coworker.overview.cost')}
-              value={data.summary.cost_available === false || data.summary.cost_micro_usd == null ? '—' : formatMicroUsd(data.summary.cost_micro_usd)}
+              value={formatOverviewCost(data.summary)}
               accent="#f59e0b"
+              meta={(() => {
+                const counters = costCounters(data.summary);
+                const parts = [];
+                if (counters.provisional > 0) {
+                  parts.push(
+                    <span key="provisional" title={t('coworker.overview.cost_provisional_hint')}>
+                      {t('coworker.overview.cost_provisional', { count: counters.provisional })}
+                    </span>,
+                  );
+                }
+                if (counters.pending > 0) {
+                  parts.push(
+                    <span key="pending" title={t('coworker.overview.cost_pending_hint')}>
+                      {t('coworker.overview.cost_pending', { count: counters.pending })}
+                    </span>,
+                  );
+                }
+                if (counters.unknown > 0) {
+                  parts.push(
+                    <span key="unknown" title={t('coworker.overview.cost_partial_hint')}>
+                      {t('coworker.overview.cost_partial', { count: counters.unknown })}
+                    </span>,
+                  );
+                }
+                return parts.length > 0 ? <>{parts}</> : undefined;
+              })()}
             />
             <StatCard
               label={t('coworker.overview.failed')}
@@ -102,7 +148,7 @@ export function CoworkerRealtimePage({ onAuthRequired, refreshNonce }: CoworkerP
                 <time className={styles.feedTime}>{new Date(event.timestamp).toLocaleTimeString()}</time>
                 <span className={styles.feedModel}>{event.model}</span>
                 <span className={styles.feedMetric}>{t('coworker.units.tokens', { value: event.total_tokens.toLocaleString() })}</span>
-                <span className={styles.feedMetric}>{formatCost(event)}</span>
+                <span className={styles.feedMetric}><CostValue event={event} /></span>
                 <span className={styles.feedMetric}>{t('coworker.units.ms', { value: event.latency_ms.toLocaleString() })}</span>
                 {event.failed && <span className={styles.statusFailed}>{t('coworker.event.failed')}{event.status_code != null ? ` · ${event.status_code}` : ''}</span>}
               </li>
@@ -152,12 +198,29 @@ export function CoworkerAnalysisPage({ onAuthRequired, refreshNonce }: CoworkerP
                       <td>{row.requests.toLocaleString()}</td>
                       <td>{row.total_tokens.toLocaleString()}</td>
                       <td>
-                        {formatMicroUsd(row.cost_micro_usd)}
-                        {(row.cost_unknown_count ?? 0) > 0 && (
-                          <span className={styles.costPartial} title={t('coworker.overview.cost_partial_hint')}>
-                            {' '}· {t('coworker.overview.cost_partial', { count: row.cost_unknown_count })}
-                          </span>
-                        )}
+                        {formatAnalysisRowCost(row)}
+                        {(() => {
+                          const counters = costCounters(row);
+                          return (
+                            <>
+                              {counters.provisional > 0 && (
+                                <span className={styles.costStatus} title={t('coworker.overview.cost_provisional_hint')}>
+                                  {' '}· {t('coworker.overview.cost_provisional', { count: counters.provisional })}
+                                </span>
+                              )}
+                              {counters.pending > 0 && (
+                                <span className={styles.costStatus} title={t('coworker.overview.cost_pending_hint')}>
+                                  {' '}· {t('coworker.overview.cost_pending', { count: counters.pending })}
+                                </span>
+                              )}
+                              {counters.unknown > 0 && (
+                                <span className={styles.costPartial} title={t('coworker.overview.cost_partial_hint')}>
+                                  {' '}· {t('coworker.overview.cost_partial', { count: counters.unknown })}
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
                       </td>
                     </tr>
                   ))}

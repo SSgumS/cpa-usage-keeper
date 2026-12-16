@@ -10,6 +10,7 @@ API-level tests for admin, key-viewer, and coworker surfaces.
 | --- | --- | --- |
 | `coworker_routes_test.go` | Coworker route access, 404 veil on admin/request-log surfaces | Verifying coworker authorization |
 | `coworker_redaction_test.go` | Response scanning for identifier/credential leaks | Verifying redaction guarantees |
+| `coworker_usage_contract_test.go` | Cost status values, provisional/pending counters, freshness states | Changing coworker usage payloads |
 | `pricing_write_proxy_test.go` | Coworker pricing writes proxying to credit-manager | Verifying write proxying |
 | `auth*_test.go` | Password, OIDC, embed-session, session metadata tests | Changing authentication |
 | `login_security_test.go` | Login rate limiting and security | Changing login protection |

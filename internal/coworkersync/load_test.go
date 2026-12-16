@@ -85,8 +85,8 @@ func TestBackfillAndBusyCycleLoad(t *testing.T) {
 // and recomputation throughput, not pricing accuracy.
 type loadTestCost struct{}
 
-func (loadTestCost) CostForEvent(event *entities.UsageEvent) (int64, bool, string) {
-	return 1000, true, "load-test-revision"
+func (loadTestCost) CostForEvent(event *entities.UsageEvent) (int64, string, string) {
+	return 1000, "final", "load-test-revision"
 }
 
 type loadTestCommitter struct {
@@ -211,6 +211,7 @@ func newLoadTestEnv(t *testing.T, events int) *loadTestEnv {
 		ReadOverlap: 30 * time.Minute,
 		StaleAfter:  15 * time.Minute,
 		PageSize:    500,
+		WorkDir:     t.TempDir(),
 	})
 	return &loadTestEnv{sourceDB: sourceDB, db: coworkerDB, scheduler: scheduler, committer: committer, nextID: 1 << 40}
 }
@@ -295,7 +296,7 @@ func TestInterruptedBackfillResumesWithoutDuplicates(t *testing.T) {
 	db := openTestCoworkerDB(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	committer := &cancelAfterFirstBackfillCommit{cancel: cancel}
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, committer, 5)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, committer, 5)
 
 	if err := scheduler.initialBackfill(ctx); err == nil {
 		t.Fatal("interrupted backfill unexpectedly completed")

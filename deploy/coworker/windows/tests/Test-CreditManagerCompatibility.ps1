@@ -165,12 +165,21 @@ Check 'additive top-level, item, price and tier fields are ignored' {
     Expect $r.Ok $r.Failure
 }
 
-# --- Validator: unusable / malformed ----------------------------------------
+# --- Validator: well-formed unusable statuses pass with a warning ------------
 $denied = [ordered]@{ provider = ''; model = 'gpt-test'; status = 'denied'; allowed = $false; rule_id = $null }
 $disabled = [ordered]@{ provider = ''; model = 'gpt-test'; status = 'disabled'; allowed = $false; rule_id = 'rule-1' }
+$unpriced = [ordered]@{ provider = ''; model = 'gpt-test'; status = 'unpriced'; allowed = $true; rule_id = $null }
+$warnedStatuses = [ordered]@{ 'disabled' = $disabled; 'denied' = $denied; 'unpriced' = $unpriced }
+foreach ($statusKey in $warnedStatuses.Keys) {
+    Check "accepted with a warning: well-formed $statusKey model" {
+        $r = Test-Envelope @($warnedStatuses[$statusKey])
+        Expect $r.Ok $r.Failure
+        Expect ($r.Warnings.Count -eq 1 -and $r.Warnings[0] -match $statusKey) "warnings: $($r.Warnings -join '|')"
+    }
+}
+
+# --- Validator: malformed ------------------------------------------------------
 $mismatches = [ordered]@{
-    'disabled model'                  = @($disabled)
-    'denied model'                    = @($denied)
     'denied but allowed'              = @((With-Field $denied @{ allowed = $true }))
     'disabled carrying a price'       = @((With-Field $disabled @{ price = $paidRates }))
     'unknown status'                  = @(New-Item1 -Status 'mystery')
@@ -194,12 +203,33 @@ $mismatches = [ordered]@{
     'tier with missing rates'         = @(New-Item1 -Extra @{ tiers = @([ordered]@{ kind = 'context'; price = [ordered]@{ input = 1 } }) })
     'tier not an object'              = @(New-Item1 -Extra @{ tiers = @('x') })
 }
-foreach ($name in $mismatches.Keys) {
-    Check "rejected: $name" {
-        $r = Test-Envelope $mismatches[$name]
+# The loop variable must not be $name: Check's own -Name parameter shadows it
+# (case-insensitively) inside the body, which turned every case into an
+# empty-items envelope that was rejected for the wrong reason.
+foreach ($mismatchKey in $mismatches.Keys) {
+    Check "rejected: $mismatchKey" {
+        $r = Test-Envelope $mismatches[$mismatchKey]
         Expect (-not $r.Ok) 'unusable or malformed pricing was accepted'
         Expect ($r.Failure -is [string] -and $r.Failure.Length -gt 0) 'no failure reason'
     }
+}
+Check 'unpriced requires allowed=true: an unpriced model that is not allowed is rejected' {
+    Expect (-not (Test-Envelope @((With-Field $unpriced @{ allowed = $false }))).Ok) 'unpriced but not allowed accepted'
+}
+Check 'unpriced carrying a price is rejected' {
+    Expect (-not (Test-Envelope @((With-Field $unpriced @{ price = $paidRates }))).Ok) 'unpriced with a price accepted'
+}
+Check 'denied carrying tiers is rejected even without a price' {
+    Expect (-not (Test-Envelope @((With-Field $denied @{ tiers = @([ordered]@{ kind = 'context'; threshold = 1; price = $zeroRates }) }))).Ok) 'denied with tiers accepted'
+}
+Check 'denied with an explicit null price passes and does not promise usage' {
+    $r = Test-Envelope @((With-Field $denied @{ price = $null }))
+    Expect $r.Ok $r.Failure
+    Expect ($r.Warnings.Count -eq 1 -and $r.Warnings[0] -match 'no usage is guaranteed') "warnings: $($r.Warnings -join '|')"
+}
+Check 'disabled with an explicit null price passes with a warning' {
+    $r = Test-Envelope @((With-Field $disabled @{ price = $null }))
+    Expect ($r.Ok -and $r.Warnings.Count -eq 1) $r.Failure
 }
 Check 'rejected: fractional rate (1.5)' {
     $json = '{"revision":"' + $revision + '","items":[{"provider":"","model":"gpt-test","status":"priced","allowed":true,"rule_id":"r","price":{"input":1.5,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}'
@@ -294,14 +324,34 @@ try {
         $g = Invoke-Gate
         Expect ($g.Exit -eq 0 -and $g.Output -match 'WARN') "exit=$($g.Exit) $($g.Output)"
     }
-    Check 'gate: disabled model fails (baseline regression)' {
+    Check 'gate: well-formed disabled model passes with a warning' {
         Set-Response -Body (Wire @($disabled))
         $g = Invoke-Gate
-        Expect ($g.Exit -eq 1 -and $g.Output -match 'FAIL') "exit=$($g.Exit) $($g.Output)"
+        Expect ($g.Exit -eq 0 -and $g.Output -match 'WARN' -and $g.Output -match 'disabled') "exit=$($g.Exit) $($g.Output)"
     }
-    Check 'gate: denied model fails' {
+    Check 'gate: well-formed denied model passes with a warning' {
         Set-Response -Body (Wire @($denied))
-        Expect ((Invoke-Gate).Exit -eq 1) 'denied model passed'
+        $g = Invoke-Gate
+        Expect ($g.Exit -eq 0 -and $g.Output -match 'WARN' -and $g.Output -match 'denied') "exit=$($g.Exit) $($g.Output)"
+    }
+    Check 'gate: malformed denied (allowed=true) fails' {
+        Set-Response -Body (Wire @((With-Field $denied @{ allowed = $true })))
+        Expect ((Invoke-Gate).Exit -eq 1) 'allowed denied model passed'
+    }
+    Check "gate: installer default model 'low' passes" {
+        Set-Response -Body (Wire @((With-Field (New-Item1) @{ model = 'low' })))
+        $g = Invoke-Gate -Model 'low'
+        Expect ($g.Exit -eq 0 -and $state.LastBody -match '"model":"low"') "exit=$($g.Exit) $($g.Output)"
+    }
+    Check 'gate: unavailable endpoint (nothing listening) fails without leaking the key' {
+        $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $probe.Start()
+        $closedPort = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+        $probe.Stop()
+        $global:LASTEXITCODE = $null
+        $output = & (Join-Path $windowsDir 'Test-CreditManagerPricingGate.ps1') -Model 'gpt-test' -BaseUrl "http://127.0.0.1:$closedPort" -ManagementKey $secure *>&1 | Out-String
+        Expect ($LASTEXITCODE -eq 1 -and $output -match 'FAIL') "exit=$LASTEXITCODE $output"
+        Expect (-not $output.Contains($secretKey)) 'bearer token leaked into gate output'
     }
     Check 'gate: missing rates fail instead of reading as free' {
         Set-Response -Body (Wire @(New-Item1 -Price ([ordered]@{ input = 1 })))

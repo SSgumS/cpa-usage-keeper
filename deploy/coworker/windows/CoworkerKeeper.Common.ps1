@@ -102,8 +102,24 @@ function Get-CoworkerJournalPath {
     return Join-Path $script:CoworkerAppRoot 'install-journal.txt'
 }
 
+function ConvertTo-CoworkerJournalFieldLine {
+    param([Parameter(Mandatory)] [string] $Key, $Value)
+    if ($Key -notmatch '^[A-Za-z0-9_.-]+$') {
+        throw "Journal field key '$Key' is invalid."
+    }
+    $text = if ($null -eq $Value) { '' } else { [Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture) }
+    if ($text -match "[`r`n]") {
+        throw "Journal field '$Key' value must be a single line."
+    }
+    return "$Key=$text"
+}
+
 function Start-CoworkerJournal {
-    param([string] $Operation = 'install')
+    param(
+        [string] $Operation = 'install',
+        [System.Collections.IDictionary] $Fields
+    )
+    if ($Operation -match "[`r`n]") { throw 'Journal operation must be a single line.' }
     $path = Get-CoworkerJournalPath
     $lines = @(
         "operation=$Operation"
@@ -112,6 +128,11 @@ function Start-CoworkerJournal {
         "pid=$PID"
         'status=in-progress'
     )
+    if ($Fields) {
+        foreach ($key in $Fields.Keys) {
+            $lines += ConvertTo-CoworkerJournalFieldLine -Key ([string]$key) -Value $Fields[$key]
+        }
+    }
     # Ordering: create the directory, then immediately exclusive-create the
     # journal inside it. If the process dies INSIDE this function, the worst
     # durable change is an empty directory, which the journal does not need to
@@ -131,14 +152,28 @@ function Start-CoworkerJournal {
 }
 
 function Add-CoworkerJournalEntry {
-    param([Parameter(Mandatory)] [string] $Entry)
+    param(
+        [string] $Entry,
+        [System.Collections.IDictionary] $Fields
+    )
     $path = Get-CoworkerJournalPath
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $lines = @()
+    if ($PSBoundParameters.ContainsKey('Entry')) {
+        if ($Entry -match "[`r`n]") { throw 'Journal entry must be a single line.' }
+        $lines += $Entry
+    }
+    if ($Fields) {
+        foreach ($key in $Fields.Keys) {
+            $lines += ConvertTo-CoworkerJournalFieldLine -Key ([string]$key) -Value $Fields[$key]
+        }
+    }
+    if ($lines.Count -eq 0) { return }
     # Append and FLUSH TO DISK: AppendAllText leaves the bytes in the OS cache,
     # so a power loss could leave the journal header but not the recovery data
     # it promises. A crash-safe record must reach the platter before the next
     # destructive mutation runs.
-    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes("$Entry`n")
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes(($lines -join "`n") + "`n")
     $fs = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
     try {
         $fs.Write($bytes, 0, $bytes.Length)
@@ -147,18 +182,93 @@ function Add-CoworkerJournalEntry {
     finally { $fs.Close() }
 }
 
-function Assert-NoCoworkerJournal {
-    $path = Get-CoworkerJournalPath
-    if (Test-Path -LiteralPath $path -PathType Leaf) {
-        throw "Incomplete previous install detected: $path. Resolve what it lists (restore preserved files, remove leftover service/firewall entries), then delete the journal before running again."
+function Get-CoworkerJournal {
+    param([string] $Path)
+    if (-not $Path) { $Path = Get-CoworkerJournalPath }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
     }
+    catch {
+        throw "Journal $Path could not be read: $($_.Exception.Message)"
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw "Journal $Path is empty or malformed."
+    }
+    $fields = [ordered]@{}
+    $entries = [System.Collections.Generic.List[string]]::new()
+    $lineNo = 0
+    foreach ($raw in ($text -split "`r?`n")) {
+        $lineNo++
+        if ($raw.Trim() -eq '') { continue }
+        $entries.Add($raw)
+        $eq = $raw.IndexOf('=')
+        if ($eq -le 0) {
+            throw "Journal $Path is malformed at line ${lineNo}: expected key=value."
+        }
+        $key = $raw.Substring(0, $eq)
+        $value = $raw.Substring($eq + 1)
+        if ($key -notmatch '^[A-Za-z0-9_.-]+$') {
+            throw "Journal $Path is malformed at line ${lineNo}: invalid field key."
+        }
+        $fields[$key] = $value
+    }
+    if (-not $fields.Contains('operation') -or [string]::IsNullOrWhiteSpace([string]$fields['operation'])) {
+        throw "Journal $Path is missing an operation record."
+    }
+    if (-not $fields.Contains('status') -or [string]::IsNullOrWhiteSpace([string]$fields['status'])) {
+        throw "Journal $Path is missing a status record."
+    }
+    return [pscustomobject]@{
+        Path      = $Path
+        Operation = [string]$fields['operation']
+        Status    = [string]$fields['status']
+        Fields    = $fields
+        Entries   = @($entries)
+        HasJournal = $true
+    }
+}
+
+# Operation-aware recovery guidance for a surviving journal. Upgrade and
+# rollback journals carry a machine-readable plan that Rollback replays; an
+# install journal records claimed artifacts that only an operator can resolve.
+function Get-CoworkerJournalGuidance {
+    param([Parameter(Mandatory)] $Journal)
+    switch ($Journal.Operation) {
+        { $_ -in @('upgrade', 'rollback') } {
+            return "Run Rollback-CoworkerKeeper.ps1 -RecoverInterrupted to finish the interrupted $($Journal.Operation); it consumes and clears the journal."
+        }
+        'install' {
+            return 'Resolve every entry it lists (restore preserved files, remove leftover service/firewall entries, revert recorded ACL changes), then delete the journal.'
+        }
+        default {
+            return "Unknown operation '$($Journal.Operation)': inspect every entry it lists and resolve them manually before deleting the journal."
+        }
+    }
+}
+
+function Assert-NoCoworkerJournal {
+    param([string[]] $AllowedOperations)
+    $journal = Get-CoworkerJournal
+    if (-not $journal) { return $null }
+    if ($AllowedOperations -and ($AllowedOperations -contains $journal.Operation)) {
+        return $journal
+    }
+    $operation = if ($journal.Operation) { $journal.Operation } else { 'operation' }
+    throw "Incomplete previous $operation detected: $($journal.Path). $(Get-CoworkerJournalGuidance -Journal $journal)"
 }
 
 function Complete-CoworkerJournal {
     param([string] $Status = 'completed')
     $path = Get-CoworkerJournalPath
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
-    [IO.File]::AppendAllText($path, "status=$Status`n", [System.Text.UTF8Encoding]::new($false))
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes("status=$Status`n")
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush($true)
+    }
+    finally { $fs.Close() }
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     # A surviving journal is the crash record — deleting it is only "complete"
     # when it verifiably no longer exists. A silent failure here would leave
@@ -256,15 +366,25 @@ function Test-CreditManagerEffectivePricing {
     if ($item.provider -isnot [string] -or $item.provider -cne '') { return & $fail 'Pricing item does not match the requested provider-less pair.' }
     if ($item.allowed -isnot [bool]) { return & $fail "Pricing item 'allowed' must be a boolean." }
     $status = $item.status
-    if ($status -isnot [string] -or $status -cnotin @('priced', 'disabled', 'denied', 'allowed_zero', 'default_priced')) {
+    if ($status -isnot [string] -or $status -cnotin @('priced', 'disabled', 'denied', 'allowed_zero', 'default_priced', 'unpriced')) {
         return & $fail 'Pricing item has an unknown status.'
     }
     $names = @($item.PSObject.Properties.Name)
     $hasPrice = 'price' -cin $names -and $null -ne $item.price
-    if ($status -cin @('disabled', 'denied')) {
-        if ($item.allowed) { return & $fail "Pricing status '$status' must not be allowed." }
+    if ($status -cin @('disabled', 'denied', 'unpriced')) {
+        # Unpriced is a served model with no rate card: it must be allowed. Disabled
+        # and denied are refused models: they must not be allowed.
+        if ($status -ceq 'unpriced' -and -not $item.allowed) { return & $fail "Pricing status 'unpriced' must be allowed." }
+        if ($status -cin @('disabled', 'denied') -and $item.allowed) { return & $fail "Pricing status '$status' must not be allowed." }
         if ($hasPrice) { return & $fail "Pricing status '$status' must not carry a price." }
-        return & $fail "Model $Model is $status in Credit Manager pricing and is not usable."
+        if ('tiers' -cin $names -and $null -ne $item.tiers) { return & $fail "Pricing status '$status' must not carry tiers." }
+        if ($status -ceq 'denied') {
+            $warnings.Add("Model $Model is denied in Credit Manager pricing; requests may be refused, so no usage is guaranteed to be recorded.")
+        }
+        else {
+            $warnings.Add("Model $Model is $status in Credit Manager pricing; the probe is valid but usage will be recorded as unknown cost.")
+        }
+        return [pscustomobject]@{ Ok = $true; Failure = $null; Warnings = @($warnings) }
     }
     if (-not $item.allowed) { return & $fail "Pricing status '$status' must be allowed." }
     if (-not $hasPrice) { return & $fail "Pricing status '$status' is missing its price." }
@@ -543,6 +663,29 @@ function Wait-HealthyEndpoint {
         }
     }
     throw "$Label did not become healthy within ${TimeoutSeconds}s: $lastError"
+}
+
+# Derives the incumbent health port from its parsed APP_PORT with the same rules
+# Install's preflight applies (case-insensitive key, integer port), and refuses
+# anything that would probe the coworker's own port or a non-port value.
+function Get-CoworkerIncumbentAppPort {
+    param(
+        [Parameter(Mandatory)] [System.Collections.IDictionary] $Entries,
+        [int] $CoworkerPort = $script:CoworkerPort
+    )
+    $raw = ''
+    foreach ($key in $Entries.Keys) {
+        if ([string]::Equals([string]$key, 'APP_PORT', [System.StringComparison]::OrdinalIgnoreCase)) { $raw = [string]$Entries[$key] }
+    }
+    $port = 0
+    $text = $raw.Trim()
+    if (-not $text -or -not [int]::TryParse($text, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+        throw 'Incumbent APP_PORT is missing or not a valid TCP port — cannot locate the incumbent health endpoint.'
+    }
+    if ($port -eq $CoworkerPort) {
+        throw "Incumbent APP_PORT $port equals the coworker port — the incumbent health probe would test the coworker instead."
+    }
+    return $port
 }
 
 function Get-CoworkerEnvPath {
@@ -1042,58 +1185,169 @@ function Get-CoworkerSidAclState {
     return ,@($records | Sort-Object Rights, Inheritance, Propagation)
 }
 
-# Adds one additive inheritable grant for the service identity on a directory,
-# recording the before/expected-after state into the caller's snapshot list.
-# If coverage already exists (an ACE that already grants at least the wanted
-# rights with the same inheritance), this is a no-op with no mutation record.
+# Pure planning for one additive directory grant. The caller passes the live
+# explicit ACEs of the service SID (as Get-CoworkerSidAclState reports them) and
+# receives either Covered (no mutation) or the exact expected post-state. A
+# same-shape explicit ACE is widened in place by .NET, so it is a 'merged' grant
+# whose prior mask is recorded for undo; otherwise the grant is 'added'.
+function New-CoworkerDirectoryGrantPlan {
+    param(
+        [AllowEmptyCollection()] [object[]] $BeforeAces = @(),
+        [Parameter(Mandatory)] [ValidateSet('Modify', 'ReadAndExecute', 'Read')] [string] $Rights,
+        [Parameter(Mandatory)] [System.Security.AccessControl.InheritanceFlags] $Inheritance,
+        [System.Security.AccessControl.PropagationFlags] $Propagation = 'None'
+    )
+    $syncBit = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
+    $wantNoSync = [int][System.Security.AccessControl.FileSystemRights]::$Rights -band (-bnot $syncBit)
+    $inheritValue = [int]$Inheritance
+    $propagationValue = [int]$Propagation
+    $before = @($BeforeAces)
+
+    # InheritanceFlags say where an ACE applies; PropagationFlags say whether it
+    # applies HERE. An InheritOnly-propagated ACE grants nothing on this object.
+    foreach ($rec in $before) {
+        if (($rec.Rights -band $wantNoSync) -eq $wantNoSync -and
+            ($rec.Inheritance -band $inheritValue) -eq $inheritValue -and
+            $rec.Propagation -eq $propagationValue) {
+            return [pscustomobject]@{ Covered = $true; Kind = $null; PriorRights = $null; ExpectedRights = $null; ExpectedAces = @() }
+        }
+    }
+    $sameShape = @($before | Where-Object { $_.Inheritance -eq $inheritValue -and $_.Propagation -eq $propagationValue })
+    if ($sameShape.Count -gt 1) {
+        throw "Ambiguous: $($sameShape.Count) same-shape explicit ACEs exist for the service identity — refusing to grant over them."
+    }
+    $priorRights = if ($sameShape.Count -eq 1) { [int]$sameShape[0].Rights } else { $null }
+    $expectedRights = if ($null -ne $priorRights) { $priorRights -bor $wantNoSync } else { $wantNoSync }
+    $kept = @($before | Where-Object { -not ($_.Inheritance -eq $inheritValue -and $_.Propagation -eq $propagationValue) })
+    $expectedAces = @($kept + [pscustomobject]@{ Rights = $expectedRights; Inheritance = $inheritValue; Propagation = $propagationValue } |
+        Sort-Object Rights, Inheritance, Propagation)
+    return [pscustomobject]@{
+        Covered       = $false
+        Kind          = if ($null -ne $priorRights) { 'merged' } else { 'added' }
+        PriorRights   = $priorRights
+        ExpectedRights = $expectedRights
+        ExpectedAces  = $expectedAces
+    }
+}
+
+# Adds one additive inheritable grant for the service identity on a directory.
+# Ordering is the crash contract: the ledger entry and snapshot are recorded
+# before the DACL changes, the post-state is verified against the plan, and a
+# mismatch throws so the unwind reconciles it. Covered grants are a no-op.
 function Grant-CoworkerDirectoryAccess {
     param(
         [Parameter(Mandatory)] [string] $Path,
         [Parameter(Mandatory)] [ValidateSet('Modify', 'ReadAndExecute', 'Read')] [string] $Rights,
-        [Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.List[object]] $AclSnapshots
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.List[object]] $AclSnapshots,
+        [System.Security.AccessControl.InheritanceFlags] $Inheritance = 'ContainerInherit,ObjectInherit',
+        [System.Security.AccessControl.PropagationFlags] $Propagation = 'None'
     )
     $sid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    $wantRights = [int][System.Security.AccessControl.FileSystemRights]::$Rights
-    $syncBit = [int][System.Security.AccessControl.FileSystemRights]::Synchronize
-    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-
     $before = Get-CoworkerSidAclState -Path $Path -Sid $sid
-    # Coverage test: an explicit Allow for this SID that already includes every
-    # wanted right bit with full container+object inheritance makes this a no-op.
-    $covered = $false
-    foreach ($rec in $before) {
-        # InheritanceFlags say where the ACE applies; PropagationFlags say
-        # whether it applies HERE at all. An InheritOnly-propagated ACE covers
-        # children but grants nothing on this directory — it must not count.
-        if (($rec.Rights -band $wantRights) -eq ($wantRights -band (-bnot $syncBit)) -and
-            ($rec.Inheritance -band [int]$inherit) -eq [int]$inherit -and
-            $rec.Propagation -eq [int][System.Security.AccessControl.PropagationFlags]::None) {
-            $covered = $true
-            break
-        }
-    }
-    if ($covered) {
+    $plan = New-CoworkerDirectoryGrantPlan -BeforeAces $before -Rights $Rights -Inheritance $Inheritance -Propagation $Propagation
+    if ($plan.Covered) {
         Write-Host "  suitable grant for the service identity already present on $Path — no-op" -ForegroundColor DarkYellow
         return
     }
+    if ($plan.Kind -eq 'merged') {
+        Write-Host "  an existing explicit grant on $Path will be widened — the prior mask is recorded for undo" -ForegroundColor DarkYellow
+    }
+
+    # Intent before mutation. An entry whose Set-Acl never landed decides as
+    # NoOp against the untouched DACL, so the record is harmless if it dangles.
+    $ledgerEntryId = [guid]::NewGuid().ToString('N')
+    $ledgerEntry = [pscustomobject][ordered]@{
+        Id          = $ledgerEntryId
+        Kind        = $plan.Kind
+        Path        = $Path
+        Sid         = $sid
+        ServiceName = $script:CoworkerServiceIdentity
+        Rights      = [int]$plan.ExpectedRights
+        Inheritance = [int]$Inheritance
+        Propagation = [int]$Propagation
+        PriorRights = $plan.PriorRights
+        RecordedAt  = (Get-Date -Format 'o')
+    }
+    $ledger = Read-CoworkerAclLedger
+    Write-CoworkerAclLedger -Entries (@($ledger.Entries) + @($ledgerEntry))
+    $AclSnapshots.Add([pscustomobject]@{
+        Path          = $Path
+        GrantSid      = $sid
+        BeforeAces    = $before
+        AfterAces     = $plan.ExpectedAces
+        Rights        = $Rights
+        LedgerEntryId = $ledgerEntryId
+    })
+    Add-CoworkerJournalEntry "acl-ledger-intent=$ledgerEntryId|grant-added=$Path|rights=$Rights"
 
     $acl = Get-Acl -LiteralPath $Path
     $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $script:CoworkerServiceIdentity, $Rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $script:CoworkerServiceIdentity, $Rights, $Inheritance, $Propagation, 'Allow')
     $acl.AddAccessRule($rule)
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
 
-    # Proven-delta record: the undo may run only while the live DACL still
-    # shows exactly these before/after states for this SID.
     $after = Get-CoworkerSidAclState -Path $Path -Sid $sid
-    $AclSnapshots.Add([pscustomobject]@{
-        Path        = $Path
-        GrantSid    = $sid
-        BeforeAces  = $before
-        AfterAces   = $after
-        Rights      = $Rights
-    })
-    Add-CoworkerJournalEntry "grant-added=$Path|rights=$Rights"
+    if (-not (Test-CoworkerAclStateEqual -A $after -B $plan.ExpectedAces)) {
+        throw "Directory grant on $Path did not verify: the live DACL for $($script:CoworkerServiceIdentity) differs from the recorded post-state. The unwind will reconcile it against the ledger."
+    }
+}
+
+# True when the SID holds an effective Allow with the full Read mask on the
+# object, explicit or inherited. Used to verify inheritance instead of assuming it.
+function Test-CoworkerFileReadGranted {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Sid
+    )
+    $readMask = [int][System.Security.AccessControl.FileSystemRights]::Read
+    $acl = Get-Acl -LiteralPath $Path
+    foreach ($ace in @($acl.Access)) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        try {
+            $aceSid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        catch { continue }
+        if ($aceSid -ne $Sid) { continue }
+        if (([int]$ace.FileSystemRights -band $readMask) -eq $readMask) { return $true }
+    }
+    return $false
+}
+
+# Decides how an existing child file (DB or sidecar) gets read access from a
+# parent grant. Covered: it already reads. Inherits: an unprotected DACL should
+# pick up the parent's inheritable ACE, which the caller must verify. FailClosed:
+# a protected DACL never inherits, so the grant cannot reach it.
+function Get-CoworkerChildReadDecision {
+    param(
+        [bool] $AreAccessRulesProtected,
+        [bool] $HasReadAccess
+    )
+    if ($HasReadAccess) { return 'Covered' }
+    if ($AreAccessRulesProtected) { return 'FailClosed' }
+    return 'Inherits'
+}
+
+# Proves the deployed WinSW definition disables autoRefresh. WinSW otherwise
+# rewrites its own service definition on start, which would change the boot
+# contract the gates verified.
+function Assert-CoworkerWinSwAutoRefreshDisabled {
+    param([Parameter(Mandatory)] [string] $XmlPath)
+    if (-not (Test-Path -LiteralPath $XmlPath -PathType Leaf)) {
+        throw "WinSW definition missing at $XmlPath"
+    }
+    try {
+        $doc = [xml][IO.File]::ReadAllText($XmlPath, [System.Text.Encoding]::UTF8)
+    }
+    catch {
+        throw "WinSW definition at $XmlPath is not well-formed XML"
+    }
+    $nodes = @($doc.SelectNodes('/service/autoRefresh'))
+    if ($nodes.Count -ne 1) {
+        throw "WinSW definition must contain exactly one <autoRefresh> directly under <service>; found $($nodes.Count)."
+    }
+    if ($nodes[0].InnerText -cne 'false') {
+        throw "WinSW <autoRefresh> is '$($nodes[0].InnerText)', expected 'false' — WinSW would rewrite its own service definition."
+    }
 }
 
 # Compares two sorted ACE-record sets for exact equality.
@@ -1567,6 +1821,876 @@ function Test-FirewallRuleOverlapsScope {
     }
     catch {
         return $true  # uncertainty about a block must never read as coverage
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# Protected files/directories, durable ACL ledger, atomic replace.
+# ---------------------------------------------------------------------------
+
+function New-CoworkerProtectedFileSecurity {
+    param([switch] $AllowServiceRead)
+    $sec = [System.Security.AccessControl.FileSecurity]::new()
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($grant in @(
+        @{ Identity = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'); Rights = 'FullControl' },
+        @{ Identity = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'); Rights = 'FullControl' }
+    )) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $grant.Identity, $grant.Rights, 'None', 'None', 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    if ($AllowServiceRead) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $script:CoworkerServiceIdentity, 'Read', 'None', 'None', 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    return ,$sec
+}
+
+function Write-CoworkerProtectedText {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Text,
+        [switch] $AllowServiceRead
+    )
+    $parent = Split-Path -Path $Path -Parent
+    if (-not $parent -or -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        throw "Parent directory for protected file $Path does not exist."
+    }
+    $stage = "$Path.tmp-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    try {
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
+        if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+            $sec = New-CoworkerProtectedFileSecurity -AllowServiceRead:$AllowServiceRead
+            $fs = [System.IO.FileSystemAclExtensions]::Create(
+                [System.IO.FileInfo]::new($stage),
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None,
+                4096,
+                [System.IO.FileOptions]::None,
+                $sec)
+            try {
+                $fs.Write($bytes, 0, $bytes.Length)
+                $fs.Flush($true)
+            }
+            finally { $fs.Close() }
+        }
+        else {
+            $fs = [IO.File]::Open($stage, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $fs.Write($bytes, 0, $bytes.Length)
+                $fs.Flush($true)
+            }
+            finally { $fs.Close() }
+        }
+        [IO.File]::Move($stage, $Path, $true)
+    }
+    finally {
+        Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# The protected shape this toolset creates: a DACL that does not inherit and grants
+# FullControl to SYSTEM and Administrators only, inherited into children. Pure, so
+# the decision is testable; the caller supplies the live DACL as records.
+function Test-CoworkerProtectedDirectoryShape {
+    param(
+        [Parameter(Mandatory)] [bool] $AreAccessRulesProtected,
+        [AllowEmptyCollection()] [object[]] $Aces = @()
+    )
+    $expectedSids = @('S-1-5-18', 'S-1-5-32-544')
+    $fullControl = [int][System.Security.AccessControl.FileSystemRights]::FullControl
+    $expectedInheritance = [int]([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+    $expectedPropagation = [int][System.Security.AccessControl.PropagationFlags]::None
+    if (-not $AreAccessRulesProtected) {
+        return [pscustomobject]@{ Ok = $false; Reason = 'the DACL inherits from its parent' }
+    }
+    $granted = @{}
+    foreach ($ace in @($Aces)) {
+        if ($ace.Type -cne 'Allow') { return [pscustomobject]@{ Ok = $false; Reason = 'it carries a non-Allow entry' } }
+        if ($ace.IsInherited) { return [pscustomobject]@{ Ok = $false; Reason = 'it carries an inherited entry' } }
+        if ($ace.Sid -cnotin $expectedSids) { return [pscustomobject]@{ Ok = $false; Reason = "it grants $($ace.Sid)" } }
+        if ([int]$ace.Rights -ne $fullControl) { return [pscustomobject]@{ Ok = $false; Reason = 'an entry is not FullControl' } }
+        if ([int]$ace.Inheritance -ne $expectedInheritance -or [int]$ace.Propagation -ne $expectedPropagation) {
+            return [pscustomobject]@{ Ok = $false; Reason = 'an entry has unexpected inheritance' }
+        }
+        $granted[[string]$ace.Sid] = $true
+    }
+    foreach ($sid in $expectedSids) {
+        if (-not $granted.ContainsKey($sid)) { return [pscustomobject]@{ Ok = $false; Reason = "it does not grant $sid" } }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = $null }
+}
+
+# The protected DACL this toolset applies to every directory it creates: no
+# inheritance, FullControl for SYSTEM and Administrators only, inherited into
+# children. Built before the directory exists, so creation never inherits.
+function New-CoworkerProtectedDirectorySecurity {
+    $sec = [System.Security.AccessControl.DirectorySecurity]::new()
+    $sec.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $id = [System.Security.Principal.SecurityIdentifier]::new($sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', $inherit, $prop, 'Allow')
+        $sec.AddAccessRule($rule)
+    }
+    return ,$sec
+}
+
+# Read-back gate for a Windows directory this toolset uses: refuses a link or
+# reparse point and any DACL other than the protected shape. Never rewrites an ACL.
+function Assert-CoworkerProtectedDirectoryAtPath {
+    param([Parameter(Mandatory)] [string] $Path)
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType) {
+        throw "Directory $Path is a link or reparse point; refusing to use it. Review it manually."
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $aces = @($acl.Access | ForEach-Object {
+        $sid = try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { [string]$_.IdentityReference }
+        [pscustomobject]@{
+            Sid         = [string]$sid
+            Type        = [string]$_.AccessControlType
+            Rights      = [int]$_.FileSystemRights
+            Inheritance = [int]$_.InheritanceFlags
+            Propagation = [int]$_.PropagationFlags
+            IsInherited = [bool]$_.IsInherited
+        }
+    })
+    $shape = Test-CoworkerProtectedDirectoryShape -AreAccessRulesProtected ([bool]$acl.AreAccessRulesProtected) -Aces $aces
+    if (-not $shape.Ok) {
+        throw "Directory $Path has a different ACL ($($shape.Reason)). Refusing to modify it; review its permissions manually."
+    }
+}
+
+# A missing directory is created with its protected DACL in the same call
+# (FileSystemAclExtensions.Create), so it never exists unprotected. Whether it was
+# created here or concurrently, it is read back and verified, never rewritten.
+function New-CoworkerProtectedDirectory {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        throw "Protected directory path $Path is an existing file."
+    }
+    $onWindows = ($IsWindows -or $env:OS -eq 'Windows_NT')
+    if (-not $onWindows) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+            New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null
+        }
+        return $Path
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        $parent = Split-Path -LiteralPath $Path -Parent
+        if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+            New-Item -ItemType Directory -Path $parent -ErrorAction Stop | Out-Null
+        }
+        $sec = New-CoworkerProtectedDirectorySecurity
+        try {
+            [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $sec) | Out-Null
+        }
+        catch {
+            # Only a lost race is tolerated: the directory now exists and is verified
+            # below. Any other failure leaves nothing and is re-thrown.
+            if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw }
+        }
+    }
+    Assert-CoworkerProtectedDirectoryAtPath -Path $Path
+    return $Path
+}
+
+function Assert-CoworkerFileNotInUse {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    try {
+        $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    }
+    catch {
+        throw "File $Path is in use or cannot be opened exclusively: $($_.Exception.Message)"
+    }
+    $fs.Close()
+}
+
+function Invoke-CoworkerAtomicFileReplace {
+    param(
+        [Parameter(Mandatory)] [Alias('Source')] [string] $SourcePath,
+        [Parameter(Mandatory)] [Alias('Destination')] [string] $TargetPath,
+        [string] $ExpectedSha256,
+        [string] $BackupPath
+    )
+    if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+        throw "Atomic replace source not found: $SourcePath"
+    }
+    $targetDir = Split-Path -Path $TargetPath -Parent
+    if (-not $targetDir -or -not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        throw "Atomic replace target directory does not exist: $targetDir"
+    }
+    $temp = Join-Path $targetDir (".$(Split-Path -Path $TargetPath -Leaf).tmp-$([guid]::NewGuid().ToString('N').Substring(0,8))")
+    $sourceFull = [IO.Path]::GetFullPath($SourcePath)
+    $targetFull = [IO.Path]::GetFullPath($TargetPath)
+    if ($sourceFull -ieq $targetFull) {
+        throw 'Atomic replace source and target are the same file.'
+    }
+    try {
+        [IO.File]::Copy($SourcePath, $temp, $false)
+        $fs = [IO.File]::Open($temp, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try { $fs.Flush($true) } finally { $fs.Close() }
+        if ($BackupPath) {
+            if (Test-Path -LiteralPath $TargetPath -PathType Leaf) {
+                $backupDir = Split-Path -Path $BackupPath -Parent
+                if (-not $backupDir -or -not (Test-Path -LiteralPath $backupDir -PathType Container)) {
+                    throw "Atomic replace backup directory does not exist: $backupDir"
+                }
+                [IO.File]::Copy($TargetPath, $BackupPath, $false)
+                $bfs = [IO.File]::Open($BackupPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                try { $bfs.Flush($true) } finally { $bfs.Close() }
+            }
+        }
+        if ($ExpectedSha256) {
+            $actual = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $ExpectedSha256.ToLowerInvariant()) {
+                throw "Atomic replace source SHA256 mismatch: expected $($ExpectedSha256.ToLowerInvariant()), got $actual"
+            }
+        }
+        [IO.File]::Move($temp, $TargetPath, $true)
+        if ($ExpectedSha256) {
+            $post = (Get-FileHash -LiteralPath $TargetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($post -cne $ExpectedSha256.ToLowerInvariant()) {
+                throw "Atomic replace post-move SHA256 mismatch: expected $($ExpectedSha256.ToLowerInvariant()), got $post"
+            }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-CoworkerLedgerPath {
+    return Join-Path $script:CoworkerAppRoot 'acl-ledger.json'
+}
+
+function Read-CoworkerAclLedger {
+    param([string] $Path)
+    if (-not $Path) { $Path = Get-CoworkerLedgerPath }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return [pscustomobject]@{ Path = $Path; Version = 1; Entries = @(); Exists = $false }
+    }
+    try {
+        $raw = [IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+    }
+    catch {
+        throw "ACL ledger $Path is unreadable or malformed: $($_.Exception.Message)"
+    }
+    if ($parsed -isnot [pscustomobject] -or $null -eq $parsed.entries -or $parsed.entries -isnot [array]) {
+        throw "ACL ledger $Path is malformed: expected a version object with an entries array."
+    }
+    $version = 1
+    if ($parsed.PSObject.Properties.Name -contains 'version' -and $null -ne $parsed.version) {
+        $version = [int]$parsed.version
+    }
+    foreach ($entry in @($parsed.entries)) {
+        if ($entry -isnot [pscustomobject]) {
+            throw "ACL ledger $Path contains a malformed entry."
+        }
+    }
+    return [pscustomobject]@{ Path = $Path; Version = $version; Entries = @($parsed.entries); Exists = $true }
+}
+
+function Write-CoworkerAclLedger {
+    param(
+        [AllowEmptyCollection()] [object[]] $Entries = @(),
+        [string] $Path
+    )
+    if (-not $Path) { $Path = Get-CoworkerLedgerPath }
+    $doc = [ordered]@{ version = 1; entries = @($Entries) }
+    $json = ConvertTo-Json -InputObject $doc -Depth 8 -Compress
+    Write-CoworkerProtectedText -Path $Path -Text ($json + "`n")
+}
+
+# Persists the ledger, or deletes it once no entry remains: an empty ledger
+# file would keep the app root alive at uninstall for no recorded change.
+function Save-CoworkerAclLedger {
+    param(
+        [AllowEmptyCollection()] [object[]] $Entries = @(),
+        [string] $Path
+    )
+    if (-not $Path) { $Path = Get-CoworkerLedgerPath }
+    if (@($Entries).Count -gt 0) {
+        Write-CoworkerAclLedger -Entries $Entries -Path $Path
+        return
+    }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    }
+}
+
+# Reverts one ledger entry on the live DACL, acting only when the decision
+# function proves the live ACE is still exactly what the install recorded.
+# Returns 'Remove' or 'Restore' (applied and verified), 'NoOp' (already back
+# at the pre-install state), 'Report' (ambiguous or unreadable — untouched),
+# or 'Failed' (applied but the post-state did not verify).
+function Invoke-CoworkerAclLedgerRevert {
+    param([Parameter(Mandatory)] $Entry)
+    $path = [string]$Entry.Path
+    $sid = [string]$Entry.Sid
+    if (-not $path -or -not $sid) { return 'Report' }
+    # A directory that is gone (removed by uninstall or purge) carries nothing to revert.
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return 'NoOp' }
+    $live = Get-CoworkerSidAclState -Path $path -Sid $sid
+    $decision = Get-CoworkerAclLedgerDecision -Entry $Entry -LiveAces $live
+    if ($decision -notin @('Remove', 'Restore')) { return $decision }
+
+    $inheritance = [int]$Entry.Inheritance
+    $propagation = [int]$Entry.Propagation
+    $acl = Get-Acl -LiteralPath $path
+    # SID-typed rules: once the service is deleted its virtual account no
+    # longer resolves to a name, and an NTAccount-typed lookup would miss it.
+    $target = $null
+    foreach ($ace in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        if ($ace.IdentityReference.Value -ne $sid) { continue }
+        if ([int]$ace.InheritanceFlags -ne $inheritance -or [int]$ace.PropagationFlags -ne $propagation) { continue }
+        $target = $ace
+        break
+    }
+    if (-not $target) { return 'Report' }
+    [void]$acl.RemoveAccessRuleSpecific($target)
+    if ($decision -eq 'Restore') {
+        $restored = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            [System.Security.Principal.SecurityIdentifier]::new($sid),
+            [System.Security.AccessControl.FileSystemRights][int]$Entry.PriorRights,
+            [System.Security.AccessControl.InheritanceFlags]$inheritance,
+            [System.Security.AccessControl.PropagationFlags]$propagation,
+            'Allow')
+        $acl.AddAccessRule($restored)
+    }
+    Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop
+
+    $after = @(Get-CoworkerSidAclState -Path $path -Sid $sid | Where-Object {
+        [int]$_.Inheritance -eq $inheritance -and [int]$_.Propagation -eq $propagation
+    })
+    $verified = if ($decision -eq 'Remove') {
+        $after.Count -eq 0
+    }
+    else {
+        $after.Count -eq 1 -and [int]$after[0].Rights -eq [int]$Entry.PriorRights
+    }
+    if (-not $verified) { return 'Failed' }
+    return $decision
+}
+
+function Get-CoworkerAclLedgerDecision {
+    param(
+        [Parameter(Mandatory)] $Entry,
+        [AllowNull()] [AllowEmptyCollection()] $LiveAces = @()
+    )
+    $entryRights = [int]$Entry.Rights
+    $entryInh = [int]$Entry.Inheritance
+    $entryProp = [int]$Entry.Propagation
+    $kind = if ($Entry.PSObject.Properties.Name -contains 'Kind' -and $Entry.Kind) { [string]$Entry.Kind } else { if ($null -ne $Entry.PriorRights) { 'merged' } else { 'added' } }
+    $sameShape = @(@($LiveAces) | Where-Object {
+        $null -ne $_ -and [int]$_.Inheritance -eq $entryInh -and [int]$_.Propagation -eq $entryProp
+    })
+    if ($kind -eq 'merged') {
+        if ($sameShape.Count -ne 1) { return 'Report' }
+        $liveRights = [int]$sameShape[0].Rights
+        if ($liveRights -eq $entryRights) { return 'Restore' }
+        if ($null -ne $Entry.PriorRights -and $liveRights -eq [int]$Entry.PriorRights) { return 'NoOp' }
+        return 'Report'
+    }
+    if ($sameShape.Count -eq 0) { return 'NoOp' }
+    if ($sameShape.Count -eq 1 -and [int]$sameShape[0].Rights -eq $entryRights) { return 'Remove' }
+    return 'Report'
+}
+
+# ---------------------------------------------------------------------------
+# Pure comparators / destination preflight / firewall exposure / qfailure.
+# ---------------------------------------------------------------------------
+
+function ConvertTo-CoworkerComparablePath {
+    param([string] $Path)
+    if ($null -eq $Path) { return '' }
+    $p = $Path.Trim()
+    if (-not $p) { return '' }
+    $p = $p -replace '/', '\'
+    $prefix = ''
+    if ($p.StartsWith('\\')) { $prefix = '\\'; $p = $p.Substring(2) }
+    elseif ($p.StartsWith('\')) { $p = $p.TrimStart('\') }
+    $p = $p -replace '\\+', '\'
+    $p = $p.TrimEnd('\')
+    return ($prefix + $p).ToLowerInvariant()
+}
+
+function Get-CoworkerParentPath {
+    param([string] $Path)
+    if ($null -eq $Path) { return '' }
+    $p = $Path.Trim() -replace '/', '\'
+    $p = $p.TrimEnd('\')
+    $idx = $p.LastIndexOf('\')
+    if ($idx -le 0) { return '' }
+    $parent = $p.Substring(0, $idx)
+    if ($parent -match '^[A-Za-z]:$') { return ($parent + '\') }
+    return $parent
+}
+
+function Test-CoworkerPathWithin {
+    param([string] $Child, [string] $Parent)
+    $c = ConvertTo-CoworkerComparablePath $Child
+    $p = ConvertTo-CoworkerComparablePath $Parent
+    if (-not $c -or -not $p) { return $false }
+    return $c.StartsWith($p + '\', [System.StringComparison]::Ordinal)
+}
+
+function Test-CoworkerPathsDisjoint {
+    param([string] $A, [string] $B)
+    $ca = ConvertTo-CoworkerComparablePath $A
+    $cb = ConvertTo-CoworkerComparablePath $B
+    if (-not $ca -or -not $cb) { return $false }
+    if ($ca -eq $cb) { return $false }
+    if ($ca.StartsWith($cb + '\', [System.StringComparison]::Ordinal)) { return $false }
+    if ($cb.StartsWith($ca + '\', [System.StringComparison]::Ordinal)) { return $false }
+    return $true
+}
+
+function Test-CoworkerDestination {
+    param(
+        [Parameter(Mandatory)] [string] $AppRoot,
+        [Parameter(Mandatory)] [string] $ConfigRoot,
+        [Parameter(Mandatory)] [string] $MainSqlitePath,
+        [Parameter(Mandatory)] [string] $IncumbentAppRoot,
+        # Empty is reported as a preflight failure, not a binding error.
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
+        [AllowEmptyString()] [string] $IncumbentAppPort = '',
+        [int] $CoworkerPort = $script:CoworkerPort,
+        [AllowEmptyCollection()] [string[]] $ProfileList = @(),
+        [bool] $ProfileParentExists = $true,
+        [bool] $PortInUse = $false,
+        [long] $FreeBytes = 0,
+        [long] $RequiredBytes = 0,
+        [AllowEmptyCollection()] [string[]] $ExtraIncumbentRoots = @()
+    )
+    $failures = [System.Collections.Generic.List[string]]::new()
+    if ([string]::IsNullOrWhiteSpace($AppRoot)) { $failures.Add('AppRoot is empty.') }
+    if ([string]::IsNullOrWhiteSpace($ConfigRoot)) { $failures.Add('ConfigRoot is empty.') }
+    if ([string]::IsNullOrWhiteSpace($MainSqlitePath)) { $failures.Add('MainSqlitePath is empty.') }
+    if ([string]::IsNullOrWhiteSpace($IncumbentWorkDir)) { $failures.Add('Incumbent WORK_DIR is empty or missing.') }
+
+    $configParent = Get-CoworkerParentPath $ConfigRoot
+    $comparableParent = ConvertTo-CoworkerComparablePath $configParent
+    if (-not $configParent) {
+        $failures.Add("ConfigRoot '$ConfigRoot' has no profile parent directory.")
+    }
+    elseif (-not $ProfileParentExists) {
+        $failures.Add("Profile directory parent '$configParent' does not exist.")
+    }
+    else {
+        $profileMatch = $false
+        foreach ($profile in @($ProfileList)) {
+            if ((ConvertTo-CoworkerComparablePath ([string]$profile)) -eq $comparableParent) { $profileMatch = $true; break }
+        }
+        if (-not $profileMatch) {
+            $failures.Add("Profile directory parent '$configParent' does not match any ProfileList entry.")
+        }
+    }
+
+    if (-not (Test-CoworkerPathsDisjoint $AppRoot $ConfigRoot)) {
+        $failures.Add("AppRoot '$AppRoot' and ConfigRoot '$ConfigRoot' overlap.")
+    }
+    $incumbentRoots = @($IncumbentAppRoot, $IncumbentWorkDir) + @($ExtraIncumbentRoots | Where-Object { $_ })
+    foreach ($incumbentRoot in $incumbentRoots) {
+        if ([string]::IsNullOrWhiteSpace([string]$incumbentRoot)) { continue }
+        foreach ($candidate in @($AppRoot, $ConfigRoot)) {
+            if (-not (Test-CoworkerPathsDisjoint $candidate ([string]$incumbentRoot))) {
+                $failures.Add("'$candidate' is not disjoint from incumbent root '$incumbentRoot'.")
+            }
+        }
+    }
+    if (-not (Test-CoworkerPathWithin $MainSqlitePath $IncumbentWorkDir)) {
+        $failures.Add("MainSqlitePath '$MainSqlitePath' is not under incumbent WORK_DIR '$IncumbentWorkDir'.")
+    }
+    $portText = ([string]$IncumbentAppPort).Trim()
+    $incumbentPort = 0
+    if (-not $portText -or -not [int]::TryParse($portText, [ref]$incumbentPort) -or $incumbentPort -lt 1 -or $incumbentPort -gt 65535) {
+        $failures.Add("Incumbent APP_PORT '$IncumbentAppPort' is missing or not a TCP port (1-65535).")
+    }
+    elseif ($incumbentPort -eq $CoworkerPort) {
+        $failures.Add("Incumbent APP_PORT $incumbentPort equals the coworker port $CoworkerPort.")
+    }
+    if ($PortInUse) {
+        $failures.Add("Coworker port $CoworkerPort is already in use.")
+    }
+    if ($RequiredBytes -gt 0 -and $FreeBytes -lt $RequiredBytes) {
+        $failures.Add("Free space $FreeBytes bytes is below required $RequiredBytes bytes.")
+    }
+    $ok = ($failures.Count -eq 0)
+    $first = if ($ok) { $null } else { $failures[0] }
+    return [pscustomobject]@{ Ok = $ok; Failure = $first; Failures = @($failures) }
+}
+
+function Test-CoworkerForeignExposure {
+    param(
+        [AllowEmptyCollection()] [object[]] $Rules = @(),
+        [int] $Port = $script:CoworkerPort,
+        [string] $OwnedRuleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)",
+        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress,
+        [string] $KeeperProgramPath = (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'),
+        [string] $ServiceName = $script:CoworkerServiceName
+    )
+    $hits = [System.Collections.Generic.List[object]]::new()
+    $allowedRange = if ($AllowedRemoteAddress -eq 'Any') {
+        @{ Start = [double]0; End = [double]4294967295 }
+    }
+    else {
+        ConvertTo-IPv4Range -Token $AllowedRemoteAddress
+    }
+    foreach ($rule in @($Rules)) {
+        if ($null -eq $rule) { continue }
+        $name = [string]$rule.Name
+        if ([string]::Equals($name, $OwnedRuleName, [System.StringComparison]::Ordinal)) { continue }
+        if ($rule.PSObject.Properties.Name -contains 'Owned' -and $rule.Owned -eq $true) { continue }
+        $direction = [string]$rule.Direction
+        if ($direction -and -not [string]::Equals($direction, 'Inbound', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $action = [string]$rule.Action
+        if ($action -and -not [string]::Equals($action, 'Allow', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($rule.PSObject.Properties.Name -contains 'Enabled' -and $null -ne $rule.Enabled) {
+            $enabled = $rule.Enabled
+            if ($enabled -is [bool]) { if (-not $enabled) { continue } }
+            elseif ([string]$enabled -notin @('True', 'true', '1')) { continue }
+        }
+        $proto = [string]$rule.Protocol
+        if ($proto -and $proto -notmatch '^(?i)(tcp|6|any|0|256)$') { continue }
+        # A rule bound to another binary or service admits no traffic to the
+        # keeper. An absent or empty filter is unrestricted and stays in scope.
+        $program = [string]$rule.Program
+        if ($program -and $program -ne 'Any') {
+            $expandedProgram = [Environment]::ExpandEnvironmentVariables($program)
+            if (-not [string]::Equals($expandedProgram, $KeeperProgramPath, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        }
+        $service = [string]$rule.Service
+        if ($service -and $service -ne 'Any' -and
+            -not [string]::Equals($service, $ServiceName, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+
+        $localPort = $rule.LocalPort
+        if ($null -eq $localPort -or ([string]($localPort) -join '').Trim() -eq '' -or (([string]$localPort).Trim() -match '^(?i)(any|\*)$')) {
+            $portMatches = $true
+        }
+        else {
+            $portMatches = $false
+            $portUnparseable = $false
+            foreach ($token in @($localPort)) {
+                foreach ($piece in ("$token" -split ',')) {
+                    $pt = $piece.Trim()
+                    if (-not $pt) { continue }
+                    if ($pt -match '^(\d+)-(\d+)$') {
+                        if ($Port -ge [int]$Matches[1] -and $Port -le [int]$Matches[2]) { $portMatches = $true }
+                    }
+                    elseif ($pt -match '^\d+$') {
+                        if ([int]$pt -eq $Port) { $portMatches = $true }
+                    }
+                    else {
+                        $portUnparseable = $true
+                    }
+                }
+            }
+            if (-not $portMatches -and $portUnparseable) { $portMatches = $true }
+            if (-not $portMatches) { continue }
+        }
+
+        $reasons = [System.Collections.Generic.List[string]]::new()
+        $profileText = if ($null -ne $rule.Profile) { (@($rule.Profile) | ForEach-Object { "$_" }) -join ',' } else { '' }
+        if ([string]::IsNullOrWhiteSpace($profileText)) {
+            $reasons.Add('profile is missing or unparseable')
+        }
+        else {
+            foreach ($p in ($profileText -split ',')) {
+                $pt = $p.Trim()
+                if (-not $pt) { $reasons.Add('profile is empty or unparseable'); break }
+                if (-not [string]::Equals($pt, 'Private', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $reasons.Add("profile '$pt' is wider than Private")
+                    break
+                }
+            }
+        }
+        $remoteVal = $rule.RemoteAddress
+        $remoteTokens = @()
+        if ($null -ne $remoteVal) { $remoteTokens = @($remoteVal) }
+        if ($remoteTokens.Count -eq 0 -or (@($remoteTokens) | ForEach-Object { "$_" }) -join '' -eq '') {
+            $reasons.Add('remote scope is missing or unparseable')
+        }
+        elseif ($null -eq $allowedRange) {
+            $reasons.Add('allowed remote scope is unparseable')
+        }
+        else {
+            foreach ($token in $remoteTokens) {
+                foreach ($piece in ("$token" -split ',')) {
+                    $pt = $piece.Trim()
+                    if (-not $pt) { $reasons.Add('remote scope is empty or unparseable'); break }
+                    $range = ConvertTo-IPv4Range -Token $pt
+                    if ($null -eq $range) { $reasons.Add("remote scope '$pt' is unparseable"); break }
+                    if ($range.Start -lt $allowedRange.Start -or $range.End -gt $allowedRange.End) {
+                        $reasons.Add("remote scope '$pt' is wider than $AllowedRemoteAddress")
+                        break
+                    }
+                }
+                if ($reasons.Count -gt 0) { break }
+            }
+        }
+        if ($reasons.Count -gt 0) {
+            $hits.Add([pscustomobject]@{ Name = $name; Reason = ($reasons -join '; ') })
+        }
+    }
+    return [pscustomobject]@{ Exposed = ($hits.Count -gt 0); Hits = @($hits) }
+}
+
+# Builds rule descriptors from the live firewall for the pure evaluator.
+# Ownership is proven by name AND shape (Test-CoworkerFirewallRuleOwned): a
+# same-named rule with a foreign shape is evaluated like any foreign rule.
+# -IncludeOwnedRule evaluates the installer's own rule too, which is how the
+# deployment gate proves that rule stays Private-only and in scope.
+function Get-CoworkerForeignExposure {
+    param(
+        [int] $Port = $script:CoworkerPort,
+        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress,
+        [switch] $IncludeOwnedRule
+    )
+    $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop)
+    $descriptors = @()
+    foreach ($rule in $rules) {
+        $addrFilter = $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+        $portFilter = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+        $appFilter = $rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+        $svcFilter = $rule | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
+        $owned = (-not $IncludeOwnedRule) -and (Test-CoworkerFirewallRuleOwned -Rule $rule -Port $Port)
+        $descriptors += [pscustomobject]@{
+            Name          = $rule.Name
+            Owned         = [bool]$owned
+            Direction     = "$($rule.Direction)"
+            Action        = "$($rule.Action)"
+            Enabled       = $rule.Enabled
+            Profile       = "$($rule.Profile)"
+            Protocol      = if ($portFilter) { "$($portFilter.Protocol)" } else { '' }
+            LocalPort     = if ($portFilter) { @($portFilter.LocalPort) } else { @() }
+            RemoteAddress = if ($addrFilter) { @($addrFilter.RemoteAddress) } else { @() }
+            Program       = if ($appFilter) { "$($appFilter.Program)" } else { '' }
+            Service       = if ($svcFilter) { "$($svcFilter.Service)" } else { '' }
+        }
+    }
+    # Ownership travels on each descriptor; an empty owned name disables the
+    # evaluator's name-only shortcut so a foreign-shaped namesake is evaluated.
+    return Test-CoworkerForeignExposure -Rules $descriptors -Port $Port -OwnedRuleName '' -AllowedRemoteAddress $AllowedRemoteAddress
+}
+
+function Assert-CoworkerNoForeignExposure {
+    param(
+        [int] $Port = $script:CoworkerPort,
+        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress,
+        [switch] $IncludeOwnedRule
+    )
+    $result = Get-CoworkerForeignExposure -Port $Port -AllowedRemoteAddress $AllowedRemoteAddress -IncludeOwnedRule:$IncludeOwnedRule
+    if ($result.Exposed) {
+        $details = (@($result.Hits) | ForEach-Object { "$($_.Name): $($_.Reason)" }) -join ' | '
+        throw "Firewall exposure detected for TCP $Port outside the Private profile or the allowed scope '$AllowedRemoteAddress' (no firewall rule was modified): $details"
+    }
+}
+
+function ConvertFrom-ScQFailure {
+    param([AllowNull()] [AllowEmptyString()] [string] $Text)
+    $fail = { param($Message) [pscustomobject]@{ Ok = $false; Failure = $Message; ResetSeconds = $null; Actions = @(); HasTerminalNone = $false } }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return & $fail 'sc.exe qfailure returned no output.' }
+    $actions = [System.Collections.Generic.List[object]]::new()
+    $resetSeconds = $null
+    $actionPattern = '(?i)\b(RESTART|REBOOT|RUN|NONE)\b(?:\s*-+\s*Delay\s*=\s*(\d+)\s*milliseconds\.?)?'
+    foreach ($rawLine in ($Text -split "`r?`n")) {
+        $line = $rawLine.Trim()
+        if (-not $line) { continue }
+        # sc.exe prints the label as 'RESET_PERIOD (in seconds)'.
+        if ($line -match '(?i)^RESET_PERIOD(?:\s*\([^)]*\))?\s*:\s*(\d+)\s*$') {
+            $resetSeconds = [int]$Matches[1]
+            continue
+        }
+        if ($line -match '(?i)^(SERVICE_NAME|TYPE|REBOOT_MESSAGE|COMMAND_LINE)\s*:') { continue }
+        $haystack = $line
+        if ($line -match '(?i)^FAILURE_ACTIONS\s*:\s*(.*)$') { $haystack = $Matches[1] }
+        foreach ($m in [regex]::Matches($haystack, $actionPattern)) {
+            $token = $m.Groups[1].Value.ToUpperInvariant()
+            $action = switch ($token) {
+                'RESTART' { 'Restart' }
+                'REBOOT' { 'Reboot' }
+                'RUN' { 'Run' }
+                default { 'None' }
+            }
+            $delay = $null
+            if ($m.Groups[2].Success) { $delay = [int]$m.Groups[2].Value }
+            $actions.Add([pscustomobject]@{ Action = $action; DelayMs = $delay })
+        }
+    }
+    $actionArray = @($actions)
+    if ($actionArray.Count -eq 0) { return & $fail 'sc.exe qfailure output contained no failure actions.' }
+    $hasTerminalNone = ($actionArray[$actionArray.Count - 1].Action -eq 'None')
+    if (-not $hasTerminalNone) {
+        return [pscustomobject]@{ Ok = $false; Failure = 'Failure actions lack a terminal none action.'; ResetSeconds = $resetSeconds; Actions = $actionArray; HasTerminalNone = $false }
+    }
+    for ($i = 0; $i -lt $actionArray.Count - 1; $i++) {
+        if ($actionArray[$i].Action -eq 'None') {
+            return [pscustomobject]@{ Ok = $false; Failure = 'Failure action none must be terminal.'; ResetSeconds = $resetSeconds; Actions = $actionArray; HasTerminalNone = $true }
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Failure = $null; ResetSeconds = $resetSeconds; Actions = $actionArray; HasTerminalNone = $true }
+}
+
+function Test-CoworkerScFailureShape {
+    param(
+        [Parameter(Mandatory)] $Parsed,
+        [int] $ResetSeconds = 86400,
+        [int[]] $RestartDelaysMs = @(10000, 30000)
+    )
+    if (-not $Parsed -or -not $Parsed.Ok) {
+        $msg = if ($Parsed -and $Parsed.Failure) { $Parsed.Failure } else { 'failure actions could not be parsed' }
+        return [pscustomobject]@{ Ok = $false; Failure = $msg }
+    }
+    if ($null -eq $Parsed.ResetSeconds -or [int]$Parsed.ResetSeconds -ne $ResetSeconds) {
+        return [pscustomobject]@{ Ok = $false; Failure = "failure reset period is $($Parsed.ResetSeconds), expected $ResetSeconds" }
+    }
+    $actions = @($Parsed.Actions)
+    if ($actions.Count -ne ($RestartDelaysMs.Count + 1)) {
+        return [pscustomobject]@{ Ok = $false; Failure = "expected $($RestartDelaysMs.Count) restart actions then none, found $($actions.Count) action(s)" }
+    }
+    for ($i = 0; $i -lt $RestartDelaysMs.Count; $i++) {
+        if ($actions[$i].Action -ne 'Restart' -or $null -eq $actions[$i].DelayMs -or [int]$actions[$i].DelayMs -ne $RestartDelaysMs[$i]) {
+            return [pscustomobject]@{ Ok = $false; Failure = "failure action $i is not restart with delay $($RestartDelaysMs[$i])ms" }
+        }
+    }
+    if ($actions[$actions.Count - 1].Action -ne 'None') {
+        return [pscustomobject]@{ Ok = $false; Failure = 'failure actions lack a terminal none action' }
+    }
+    return [pscustomobject]@{ Ok = $true; Failure = $null }
+}
+
+# Parses the SCM's stored FailureActions registry value (a serialized
+# SERVICE_FAILURE_ACTIONS: reset period, two pointer placeholders, action
+# count, action-array offset, then 8-byte {type, delay} SC_ACTION records)
+# into the same shape ConvertFrom-ScQFailure returns.
+function ConvertFrom-ScFailureActionsBinary {
+    param([AllowNull()] [byte[]] $Bytes)
+    $fail = { param($Message) [pscustomobject]@{ Ok = $false; Failure = $Message; ResetSeconds = $null; Actions = @(); HasTerminalNone = $false } }
+    $headerSize = 20
+    if ($null -eq $Bytes -or $Bytes.Length -lt $headerSize) { return & $fail 'FailureActions value is missing or shorter than its header.' }
+    $resetSeconds = [BitConverter]::ToUInt32($Bytes, 0)
+    $count = [BitConverter]::ToUInt32($Bytes, 12)
+    $offset = [BitConverter]::ToUInt32($Bytes, 16)
+    if ($count -eq 0 -or $count -gt 64) { return & $fail "FailureActions declares $count action(s)." }
+    if ($offset -ne $headerSize) { return & $fail "FailureActions action array offset is $offset, expected $headerSize." }
+    if ($Bytes.Length -lt ($headerSize + 8 * $count)) { return & $fail 'FailureActions value is shorter than its declared action array.' }
+    $actions = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $count; $i++) {
+        $type = [BitConverter]::ToUInt32($Bytes, $headerSize + 8 * $i)
+        $delay = [BitConverter]::ToUInt32($Bytes, $headerSize + 8 * $i + 4)
+        $action = switch ($type) {
+            0 { 'None' }
+            1 { 'Restart' }
+            2 { 'Reboot' }
+            3 { 'Run' }
+            default { $null }
+        }
+        if (-not $action) { return & $fail "FailureActions action $i has unknown type $type." }
+        $actions.Add([pscustomobject]@{ Action = $action; DelayMs = [int]$delay })
+    }
+    $actionArray = @($actions)
+    for ($i = 0; $i -lt $actionArray.Count - 1; $i++) {
+        if ($actionArray[$i].Action -eq 'None') {
+            return [pscustomobject]@{ Ok = $false; Failure = 'Failure action none must be terminal.'; ResetSeconds = [int]$resetSeconds; Actions = $actionArray; HasTerminalNone = $true }
+        }
+    }
+    $hasTerminalNone = ($actionArray[$actionArray.Count - 1].Action -eq 'None')
+    if (-not $hasTerminalNone) {
+        return [pscustomobject]@{ Ok = $false; Failure = 'Failure actions lack a terminal none action.'; ResetSeconds = [int]$resetSeconds; Actions = $actionArray; HasTerminalNone = $false }
+    }
+    return [pscustomobject]@{ Ok = $true; Failure = $null; ResetSeconds = [int]$resetSeconds; Actions = $actionArray; HasTerminalNone = $true }
+}
+
+# sc.exe qfailure is the primary proof. Some Windows builds omit a trailing
+# NONE action from that listing, so when qfailure shows everything except the
+# terminal none, the SCM's stored FailureActions value decides: it is accepted
+# only when its non-terminal actions and reset period equal what qfailure
+# printed. A stored list without a terminal none still fails.
+function Get-CoworkerServiceFailureActions {
+    param([string] $ServiceName = $script:CoworkerServiceName)
+    $saved = $PSNativeCommandUseErrorActionPreference
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        $output = & sc.exe qfailure $ServiceName 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    }
+    catch {
+        throw "sc.exe qfailure for $ServiceName could not run: $($_.Exception.Message)"
+    }
+    finally {
+        $PSNativeCommandUseErrorActionPreference = $saved
+    }
+    if ($code -ne 0) {
+        throw "sc.exe qfailure for $ServiceName failed with exit code $code"
+    }
+    $printed = ConvertFrom-ScQFailure -Text $output
+    if ($printed.Ok -or $printed.HasTerminalNone -or @($printed.Actions).Count -eq 0) { return $printed }
+
+    $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    try {
+        $bytes = (Get-ItemProperty -LiteralPath $serviceKey -Name 'FailureActions' -ErrorAction Stop).FailureActions
+    }
+    catch {
+        return $printed
+    }
+    $stored = ConvertFrom-ScFailureActionsBinary -Bytes $bytes
+    if (-not $stored.Ok -or $stored.ResetSeconds -ne $printed.ResetSeconds) { return $printed }
+    $storedActions = @($stored.Actions)
+    $printedActions = @($printed.Actions)
+    if ($storedActions.Count -ne $printedActions.Count + 1) { return $printed }
+    for ($i = 0; $i -lt $printedActions.Count; $i++) {
+        if ($storedActions[$i].Action -ne $printedActions[$i].Action -or $storedActions[$i].DelayMs -ne $printedActions[$i].DelayMs) {
+            return $printed
+        }
+    }
+    return $stored
+}
+
+function Assert-CoworkerRegisteredService {
+    param(
+        [Parameter(Mandatory)] [string] $ExpectedPathName,
+        [string] $ExpectedStartName = $script:CoworkerServiceIdentity
+    )
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
+    if (-not $svc) {
+        throw 'Service was registered but SCM reports it missing — cannot verify registration; refusing to continue.'
+    }
+    if (-not $svc.PathName) {
+        throw 'SCM returned no service binary path — cannot prove the registered WinSW path.'
+    }
+    if ($svc.PathName -ne $ExpectedPathName) {
+        throw "Service PathName is '$($svc.PathName)' but must be the quoted WinSW path '$ExpectedPathName'."
+    }
+    if (-not $svc.StartName) {
+        throw 'SCM returned no service account name — cannot prove the least-privilege identity.'
+    }
+    if ($svc.StartName -ne $ExpectedStartName) {
+        throw "Service runs as '$($svc.StartName)' but must run as '$ExpectedStartName'."
+    }
+    return $svc
+}
+
+function Get-CoworkerAvailableFreeBytes {
+    param([Parameter(Mandatory)] [string] $Path)
+    $normalized = $Path -replace '/', '\'
+    $root = [IO.Path]::GetPathRoot($normalized)
+    if (-not $root) { return $null }
+    try {
+        $drive = [IO.DriveInfo]::new($root)
+        return [long]$drive.AvailableFreeSpace
+    }
+    catch {
+        return $null
     }
 }
 

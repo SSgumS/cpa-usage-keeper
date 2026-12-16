@@ -26,39 +26,81 @@ func NewCostEngine(store *SnapshotStore, staleAfter time.Duration) *CostEngine {
 	return &CostEngine{store: store, staleAfter: staleAfter, now: time.Now}
 }
 
-// CostForEvent computes insertion-time cost. Snapshot older than the pricing
-// threshold or a missing/incomplete contract yields costAvailable=false —
-// honestly unknown, never zero, default, or estimated.
-// (ref: DL-006)
-func (e *CostEngine) CostForEvent(event *entities.UsageEvent) (int64, bool, string) {
+// Cost status values are the four persisted states; NULL on legacy rows is
+// derived from cost_available by readers. final and provisional carry an
+// amount (cost_available=true); unknown and pending carry none.
+// (ref: DL-001)
+const (
+	CostStatusFinal       = "final"
+	CostStatusUnknown     = "unknown"
+	CostStatusProvisional = "provisional"
+	CostStatusPending     = "pending"
+)
+
+// CostForEvent computes insertion-time cost and cost status. A fresh snapshot
+// containing the pair yields final or unknown; a fresh snapshot lacking the
+// pair yields pending; a stale snapshot with a usable prior rate yields
+// provisional at that rate; everything else stays pending so it can be
+// reconciled after recovery. (ref: DL-002)
+func (e *CostEngine) CostForEvent(event *entities.UsageEvent) (int64, string, string) {
 	snapshot, found, err := e.store.Current()
 	if err != nil || !found {
-		return 0, false, ""
+		return 0, CostStatusPending, ""
 	}
-	if snapshot.Age(e.now()) > e.staleAfter {
-		return 0, false, snapshot.Revision
-	}
+	cost, status := e.costForSnapshot(event, snapshot, e.now())
+	return cost, status, snapshot.Revision
+}
+
+// costForSnapshot resolves one event against an already-loaded snapshot,
+// applying the DL-002 matrix given snapshot age.
+func (e *CostEngine) costForSnapshot(event *entities.UsageEvent, snapshot Snapshot, now time.Time) (int64, string) {
 	var items []coworkerupstream.EffectiveItem
 	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
-		return 0, false, ""
+		return 0, CostStatusPending
 	}
 	item, ok := findEffectiveItem(items, event.Provider, event.Model)
-	if !ok || !item.Allowed || item.Price == nil {
-		// disabled/denied/unknown models have unknown cost by contract.
-		return 0, false, snapshot.Revision
+	if snapshot.Age(now) > e.staleAfter {
+		if !ok {
+			return 0, CostStatusPending
+		}
+		cost, usable := usableRateCost(event, item, tokenUsageOf(event))
+		if !usable {
+			return 0, CostStatusPending
+		}
+		return cost, CostStatusProvisional
 	}
-	// 按图片计费的模型无法诚实计价：coworker 事件流不携带图片计数（事件表
-	// 没有该列），而结算端按真实 ImageCount 计费。把未知当成 1 张会低报多图
-	// 请求却标记 cost_available=true，所以诚实报告不可用，revision 仍然保留。
+	if !ok {
+		// Absence from a valid fresh answer means the pair was not asked yet.
+		return 0, CostStatusPending
+	}
+	cost, usable := usableRateCost(event, item, tokenUsageOf(event))
+	if !usable {
+		return 0, CostStatusUnknown
+	}
+	return cost, CostStatusFinal
+}
+
+// usableRateCost returns a priced amount for an allowed item with an explicit
+// non-per-image price; per-image and arithmetic overflow are not honestly
+// priceable from the coworker event stream.
+func usableRateCost(event *entities.UsageEvent, item coworkerupstream.EffectiveItem, usage tokenUsage) (int64, bool) {
+	if !item.Allowed || item.Price == nil {
+		return 0, false
+	}
 	if item.Price.BillingMode == billingPerImage {
-		return 0, false, snapshot.Revision
+		return 0, false
 	}
-	price := selectTieredPrice(*item.Price, item.Tiers, tokenUsageOf(event), event.EffectiveServiceTier)
-	cost, overflow := costMicroUSD(tokenUsageOf(event), price, event.Model, event.Provider)
+	switch item.Status {
+	case "priced", "default_priced", "allowed_zero":
+	default:
+		return 0, false
+	}
+	price := selectTieredPrice(*item.Price, item.Tiers, usage, event.EffectiveServiceTier)
+	cost, overflow := costMicroUSD(usage, price, event.Model, event.Provider)
 	if overflow {
-		return 0, false, snapshot.Revision
+		return 0, false
 	}
-	return cost, true, snapshot.Revision
+	return cost, true
 }
 
 func findEffectiveItem(items []coworkerupstream.EffectiveItem, provider, model string) (coworkerupstream.EffectiveItem, bool) {

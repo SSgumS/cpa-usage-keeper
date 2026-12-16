@@ -55,7 +55,16 @@ func createSourceDB(t *testing.T, withArchive bool) (string, *sql.DB) {
 
 func createSourceDBWithSchema(t *testing.T, withArchive bool, eventColumns string) (string, *sql.DB) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "main.db")
+	return createSourceDBAt(t, filepath.Join(t.TempDir(), "main.db"), withArchive)
+}
+
+func createSourceDBAt(t *testing.T, path string, withArchive bool) (string, *sql.DB) {
+	t.Helper()
+	return createSourceDBWithSchemaAt(t, path, withArchive, sourceEventColumns)
+}
+
+func createSourceDBWithSchemaAt(t *testing.T, path string, withArchive bool, eventColumns string) (string, *sql.DB) {
+	t.Helper()
 	db, err := sql.Open("sqlite3", fmt.Sprintf("file:%s", path))
 	if err != nil {
 		t.Fatalf("open source db: %v", err)
@@ -158,22 +167,30 @@ func loadCoworkerEvent(t *testing.T, db *gorm.DB, sourceEventID int64) entities.
 type fakeCost struct {
 	mu         sync.Mutex
 	cost       int64
-	available  bool
+	status     string
 	revision   string
 	callsCount int
 }
 
-func (f *fakeCost) CostForEvent(event *entities.UsageEvent) (int64, bool, string) {
+func (f *fakeCost) CostForEvent(event *entities.UsageEvent) (int64, string, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.callsCount++
-	return f.cost, f.available, f.revision
+	status := f.status
+	if status == "" {
+		if f.cost > 0 {
+			status = "final"
+		} else {
+			status = "pending"
+		}
+	}
+	return f.cost, status, f.revision
 }
 
-func (f *fakeCost) set(cost int64, available bool, revision string) {
+func (f *fakeCost) set(cost int64, status, revision string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.cost, f.available, f.revision = cost, available, revision
+	f.cost, f.status, f.revision = cost, status, revision
 }
 
 type recordingCommitter struct {
@@ -209,6 +226,7 @@ func newTestScheduler(t *testing.T, sourcePath string, db *gorm.DB, cost CostCal
 		ReadOverlap: 30 * time.Minute,
 		StaleAfter:  15 * time.Minute,
 		PageSize:    pageSize,
+		WorkDir:     t.TempDir(),
 	})
 }
 
@@ -244,7 +262,7 @@ func TestBackfillThenIncrementalConverges(t *testing.T) {
 	}
 
 	db := openTestCoworkerDB(t)
-	cost := &fakeCost{cost: 4200, available: true, revision: "rev-1"}
+	cost := &fakeCost{cost: 4200, status: "final", revision: "rev-1"}
 	committer := &recordingCommitter{}
 	scheduler := newTestScheduler(t, sourcePath, db, cost, committer, 5)
 	ctx := context.Background()
@@ -315,7 +333,7 @@ func TestIdentityRefreshReflectsDeletions(t *testing.T) {
 	insertSourceIdentity(t, sourceDB, 2, "beta")
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{available: false}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{status: "pending"}, nil, 100)
 	ctx := context.Background()
 
 	if err := scheduler.syncOnce(ctx); err != nil {
@@ -361,7 +379,7 @@ func TestLateEventsDeduplicateBySourceEventID(t *testing.T) {
 	}
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 100)
 	ctx := context.Background()
 
 	if err := scheduler.syncOnce(ctx); err != nil {
@@ -395,7 +413,7 @@ func TestReplayNeverRewritesImmutableCost(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, now.Add(-5*time.Minute), "claude-3-5-sonnet", "req-1")
 
 	db := openTestCoworkerDB(t)
-	cost := &fakeCost{cost: 100, available: true, revision: "rev-1"}
+	cost := &fakeCost{cost: 100, status: "final", revision: "rev-1"}
 	scheduler := newTestScheduler(t, sourcePath, db, cost, nil, 100)
 	ctx := context.Background()
 
@@ -408,7 +426,7 @@ func TestReplayNeverRewritesImmutableCost(t *testing.T) {
 	}
 
 	// Pricing revision moves forward before the replay window re-reads the row.
-	cost.set(999, true, "rev-2")
+	cost.set(999, "final", "rev-2")
 	if err := scheduler.syncOnce(ctx); err != nil {
 		t.Fatalf("replay sync: %v", err)
 	}
@@ -427,7 +445,7 @@ func TestAbsentArchiveTolerated(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now(), "claude-3-5-sonnet", "req-1")
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{available: false}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{status: "pending"}, nil, 100)
 	if err := scheduler.syncOnce(context.Background()); err != nil {
 		t.Fatalf("sync without archive table: %v", err)
 	}
@@ -447,7 +465,7 @@ func TestAdapterVersionChangeTriggersReconcile(t *testing.T) {
 
 	db := openTestCoworkerDB(t)
 	committer := &recordingCommitter{}
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, committer, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, committer, 100)
 	ctx := context.Background()
 
 	if err := scheduler.syncOnce(ctx); err != nil {
@@ -503,7 +521,7 @@ func TestMidTransactionFailureLeavesCursorAndDataConsistent(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'induced poison failure'); END`).Error; err != nil {
 		t.Fatalf("create poison trigger: %v", err)
 	}
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 100)
 	ctx := context.Background()
 
 	batch, err := scheduler.source.ReadEventsAfter(ctx, "usage_events", 0, time.Time{}, "", 0, 100)
@@ -547,7 +565,7 @@ func TestFailedReplacementLeavesLiveRowsUntouched(t *testing.T) {
 	}
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 100)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
 		t.Fatalf("initial sync: %v", err)
@@ -556,7 +574,7 @@ func TestFailedReplacementLeavesLiveRowsUntouched(t *testing.T) {
 
 	// A poisoned row inside the staged copy aborts the replacement transaction.
 	insertSourceEvent(t, sourceDB, "usage_events", 4, now, "poison-model", "req-4")
-	snapshot, err := NewBackupSnapshot(ctx, scheduler.source)
+	snapshot, err := NewBackupSnapshot(ctx, scheduler.source, t.TempDir())
 	if err != nil {
 		t.Fatalf("stage snapshot: %v", err)
 	}
@@ -597,14 +615,14 @@ func TestRepairLookbackReplacesOnlySelectedInterval(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 3, now.Add(-5*time.Minute), "claude-3-5-sonnet", "req-3")
 
 	db := openTestCoworkerDB(t)
-	cost := &fakeCost{cost: 100, available: true, revision: "rev-1"}
+	cost := &fakeCost{cost: 100, status: "final", revision: "rev-1"}
 	scheduler := newTestScheduler(t, sourcePath, db, cost, nil, 100)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
 
-	cost.set(999, true, "rev-2")
+	cost.set(999, "final", "rev-2")
 	if err := scheduler.repairInterval(ctx, 30*time.Minute); err != nil {
 		t.Fatalf("repair interval: %v", err)
 	}
@@ -636,7 +654,7 @@ func TestRepairLookbackRunsOnlyOncePerConfiguredWindow(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now().Add(-5*time.Minute), "claude-3-5-sonnet", "req-1")
 
 	db := openTestCoworkerDB(t)
-	cost := &fakeCost{cost: 100, available: true, revision: "rev-1"}
+	cost := &fakeCost{cost: 100, status: "final", revision: "rev-1"}
 	scheduler := newTestScheduler(t, sourcePath, db, cost, nil, 100)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
@@ -691,7 +709,7 @@ func TestSyncStateFreshnessReflectsRealSuccess(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now(), "claude-3-5-sonnet", "req-1")
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{available: false}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{status: "pending"}, nil, 100)
 	if err := scheduler.syncOnce(context.Background()); err != nil {
 		t.Fatalf("sync once: %v", err)
 	}
@@ -736,7 +754,7 @@ func TestInvertedInsertionOrderNeverSkipsEvents(t *testing.T) {
 	}
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 1)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 1)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
 		t.Fatalf("first sync: %v", err)
@@ -763,7 +781,7 @@ func TestZeroRowRoundRefreshesSuccessTimestamp(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now(), "claude-3-5-sonnet", "req-1")
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 100)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
 		t.Fatalf("first sync: %v", err)
@@ -805,7 +823,7 @@ func TestReconcilePreservesLaneMovedEventCostAndRowID(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, now.Add(-time.Hour), "claude-3-5-sonnet", "req-1")
 
 	db := openTestCoworkerDB(t)
-	cost := &fakeCost{cost: 100, available: true, revision: "rev-1"}
+	cost := &fakeCost{cost: 100, status: "final", revision: "rev-1"}
 	scheduler := newTestScheduler(t, sourcePath, db, cost, nil, 100)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
@@ -825,7 +843,7 @@ func TestReconcilePreservesLaneMovedEventCostAndRowID(t *testing.T) {
 	}
 
 	// Pricing moves forward; reconcile must never apply it retroactively.
-	cost.set(999, true, "rev-2")
+	cost.set(999, "final", "rev-2")
 	if err := scheduler.reconcileAffectedTables(ctx); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -870,7 +888,7 @@ func TestExtendedFieldsSurviveSyncEndToEnd(t *testing.T) {
 	}
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 100)
 	if err := scheduler.syncOnce(context.Background()); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -913,7 +931,7 @@ func TestLegacySourceSchemaSyncsWithAbsentExtendedFields(t *testing.T) {
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now().Add(-time.Minute), "claude-3-5-sonnet", "req-legacy")
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 100)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 100)
 	if err := scheduler.syncOnce(context.Background()); err != nil {
 		t.Fatalf("legacy schema sync: %v", err)
 	}
@@ -947,7 +965,7 @@ func TestExtremeInvertedTimestampsNeverEscapeBackstop(t *testing.T) {
 	}
 
 	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, available: true, revision: "rev-1"}, nil, 1)
+	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{cost: 100, status: "final", revision: "rev-1"}, nil, 1)
 	ctx := context.Background()
 	if err := scheduler.syncOnce(ctx); err != nil {
 		t.Fatalf("first sync: %v", err)
@@ -967,34 +985,5 @@ func TestExtremeInvertedTimestampsNeverEscapeBackstop(t *testing.T) {
 	event := loadCoworkerEvent(t, db, 4)
 	if event.RequestID != "req-ancient" {
 		t.Fatalf("ancient-timestamp row missing or wrong: %q", event.RequestID)
-	}
-}
-
-// A transient warmup failure must not kill the scheduler: the retry helper
-// returns only on success or context cancellation.
-func TestWarmupPricingRetriesUntilSuccess(t *testing.T) {
-	attempts := 0
-	err := warmUpPricingWithRetry(context.Background(), func(context.Context) error {
-		attempts++
-		if attempts < 3 {
-			return errors.New("credit-manager briefly unavailable")
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("expected warmup to succeed after retries, got %v", err)
-	}
-	if attempts != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts)
-	}
-}
-
-func TestWarmupPricingRetryStopsOnContextCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := warmUpPricingWithRetry(ctx, func(context.Context) error {
-		return errors.New("still unavailable")
-	}); err == nil {
-		t.Fatal("expected cancellation to end the retry loop with an error")
 	}
 }

@@ -11,11 +11,18 @@ export interface SyncFreshnessLane {
   stale: boolean;
 }
 
+export type SyncFreshnessState = 'awaiting_first_sync' | 'fresh' | 'stale';
+
 export interface SyncFreshness {
+  state?: SyncFreshnessState;
+  source_available?: boolean;
+  last_attempt_at?: string | null;
   lanes: SyncFreshnessLane[];
   stale: boolean;
   error?: string;
 }
+
+export type CostStatus = 'final' | 'provisional' | 'unknown' | 'pending';
 
 // CoworkerEvent mirrors coworkerEventView in internal/api/coworker_usage.go
 // exactly; fields the backend does not send are never invented here.
@@ -39,6 +46,7 @@ export interface CoworkerEvent {
   cache_creation_tokens: number;
   total_tokens: number;
   cost_micro_usd?: number;
+  cost_status?: CostStatus;
   // cost_available=false means honestly unknown — the UI must render
   // "unavailable", never zero or an estimate.
   cost_available: boolean;
@@ -87,6 +95,8 @@ export interface CoworkerOverview {
     // Coverage counters: rows without available cost are NOT zero cost.
     cost_covered?: number;
     cost_unknown_count?: number;
+    cost_provisional_count?: number;
+    cost_pending_count?: number;
     failed: number;
   };
   sync: SyncFreshness;
@@ -180,6 +190,8 @@ export interface CoworkerAnalysisRow {
   // cost_unknown_count above zero means the cost total is partial.
   cost_covered?: number;
   cost_unknown_count?: number;
+  cost_provisional_count?: number;
+  cost_pending_count?: number;
 }
 
 async function coworkerFetch<T>(path: string, signal?: AbortSignal): Promise<T> {

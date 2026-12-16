@@ -61,15 +61,15 @@ Maintainer runbook:
 
 | Script | What it does |
 | --- | --- |
-| `windows/Install-CoworkerKeeper.ps1` | Validates inputs, verifies the binary, resolves the bundled deployment parser and renders the env in memory before any mutation, registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored byte-for-byte from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees (which may carry preserved databases from earlier installs) are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. |
-| `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML, registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the SCM identity, ensures firewall coverage, starts. |
-| `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also prove one model is usable), DB readability, firewall coverage. |
-| `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point and automatic rollback. |
-| `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. |
-| `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal; data preserved unless `-PurgeData -ConfirmPurge`. |
-| `windows/Update-CreditManagerDll.ps1` | Optional plugin updater: derives the active CPA plugin path, timestamped `.backup` folder, hash-verified swap. Downloading requires an explicit `-CreditManagerVersion <release tag>` (stable or prerelease, e.g. `v1.10.2`); the Windows amd64 asset and its single `checksums.txt` row come from the trusted Credit Manager release repository. `-RestoreBackup` needs no version. Keeper pins no plugin version: a compatible plugin already installed needs no update. |
-| `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective probe for one model using the shared validator in `CoworkerKeeper.Common.ps1`: requested pair, revision, coherent status/allowed/price, explicit integer micro-USD rates (missing is never free). Denied/disabled fail; explicit free passes; the seeded `bootstrap-all-models` rule and policy-allowed zero (`allowed_zero`, or an all-zero `default_priced` card) pass with a warning. |
-| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and pricing validator, ACL helpers, SCM probe, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall probe. Dot-sourced, never run. |
+| `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall exposure, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. |
+| `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then none; reset 86400) and verifies them through `sc.exe qfailure`, ensures firewall coverage (own rule Private only), starts. |
+| `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity and quoted `PathName`, failure-action shape, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also validate that model's item with the same rules as the standalone probe), DB readability, no foreign firewall exposure, ACL ledger present and consistent with the live ACE, firewall coverage. |
+| `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point, durable operation journal written before the service is disabled, protected `versions` directory, automatic rollback, retention of only the newest manifest-valid recovery point after commit. |
+| `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. Before any replacement, every rollback archives the live coworker database set into a protected `pre-rollback-data` directory below the app root; after success only the newest three archives are kept. `-RecoverInterrupted` consumes an upgrade/rollback journal: journals that stopped before the first replacement restore only the prior start mode and running state, and later journals restore from the complete recovery point. A standalone rollback that fails restores the archived pre-rollback state and restarts the service only after that restore is verified. An inherited or interrupted rollback that fails never restarts the unverified generation: the service startup type is set to Disabled where possible and the service is stopped, the journal is kept, and unresolved errors need operator review. |
+| `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal; refuses while any journal exists and never deletes it; reverts an ACL ledger entry only when the live ACE still matches the recorded delta and reports anything else untouched; data preserved unless `-PurgeData -ConfirmPurge`. |
+| `windows/Update-CreditManagerDll.ps1` | Optional plugin updater for the CPA-loaded `credit-manager.dll`. Operator order: (1) with CPA still running, `-RecordActivePath -CreditTargetPath <dll>` (elevated session) writes the declaration `credit-manager-active-path.txt` in `<app root>` with the path and its current SHA-256; this records what the operator declared, it does not prove what CPA has loaded, so the operator verifies the loaded path independently; (2) stop CPA; (3) swap with `-CreditManagerVersion <release tag> -CreditTargetPath <dll>`, or restore with `-RestoreBackup -CreditTargetPath <dll>`. Swap and restore refuse while `cli-proxy-api.exe` or any CPA service is not stopped (a restore whose live bytes already equal the backup changes nothing and skips the stop gate), refuse any target that differs from the declaration, and take no backup on a byte-identical no-op. Backups are timestamped `credit-manager-*.dll` in `.backup` beside the target; each is hashed and its line written to `credit-manager.backup-ledger.txt` before the live DLL is replaced. Restore accepts only a backup with a trusted ledger hash, a valid PE header, and a matching hash; backups without a ledger line, including every backup taken before the ledger existed, are refused. Downloads require an explicit `-CreditManagerVersion` release tag (stable or prerelease, e.g. `v1.10.2`) whose single `checksums.txt` row comes from the trusted Credit Manager release repository; `-RestoreBackup` needs no version. A first-time install needs `-CreateTarget` and cannot use the declaration, because the declared file must already exist. Keeper pins no plugin version. The script does not read the operation journal. |
+| `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective probe for one model using the shared validator in `CoworkerKeeper.Common.ps1`: requested pair, revision, coherent status/allowed/price, explicit integer micro-USD rates (missing is never free). A valid `disabled`, `denied` or `unpriced` item (not allowed, no price) passes with a warning that usage records as unknown cost, so the default `low` model never blocks install; explicit free passes; the seeded `bootstrap-all-models` rule and policy-allowed zero (`allowed_zero`, or an all-zero `default_priced` card) pass with a warning. |
+| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and pricing validator, ACL helpers and ledger, journal read/assert with operation awareness, atomic replace and file-in-use checks, SCM probe with failure-action parser, parser resolution and invocation, env publish, firewall exposure evaluator and probe. Dot-sourced, never run. |
 
 **Requirements**: PowerShell 7+ (`pwsh`) — the scripts refuse to run on 5.1
 because they are UTF-8 without BOM and contain non-ASCII characters that 5.1
@@ -111,7 +111,7 @@ coworker override could be silently defeated.
 | Key | Value | Why |
 | --- | --- | --- |
 | `APP_HOST` | `0.0.0.0` | LAN-visible |
-| `APP_PORT` | `8319` | Distinct from incumbent 8318 |
+| `APP_PORT` | `8319` | Distinct from the incumbent `APP_PORT`, which the installer reads from the incumbent `.env`; equal ports are refused |
 | `WORK_DIR` | `<config root>` | Own database, logs and backups; never any secret |
 | `TLS_ENABLED` | `false` | Plain HTTP on trusted LAN |
 | `AUTH_ENABLED` | `true` | Admin login required |
@@ -134,13 +134,21 @@ coworker override could be silently defeated.
 | --- | --- |
 | `<app root>\` (Program Files) | Default Program Files ACL left intact (admins write, Users read) PLUS one additive inheritable `ReadAndExecute` grant for the service SID — the virtual account is not in `Users`, so it would otherwise have nothing |
 | `<app root>\.env` | Protected DACL created with the file: SYSTEM+Administrators full, service SID **Read** |
-| `<config root>` (= `WORK_DIR`) | Additive inheritable **Modify** for the service SID — SQLite creates `app.db`, `-wal`/`-shm`, logs, backups here |
-| Incumbent DB directory | Inherited **Read** ACE (additive) — sidescars recreated by the incumbent inherit read |
+| `<config root>` (= `WORK_DIR`) | Additive inheritable **Modify** for the service SID, plus explicit **Modify** on its `logs` and `backups` subfolders — SQLite creates `app.db` and `-wal`/`-shm` here |
+| Incumbent DB directory | One additive **Read** ACE for the service SID with `ObjectInherit` and `NoPropagateInherit` (direct files only, not subfolders) — granted only with `-ApproveIncumbentDirectoryRead` after the installer lists the directory's direct file names; sidecars recreated by the incumbent inherit read |
 
 The inherited directory ACE on the incumbent DB folder exists because SQLite
 deletes `-wal`/`-shm` on clean close and recreates them on next open; per-file
 ACEs would die with the file and silently break sync after any incumbent
-restart.
+restart. Because the ACE is wider than three files, installation requires the
+explicit `-ApproveIncumbentDirectoryRead` switch. The switch is required even when a similar ACE
+already exists. Without it the installer lists the directory's direct file
+names and stops before any mutation, so nothing needs rolling back. The exact delta of every direct grant (WORK_DIR, its `logs` and `backups`,
+the app root and this directory) is written to a protected `acl-ledger.json`
+in `<app root>` before the DACL changes. Uninstall
+reverts only an ACE that still matches the ledger; a changed, merged, or
+otherwise ambiguous ACE is reported untouched, the ledger is kept with the
+unresolved entries, and the app root is retained.
 
 ## Invariants
 
@@ -157,6 +165,143 @@ restart.
   touch the incumbent installation (ref: DL-010). On Windows the recovery
   point keeps the retiring binary plus a WAL-consistent database set.
 
+## Cost states and settlement
+
+Each coworker event carries `cost_status` beside `cost_available`:
+
+| `cost_status` | Amount | Meaning |
+| --- | --- | --- |
+| `final` | present | Priced from a fresh snapshot (`priced`, `default_priced`, `allowed_zero`, or an explicit zero) |
+| `unknown` | absent | A valid fresh answer says the model has no price (`disabled`, `denied`, `per_image`, or overflow) |
+| `provisional` | present at the last known rate | Snapshot is stale but still carries a priced item for the same provider and model |
+| `pending` | absent | The fresh snapshot lacks the pair, or there is no snapshot or usable prior rate |
+
+Legacy rows with `cost_status=NULL` derive `final` or `unknown` from
+`cost_available`.
+
+Insertion follows that matrix. A stale snapshot never discards a usable prior
+rate, and a missing quote is never treated as a valid no-price answer.
+Effective pricing requests send at most 1000 pairs per POST; every batch must
+return the same revision and answer every requested pair exactly once, and the
+previous snapshot is replaced only after all batches validate.
+
+After each successful snapshot replacement, settlement reprices only
+`provisional` and `pending` rows through a conditional update, so repeated
+sync rounds are no-ops and `final`/`unknown` rows never change. Priced rows
+become `final`; a valid answer without a price becomes `unknown`; rows still
+absent stay `pending`. The same transaction applies generic overview hourly
+and daily cost and unavailable-count deltas and marks affected quota cycles
+`cost_stale`, exactly once, under the aggregation runner pause and catch-up.
+Replayed source rows never write cost columns or `cost_status`.
+
+## Offline login and key authority
+
+The first successful login for a coworker key requires credit-manager
+online. That validation creates a local argon2id verifier (salted, bound
+to the credit-manager key id from the local inventory) and never persists the
+raw key. The inventory exposes public metadata only (id, kid, and lifecycle
+timestamps), so it can never prove possession of the key material itself. A
+key that has never passed a full online login cannot log in offline.
+
+The local key inventory is refreshed at startup and every 5 minutes by paging
+`credit-manager/keys` (`page_size=100`); a round replaces the inventory only
+when every page is complete and consistent, and any failure keeps the last
+healthy inventory. While credit-manager is unreachable, a key with an active
+inventory row and a matching verifier logs in; an unknown key is rejected
+with `401`.
+
+Revocation may lag during an outage until the first healthy refresh: when a
+complete refresh marks a key revoked, disabled, expired, or absent (for
+sessions created before the refresh started), its verifier and all sessions
+in persistent and in-memory stores are deleted. An online `401`/`403` does
+the same immediately. When revalidation fails because the upstream is down,
+the middleware falls back to the inventory and allows unless the inventory
+affirmatively marks the key inactive.
+
+## Main DB outage behavior and staging
+
+The scheduler opens the Main SQLite source lazily and runs without it. While
+the source is unavailable the coworker serves local data, or an
+awaiting-first-sync state when no sync has completed yet, retries opening
+every `SYNC_INTERVAL` (default 60s), and warns after `SYNC_STALE_AFTER`
+(default 15m) without a successful sync. After I/O-class errors it closes and
+reopens the source; each open re-checks that Main and coworker are not the
+same file. After reconnection it resumes from each table's id cursor and
+replays the last 30 minutes, so multi-hour outages recover without duplicate
+events.
+
+Backfill and reconcile staging lives under
+`WORK_DIR/tmp/coworker-staging/<prefix>-<random>` with an ownership marker.
+Before `VACUUM INTO`, free space on that volume must be at least 1.25x the
+Main database plus WAL size. Startup removes only marked staging directories;
+unmarked foreign directories are left untouched. Pricing warmup is bounded to
+120 seconds of retry; backfill and reconcile then proceed and pending rows
+settle after recovery.
+
+## Windows service, firewall and versions safety
+
+- **WinSW and SCM restart cap.** WinSW XML sets `autoRefresh=false` and
+  carries no `onfailure` elements. SCM failure actions are set once through
+  `sc.exe`: restart 10s, restart 30s, then none, reset 86400; registration and
+  the deployment gate verify the shape through `sc.exe qfailure`. SCM must be
+  the single failure-action source, because a repeated last action would
+  restart forever and WinSW auto-refresh would rewrite service settings from
+  the XML.
+- **Firewall exposure stop.** A shared exposure probe lists enabled inbound
+  Allow rules not owned by the installer that match TCP 8319 and either
+  include a non-Private profile or a remote scope outside
+  `CoworkerAllowedRemoteAddress`; an unparseable scope counts as exposure.
+  Installer preflight and the deployment gate stop on any hit and never
+  modify the foreign rule. The installer-owned rule is Private only.
+- **Upgrade and rollback journals.** Upgrade and Rollback write a durable
+  operation journal (`install-journal.txt` in `<app root>`, with the
+  operation, prior start mode, recovery directory, and phase markers) before
+  disabling the service and record phase markers after each step. Every
+  mutating script and Uninstall refuse while a journal exists and never
+  delete it. Install, Upgrade, Rollback and Uninstall refuse while a journal
+  exists; the CM DLL script does not read it. `Rollback-CoworkerKeeper.ps1
+  -RecoverInterrupted` chooses its lane from the journal's last phase marker.
+  Unchanged lane (nothing replaced yet): upgrade markers `journal-started`,
+  `service-disabled`, `writer-stopped` and `recovery-captured`, or no marker.
+  Only the prior start mode and running state are restored, waiting for
+  `/readyz` when the service was running. Changed lane (restore from the
+  complete recovery point): upgrade markers `binary-replace-started` (written
+  before the replace), `binary-swapped`, `service-started`, `gates-passed` and
+  `commit-started`; and every `rollback-*` marker except
+  `rollback-readyz-passed`. Finalize only: upgrade `scripts-refreshed`, and
+  `rollback-readyz-passed`, whether the rollback journal is standalone or was
+  inherited by an upgrade journal. Any other marker, including an unknown
+  `rollback-*` name, leaves the journal intact. An unreadable journal or an
+  incomplete recovery point also stops recovery.
+- **Pre-rollback data.** Every rollback archives the live coworker database set
+  (`app.db` with `-wal` and `-shm` where present) before any replacement, into
+  a protected directory `<app root>\pre-rollback-data\<stamp>-<id>` (DACL:
+  SYSTEM and Administrators only; an existing directory is reused only with exactly that DACL, otherwise the archive step fails before any replacement). This happens without `-RestoreDatabase`; the
+  flag controls only whether the recovery point's database is restored. Retention
+  runs only after `rollback-readyz-passed` and keeps the three newest archives,
+  including the one just taken; a retention failure is a warning and does not
+  fail the rollback. The binary and script copies from the same rollback are
+  `.rollback-archive-*` items in the app root; the binary copy and parser copy
+  are removed once readiness verifies the restored binary.
+- **Versions ACL and retention.** `<app root>\versions` is created with a
+  protected DACL (SYSTEM and Administrators FullControl, no inheritance) and
+  reused before every capture only when it already has exactly that DACL. An existing directory with any other DACL, or a link or reparse point, is refused for manual review and never rewritten; the operation stops before any binary or database replacement. After a committed upgrade only the newest
+  manifest-valid recovery point is kept, and stale `.capturing-*` remnants
+  are removed.
+- **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps four records.
+  `credit-manager-active-path.txt` in `<app root>` is the operator declaration
+  written by `-RecordActivePath`. `credit-manager.backup-ledger.txt` beside the
+  live DLL holds one `backup=<name> sha256=<hex>` line per backup, written and
+  flushed before the live DLL is replaced and never rewritten.
+  `credit-manager.swap-attempt.txt` holds the intent of the current swap or
+  restore and is written before the stop gate. `credit-manager.swap-record.txt`
+  holds the last successful operation and is updated only after post-swap hash
+  verification. A swap requires CPA stopped and an unlocked target, then backs
+  up, verifies the backup hash, and replaces through a same-directory temp file
+  with atomic replace. A restore requires a ledger-trusted hash for the chosen
+  backup and refuses every backup without one. The installer never swaps the
+  plugin DLL.
+
 ## Session transport
 
 Coworker cookies always retain `HttpOnly` and `SameSite=Strict`. `Secure`
@@ -170,12 +315,15 @@ and firewall rules.
 `scripts/coworker_deploy_check.sh` proves the Linux-style gates on a live host:
 port and path independence, health, no writable handle to Main SQLite held by
 the coworker process, backup/restore readability, and a live rollback drill.
-A host without a staged previous binary makes rollback unprovable and the
-check fails loudly rather than recording a silent pass (ref: DL-002, DL-010).
+The check starts the service and swaps the live binary, so it refuses to run
+unless `COWORKER_DEPLOY_CHECK_DISPOSABLE_HOST=1` is set; never run it on the
+main server. A host without a staged previous binary makes rollback unprovable
+and the check fails loudly rather than recording a silent pass (ref: DL-002,
+DL-010, DL-020).
 
 On Windows, `windows/Test-CoworkerKeeperDeployment.ps1` covers what a
 non-mutating gate can prove: SCM identity, listener ownership, exact version,
-both health endpoints with bounded retries, the pricing contract, incumbent DB
+coworker `/healthz` and `/readyz` and incumbent `/healthz` on the port read from its `APP_PORT`, with bounded retries, the pricing contract, incumbent DB
 readability through the inherited ACL, and firewall coverage computed by the
 same probe the installer uses. Sync-lane freshness and browser isolation are
 manual checklist items in the Persian deployment guide — the gate reports sync
@@ -185,13 +333,19 @@ Synthetic-fixture tests for the release-tag resolver and pricing validator
 (no real service; loopback listener only):
 `pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CreditManagerCompatibility.ps1`.
 
+Offline lifecycle and install safety tests use the same form:
+`pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerLifecycleSafety.ps1` and
+`pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerInstallSafety.ps1`.
+The `tests/` folder is not part of the 13-file `coworker-deploy\` bundle.
+
 ## Rollout gate record
 
 Upgrade credit-manager to a build serving `POST
 /v0/management/credit-manager/pricing/effective` before first keeper start.
-Events inserted while no complete pricing snapshot exists are permanently
-`cost_available=false` — costs are immutable at insertion and no repricing
-pass exists (ref: DL-005, DL-006, DL-011).
+Events inserted while no complete pricing snapshot exists are recorded as
+`pending` or `provisional` (never as a fabricated zero or a permanent
+unavailable state) and are settled once a valid snapshot is available; final
+and unknown rows are immutable (ref: DL-002, DL-005, DL-006, DL-011).
 
 Before rollout, record outcomes for all four live gates; do not fabricate
 results or persist disposable keys in env files, logs, shell history, or this
@@ -221,3 +375,9 @@ Run on the target host after install, once:
 8. Force a gate failure (stop the incumbent) during upgrade — automatic rollback must restore a ready service.
 9. Uninstall with `-PurgeData -ConfirmPurge` — only the coworker root disappears; incumbent data untouched.
 10. With internet access disabled but the local CPA and incumbent Keeper available, install from the extracted `coworker-deploy\` folder using `-KeeperZipPath` and `-KeeperSha256` only for artifacts. No separate WinSW or parser path should be needed.
+11. After the incumbent keeper restarts and recreates `-wal`/`-shm`, read coworker data again: the inherited directory Read ACE must keep sync working, and the deployment gate must prove the ledger entry matches the live ACE.
+12. Force two consecutive service failures: the SCM must restart once after 10s, once after 30s, then stop (no third restart); `sc.exe qfailure` must show the terminal `none` action and `autoRefresh=false` must be present in `winsw.xml`.
+13. Create a foreign inbound Allow rule for TCP 8319 with a wider scope or a non-Private profile: installer preflight and the deployment gate must stop, and the foreign rule must remain unchanged.
+14. Interrupt an upgrade after the journal is written and before commit, then run `Rollback-CoworkerKeeper.ps1 -RecoverInterrupted`: it must restore the binary, scripts, parser, optional DB set, and prior start mode from the complete recovery point, and complete the journal only after `/readyz` passes.
+15. Uninstall after an admin edits the inherited incumbent-directory ACE: the ledger entry must not be removed when the live ACE no longer matches; the difference must be reported and the ledger kept.
+16. Login with a never-online-validated key while credit-manager is unreachable: it must be rejected; a key validated online before the outage must still log in; revocation after recovery must remove its verifier and sessions at the first healthy refresh.

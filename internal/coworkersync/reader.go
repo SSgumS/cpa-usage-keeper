@@ -3,7 +3,10 @@ package coworkersync
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +18,14 @@ import (
 // must stop and keep the last complete data instead of guessing at tables.
 var ErrUnknownSourceSchema = fmt.Errorf("unknown source schema")
 
+// ErrSameFile rejects a configuration where Main and Coworker resolve to the
+// same database file; copying a database into itself corrupts both sides.
+var ErrSameFile = fmt.Errorf("main and coworker sqlite paths resolve to the same file")
+
+// SourceOpener lazily opens the read-only Main SQLite connection. The
+// scheduler retries it every sync interval while Main is unavailable.
+type SourceOpener func(ctx context.Context) (*SourceReader, error)
+
 // AdapterVersion identifies the schema/adaptor generation. Bumping it forces
 // an affected-table reconcile at next startup before incremental sync resumes.
 const AdapterVersion = "2026-11-29.hardened-two-scan"
@@ -23,7 +34,8 @@ const AdapterVersion = "2026-11-29.hardened-two-scan"
 // to Main SQLite. Web request paths never touch it; they read Coworker SQLite.
 // (ref: DL-002)
 type SourceReader struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
 	// selectCache 按表缓存一次性的列探测结果：归档表列集可能落后于热表，
 	// 缺失列用 NULL 字面量占位而不是让整个读取失败。
 	selectMu    sync.Mutex
@@ -45,7 +57,7 @@ func OpenSourceReadOnly(path string) (*SourceReader, error) {
 		return nil, fmt.Errorf("open main sqlite read-only: %w", err)
 	}
 	db.SetMaxOpenConns(1) // serialize source reads; the scheduler is the sole client
-	reader := &SourceReader{db: db}
+	reader := &SourceReader{db: db, path: path}
 	if err := reader.ValidateSourceSchema(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -58,6 +70,69 @@ func (r *SourceReader) Close() error {
 		return nil
 	}
 	return r.db.Close()
+}
+
+// sameFile compares two database path identities. Missing files are not the
+// same file: an absent Main is reported by the opener, not as identity drift.
+func sameFile(pathA, pathB string) (bool, error) {
+	if strings.TrimSpace(pathA) == "" || strings.TrimSpace(pathB) == "" {
+		return false, nil
+	}
+	absA, err := filepath.Abs(pathA)
+	if err != nil {
+		return false, err
+	}
+	absB, err := filepath.Abs(pathB)
+	if err != nil {
+		return false, err
+	}
+	if absA == absB {
+		return true, nil
+	}
+	infoA, err := os.Stat(absA)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	infoB, err := os.Stat(absB)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return os.SameFile(infoA, infoB), nil
+}
+
+// sourceFilePath returns the on-disk Main database path for size probes.
+func (r *SourceReader) sourceFilePath(ctx context.Context) string {
+	if r == nil {
+		return ""
+	}
+	if r.path != "" {
+		return r.path
+	}
+	if r.db == nil {
+		return ""
+	}
+	rows, err := r.db.QueryContext(ctx, `PRAGMA database_list`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return ""
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
 }
 
 // requiredSourceColumns mirrors exactly the fields the adapter copies; the
@@ -123,11 +198,15 @@ func (r *SourceReader) columnExists(ctx context.Context, table, column string) (
 	return count == 1, err
 }
 
-// HasArchive reports whether the optional archive table exists; when absent
-// the scheduler simply skips that cursor lane.
-func (r *SourceReader) HasArchive(ctx context.Context) bool {
+// HasArchive reports whether the optional archive table exists. An absent table
+// is a valid state and returns false; a failed probe is returned as an error so
+// a round cannot treat an unreadable source as having no archive.
+func (r *SourceReader) HasArchive(ctx context.Context) (bool, error) {
 	exists, err := r.tableExists(ctx, "usage_events_archive")
-	return err == nil && exists
+	if err != nil {
+		return false, fmt.Errorf("probe archive table: %w", err)
+	}
+	return exists, nil
 }
 
 // SourceEvent is the raw row copy; every structured field is preserved so the
@@ -303,7 +382,7 @@ func (r *SourceReader) ReadEventsByIDAfter(ctx context.Context, table string, af
 }
 
 func scanEventRows(rows *sql.Rows, table string) ([]SourceEvent, error) {
-defer rows.Close()
+	defer rows.Close()
 	var out []SourceEvent
 	for rows.Next() {
 		var event SourceEvent
@@ -479,16 +558,19 @@ type ProviderModelPair struct {
 }
 
 // ReadDistinctProviderModels returns the union of provider/model pairs across
-// active and archive lanes, most recent first, capped at the contract maximum
-// of 1000. Reading from the source — not from coworker events — is mandatory:
+// active and archive lanes, most recent first. A non-positive limit returns
+// every distinct pair: pricing batches later in chunks of at most 1000, so a
+// truncating read here would silently drop older models from the union.
+// Reading from the source — not from coworker events — is mandatory:
 // insertion-time pricing is immutable, so pairs discovered only after events
 // were copied would leave the entire first backfill unpriced forever.
 func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int) ([]ProviderModelPair, error) {
-	if limit <= 0 {
-		limit = 1000
+	hasArchive, err := r.HasArchive(ctx)
+	if err != nil {
+		return nil, err
 	}
 	tables := []string{"usage_events"}
-	if r.HasArchive(ctx) {
+	if hasArchive {
 		tables = append(tables, "usage_events_archive")
 	}
 	seen := make(map[string]bool)
@@ -520,7 +602,7 @@ func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int
 			return nil, err
 		}
 	}
-	if len(out) > limit {
+	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil

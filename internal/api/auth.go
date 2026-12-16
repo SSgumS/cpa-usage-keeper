@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/auth"
+	"cpa-usage-keeper/internal/coworkerauth"
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/helper"
@@ -71,6 +72,7 @@ type authHandler struct {
 	// TTL 中持有用户密钥，绝不进 SQLite/备份/浏览器/日志。
 	coworkerUpstream           coworkerupstream.KeyRevalidator
 	coworkerKeys               *coworkerKeyStore
+	coworkerAuthority          *coworkerauth.Authority
 	coworkerRevalidateInterval time.Duration
 }
 

@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/auth"
+	"cpa-usage-keeper/internal/coworkerauth"
 	"github.com/gin-gonic/gin"
+	"github.com/sirupsen/logrus"
 )
 
 // coworkerKeyStore holds user keys in bounded server memory with TTL — never
@@ -29,6 +31,7 @@ type coworkerKeyEntry struct {
 	principal    string
 	expiresAt    time.Time
 	lastValidate time.Time
+	createdAt    time.Time
 }
 
 func newCoworkerKeyStore(maxSize int, ttl time.Duration) *coworkerKeyStore {
@@ -59,7 +62,7 @@ func (s *coworkerKeyStore) put(sessionToken, key, kid, principal string) {
 		}
 		delete(s.entries, oldestToken)
 	}
-	s.entries[sessionToken] = coworkerKeyEntry{key: key, kid: kid, principal: principal, expiresAt: now.Add(s.ttl), lastValidate: now}
+	s.entries[sessionToken] = coworkerKeyEntry{key: key, kid: kid, principal: principal, expiresAt: now.Add(s.ttl), lastValidate: now, createdAt: now}
 }
 
 func (s *coworkerKeyStore) get(sessionToken string) (coworkerKeyEntry, bool) {
@@ -89,6 +92,29 @@ func (s *coworkerKeyStore) delete(sessionToken string) {
 	delete(s.entries, sessionToken)
 }
 
+// deleteByKID removes every in-memory key entry for a kid, optionally only
+// those created before a cutoff. The raw key leaves memory with the entry.
+// (ref: DL-009)
+func (s *coworkerKeyStore) deleteByKID(kid string, createdBefore time.Time) int {
+	if s == nil || kid == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	deleted := 0
+	for token, entry := range s.entries {
+		if entry.kid != kid {
+			continue
+		}
+		if !createdBefore.IsZero() && !entry.createdAt.Before(createdBefore) {
+			continue
+		}
+		delete(s.entries, token)
+		deleted++
+	}
+	return deleted
+}
+
 // parseCoworkerKey extracts the kid from tk-<kid>-<secret>; malformed keys
 // never reach upstream.
 // (ref: DL-004)
@@ -108,8 +134,9 @@ func parseCoworkerKey(raw string) (kid, secret string, ok bool) {
 // coworkerLogin validates tk-<kid>-<secret> through credit-manager and issues
 // a random HttpOnly+SameSite=Strict cookie session bound to cmk:<kid>. Secure
 // follows the request scheme, matching the incumbent Keeper's cookie behavior.
-// A valid key with zero usage or zero balance is accepted; validity is an
-// upstream decision, never a local inference.
+// When upstream is unreachable, a previously online-validated active key may
+// log in through the local authority; unknown keys and wrong secrets fail 401.
+// (ref: DL-007, DL-009)
 func (h *authHandler) coworkerLogin(c *gin.Context) {
 	if h == nil || !h.config.Enabled {
 		c.Status(http.StatusNoContent)
@@ -136,9 +163,24 @@ func (h *authHandler) coworkerLogin(c *gin.Context) {
 		return
 	}
 	validation, err := h.coworkerUpstream.RevalidateKey(c.Request.Context(), request.Key)
-	if err != nil || !validation.Valid {
+	switch {
+	case err == nil && validation.Valid:
+		if h.coworkerAuthority != nil {
+			if recordErr := h.coworkerAuthority.RecordOnlineSuccess(c.Request.Context(), kid, request.Key, time.Now()); recordErr != nil {
+				logrus.WithError(recordErr).Warn("record coworker offline verifier failed")
+			}
+		}
+	case err == nil && !validation.Valid:
+		if h.coworkerAuthority != nil {
+			h.coworkerAuthority.RecordOnlineRejection(kid, request.Key, time.Now())
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
+	default:
+		if h.coworkerAuthority == nil || !h.coworkerAuthority.OfflineAuthorize(kid, request.Key, time.Now()) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
+			return
+		}
 	}
 	h.loginAttempts.Reset(clientKey)
 
@@ -167,9 +209,10 @@ func (h *authHandler) coworkerLogin(c *gin.Context) {
 }
 
 // coworkerMiddleware guards every coworker read. Revalidation happens at most
-// every 60 seconds per session; expiry deletes the session with 401, and an
-// upstream failure after validity has lapsed returns 503 — availability of
-// upstream revocation proof matters more than serving stale authorization.
+// every 60 seconds per session; a revoked key deletes every session for its
+// kid with 401, while an upstream outage falls back to the local inventory and
+// allows the session unless the inventory affirmatively marks the key inactive.
+// (ref: DL-004, DL-009)
 func (h *authHandler) coworkerMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := resolveCoworkerSessionToken(c, h.config.standardCookieName())
@@ -186,6 +229,9 @@ func (h *authHandler) coworkerMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session expired"})
 			return
 		}
+		if entry.lastValidate.IsZero() {
+			entry.lastValidate = entry.createdAt
+		}
 		if time.Since(entry.lastValidate) >= h.coworkerRevalidateInterval {
 			validation, err := h.coworkerUpstream.RevalidateKey(c.Request.Context(), entry.key)
 			switch {
@@ -193,15 +239,38 @@ func (h *authHandler) coworkerMiddleware() gin.HandlerFunc {
 				entry.lastValidate = time.Now()
 				h.coworkerKeys.putValidated(token, entry)
 			case err == nil && !validation.Valid:
-				// Revoked upstream: delete the session immediately.
-				h.coworkerKeys.delete(token)
-				h.sessions.Delete(token)
+				// Revoked upstream: drop every session and verifier for the kid.
+				if h.coworkerAuthority != nil {
+					if err := h.coworkerAuthority.Revoke(entry.kid, time.Time{}); err != nil {
+						logrus.WithError(err).Warn("coworker revocation after upstream rejection incomplete; retry on next inventory refresh")
+					}
+				} else {
+					h.coworkerKeys.delete(token)
+					h.sessions.Delete(token)
+				}
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "key revoked"})
 				return
 			default:
-				// Upstream failure after validity lapsed: 503, never silent pass.
-				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "key revalidation unavailable"})
-				return
+				if h.coworkerAuthority == nil {
+					// Upstream failure without local authority: 503, never silent pass.
+					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "key revalidation unavailable"})
+					return
+				}
+				allowed, authorityErr := h.coworkerAuthority.SessionAllowedWithoutUpstream(entry.kid, time.Now())
+				if authorityErr != nil {
+					// Unreadable local inventory during an outage is transient: neither allow nor revoke.
+					logrus.WithError(authorityErr).Warn("coworker inventory unreadable during upstream outage")
+					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "key revalidation temporarily unavailable"})
+					return
+				}
+				if !allowed {
+					h.coworkerKeys.delete(token)
+					h.sessions.Delete(token)
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "key revoked"})
+					return
+				}
+				entry.lastValidate = time.Now()
+				h.coworkerKeys.putValidated(token, entry)
 			}
 		}
 		c.Set("coworker.session", session)
@@ -210,6 +279,35 @@ func (h *authHandler) coworkerMiddleware() gin.HandlerFunc {
 		c.Set("coworker.key_entry", entry)
 		c.Next()
 	}
+}
+
+// setCoworkerAuthority wires the local offline authority at routing assembly;
+// nil keeps the online-only path so existing installations stay unchanged.
+// (ref: DL-009, DL-021)
+func (h *authHandler) setCoworkerAuthority(authority *coworkerauth.Authority) {
+	if h == nil {
+		return
+	}
+	h.coworkerAuthority = authority
+}
+
+// RevokeCoworkerKID deletes the kid's verifier-backed sessions from both the
+// session manager and in-memory key store; the inventory runner callback and
+// online rejection paths share it. In-memory revocation always applies; a
+// returned error reports a persisted-session delete that still needs retry.
+// (ref: DL-009)
+func (h *authHandler) RevokeCoworkerKID(kid string, createdBefore time.Time) error {
+	if h == nil || kid == "" {
+		return nil
+	}
+	var sessionErr error
+	if h.sessions != nil {
+		_, sessionErr = h.sessions.DeleteCoworkerSessionsByKID(kid, createdBefore)
+	}
+	if h.coworkerKeys != nil {
+		h.coworkerKeys.deleteByKID(kid, createdBefore)
+	}
+	return sessionErr
 }
 
 func resolveCoworkerSessionToken(c *gin.Context, stdName string) string {

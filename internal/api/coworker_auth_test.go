@@ -13,9 +13,14 @@ import (
 
 	"cpa-usage-keeper/internal/auth"
 	"cpa-usage-keeper/internal/config"
+	"cpa-usage-keeper/internal/coworkerauth"
 	"cpa-usage-keeper/internal/coworkerupstream"
+	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository"
 	"github.com/gin-gonic/gin"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // fakeCoworkerRevalidator 是可控的 revalidation 假实现：测试按场景翻转有效、
@@ -595,5 +600,239 @@ func TestCoworkerInstallIgnoresIncumbentCookieName(t *testing.T) {
 	// The correctly named cookie still works.
 	if resp := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", coworkerCookie); resp.Code != http.StatusOK {
 		t.Fatalf("coworker-named cookie must authenticate, got %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+type staticInventoryFetcher struct {
+	mu    sync.Mutex
+	items []coworkerupstream.KeyInventoryItem
+	err   error
+	calls int
+}
+
+func (f *staticInventoryFetcher) FetchKeyInventory(context.Context) ([]coworkerupstream.KeyInventoryItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]coworkerupstream.KeyInventoryItem(nil), f.items...), nil
+}
+
+func newAuthorityTestHandler(t *testing.T, upstream coworkerupstream.KeyRevalidator, fetcher coworkerupstream.KeyInventoryFetcher, sessions *auth.SessionManager) (*authHandler, *coworkerauth.Authority, *coworkerauth.Store, *gorm.DB) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "authority-api.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&entities.CoworkerKeyInventoryRow{}, &entities.CoworkerKeyInventoryMeta{}, &entities.CoworkerKeyVerifier{}, &entities.AuthSession{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	store := coworkerauth.NewStore(db)
+	config := AuthConfig{Enabled: true, LoginPassword: "secret", SessionTTL: time.Hour}
+	handler := NewAuthHandler(config, sessions)
+	handler.setCoworkerAuth(upstream, time.Minute)
+	authority := coworkerauth.NewAuthority(store, handler.RevokeCoworkerKID)
+	handler.setCoworkerAuthority(authority)
+	if fetcher != nil {
+		runner := coworkerauth.NewInventoryRunner(fetcher, authority, time.Minute)
+		_ = runner.RefreshNow(context.Background())
+	}
+	return handler, authority, store, db
+}
+
+func seedActiveInventory(t *testing.T, store *coworkerauth.Store, keyID, kid string, enabled bool) {
+	t.Helper()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	row := entities.CoworkerKeyInventoryRow{KeyID: keyID, KID: kid, Enabled: enabled, KeyCreatedAt: now.Add(-time.Hour), RefreshedAt: now}
+	if err := store.ReplaceInventory([]entities.CoworkerKeyInventoryRow{row}, now, now); err != nil {
+		t.Fatalf("seed inventory: %v", err)
+	}
+}
+
+func TestCoworkerOfflineLoginAndReadWhenUpstreamDown(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	handler, _, store, _ := newAuthorityTestHandler(t, upstream, nil, sessions)
+	seedActiveInventory(t, store, "key-1", "kid1", true)
+	router := newCoworkerTestEngine(handler)
+	cookie := coworkerLoginCookie(t, router, "tk-kid1-secret123")
+
+	// Upstream down + previously online-validated active key -> offline login succeeds.
+	upstream.set(false, fmt.Errorf("cm down"))
+	offlineResp := serveCoworkerRequest(router, http.MethodPost, "/auth/coworker-login", `{"key":"tk-kid1-secret123"}`)
+	if offlineResp.Code != http.StatusOK {
+		t.Fatalf("expected offline login 200, got %d %s", offlineResp.Code, offlineResp.Body.String())
+	}
+	var offlineCookie *http.Cookie
+	for _, candidate := range offlineResp.Result().Cookies() {
+		if candidate.Name == sessionCookieName {
+			offlineCookie = candidate
+		}
+	}
+	if offlineCookie == nil {
+		t.Fatal("expected offline session cookie")
+	}
+	read := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", offlineCookie)
+	if read.Code != http.StatusOK {
+		t.Fatalf("expected offline session read 200, got %d %s", read.Code, read.Body.String())
+	}
+	_ = cookie
+}
+
+func TestCoworkerOfflineLoginRejectsUnknownNeverOnlineAndWrongSecret(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	handler, _, store, _ := newAuthorityTestHandler(t, upstream, nil, sessions)
+	seedActiveInventory(t, store, "key-1", "kid1", true)
+	router := newCoworkerTestEngine(handler)
+	// Online-validate kid1 once so a verifier exists.
+	_ = coworkerLoginCookie(t, router, "tk-kid1-secret123")
+
+	upstream.set(false, fmt.Errorf("cm down"))
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"unknown key", "tk-kid-unknown-secret123"},
+		{"never online", "tk-kid2-secret123"},
+		{"wrong secret known kid", "tk-kid1-wrongsecret"},
+		{"kid only", "kid1"},
+		{"malformed", "tk-kid-"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := serveCoworkerRequest(router, http.MethodPost, "/auth/coworker-login", fmt.Sprintf(`{"key":%q}`, tc.key))
+			if resp.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401 for %s, got %d %s", tc.name, resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestCoworkerWrongSecretOnlineRejectionDoesNotEvictLegitimateSessions(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	handler, _, store, _ := newAuthorityTestHandler(t, upstream, nil, sessions)
+	seedActiveInventory(t, store, "key-1", "kid1", true)
+	router := newCoworkerTestEngine(handler)
+	cookie := coworkerLoginCookie(t, router, "tk-kid1-secret123")
+
+	// Online wrong-secret attempt: upstream rejects, but credential does not
+	// match the bound verifier so legitimate sessions survive.
+	upstream.set(false, nil)
+	rejected := serveCoworkerRequest(router, http.MethodPost, "/auth/coworker-login", `{"key":"tk-kid1-guesssecret"}`)
+	if rejected.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong secret, got %d", rejected.Code)
+	}
+	if read := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", cookie); read.Code != http.StatusOK {
+		t.Fatalf("legitimate session must survive wrong-secret attempt, got %d", read.Code)
+	}
+	// Matching credential rejected online -> full revoke.
+	upstream.set(false, nil)
+	matching := serveCoworkerRequest(router, http.MethodPost, "/auth/coworker-login", `{"key":"tk-kid1-secret123"}`)
+	if matching.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for rejected matching credential, got %d", matching.Code)
+	}
+	if read := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", cookie); read.Code != http.StatusUnauthorized {
+		t.Fatalf("session must be revoked after matching rejection, got %d", read.Code)
+	}
+}
+
+func TestCoworkerRefreshRevocationBlocksSessionsAndOfflineLogin(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	fetcher := &staticInventoryFetcher{items: []coworkerupstream.KeyInventoryItem{
+		{KeyID: "key-1", KID: "kid1", Enabled: true, KeyCreatedAt: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)},
+	}}
+	handler, authority, _, _ := newAuthorityTestHandler(t, upstream, fetcher, sessions)
+	router := newCoworkerTestEngine(handler)
+	cookie := coworkerLoginCookie(t, router, "tk-kid1-secret123")
+
+	// Refresh marks the key revoked.
+	now := time.Now()
+	fetcher.mu.Lock()
+	fetcher.items = []coworkerupstream.KeyInventoryItem{
+		{KeyID: "key-1", KID: "kid1", Enabled: true, RevokedAt: &now, KeyCreatedAt: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)},
+	}
+	fetcher.mu.Unlock()
+	runner := coworkerauth.NewInventoryRunner(fetcher, authority, time.Minute)
+	// Drive the runner past the 30s spacing via a fresh runner instance.
+	authority.SetRefresher(nil)
+	if err := runner.RefreshNow(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	read := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", cookie)
+	if read.Code != http.StatusUnauthorized {
+		t.Fatalf("expected revoked session 401, got %d %s", read.Code, read.Body.String())
+	}
+	if _, ok := sessions.Get(cookie.Value); ok {
+		t.Fatal("expected session removed from manager on refresh revocation")
+	}
+	upstream.set(false, fmt.Errorf("cm down"))
+	offline := serveCoworkerRequest(router, http.MethodPost, "/auth/coworker-login", `{"key":"tk-kid1-secret123"}`)
+	if offline.Code != http.StatusUnauthorized {
+		t.Fatalf("expected offline login refused after revocation, got %d", offline.Code)
+	}
+}
+
+func TestCoworkerMiddlewareUpstreamOutageUsesLocalInventory(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	handler, _, store, _ := newAuthorityTestHandler(t, upstream, nil, sessions)
+	seedActiveInventory(t, store, "key-1", "kid1", true)
+	router := newCoworkerTestEngine(handler)
+	token, _, err := sessions.CreateCoworkerWithSourceAndMetadata("kid1", "cmk:kid1", auth.SessionSourceStandard, auth.SessionClientMetadata{})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	handler.coworkerKeys.put(token, "tk-kid1-secret123", "kid1", "cmk:kid1")
+
+	upstream.set(false, fmt.Errorf("cm down"))
+	handler.coworkerRevalidateInterval = 1 * time.Nanosecond
+	time.Sleep(time.Millisecond)
+	allowed := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", &http.Cookie{Name: sessionCookieName, Value: token})
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("active inventory key must be allowed during outage, got %d %s", allowed.Code, allowed.Body.String())
+	}
+	// Inventory affirmatively marks inactive -> 401 and deletion.
+	seedActiveInventory(t, store, "key-1", "kid1", false)
+	handler.coworkerRevalidateInterval = 1 * time.Nanosecond
+	time.Sleep(time.Millisecond)
+	denied := serveCoworkerRequest(router, http.MethodGet, "/coworker/probe", "", &http.Cookie{Name: sessionCookieName, Value: token})
+	if denied.Code != http.StatusUnauthorized {
+		t.Fatalf("inactive inventory key must be 401 during outage, got %d %s", denied.Code, denied.Body.String())
+	}
+}
+
+func TestCoworkerNoRawKeyInSQLiteAfterLogin(t *testing.T) {
+	upstream := &fakeCoworkerRevalidator{valid: true}
+	sessions := auth.NewSessionManager(time.Hour)
+	handler, _, store, db := newAuthorityTestHandler(t, upstream, nil, sessions)
+	seedActiveInventory(t, store, "key-1", "kid1", true)
+	router := newCoworkerTestEngine(handler)
+	rawKey := "tk-kid1-secretvalue-never-persist"
+	cookie := coworkerLoginCookie(t, router, rawKey)
+	_ = cookie
+
+	tables := []string{"coworker_key_inventory", "coworker_key_inventory_meta", "coworker_key_verifiers", "auth_sessions"}
+	for _, table := range tables {
+		var rows []map[string]any
+		if err := db.Table(table).Find(&rows).Error; err != nil {
+			t.Fatalf("scan %s: %v", table, err)
+		}
+		for _, row := range rows {
+			for column, value := range row {
+				if text, ok := value.(string); ok && strings.Contains(text, rawKey) {
+					t.Fatalf("raw key leaked into %s.%s", table, column)
+				}
+			}
+		}
 	}
 }

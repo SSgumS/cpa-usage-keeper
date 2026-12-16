@@ -7,9 +7,12 @@
     Sends the key only as a bearer header and does not print the response body.
     Validation is the shared Test-CreditManagerEffectivePricing capability
     check: requested pair, revision, coherent status/allowed/price, explicit
-    integer micro-USD rates (a missing rate is never treated as free). Denied
-    or disabled models fail; bootstrap/policy-allowed zero pricing passes with a
-    warning. Exits 1 on failure and 0 on success.
+    integer micro-USD rates (a missing rate is never treated as free). A
+    well-formed denied, disabled or unpriced answer passes with a warning
+    (usage is recorded as unknown cost); explicit free pricing passes, and
+    bootstrap/policy-allowed zero pricing passes with a warning. Malformed
+    answers and an unreachable or failing endpoint fail. Exits 1 on failure
+    and 0 on success.
 #>
 [CmdletBinding()]
 param(

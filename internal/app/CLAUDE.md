@@ -8,7 +8,7 @@ Application assembly: startup pipeline, runners, and HTTP server lifecycle.
 
 | File | Contents (WHAT) | Read When (WHEN) |
 | --- | --- | --- |
-| `app.go` | App struct and wiring; coworker mode activates only when MAIN_SQLITE_PATH is set (dual-mode binary) | Changing startup wiring or runner set |
+| `app.go` | App struct and wiring; coworker mode activates only when MAIN_SQLITE_PATH is set (dual-mode binary) and wires the lazy Main opener, pricing settlement, and key inventory runner | Changing startup wiring or runner set |
 | `startup_pipeline.go` | Ordered startup phases handing runners to the app | Changing startup order |
 | `http_server.go` | HTTP server lifecycle and TLS | Changing serving or TLS |
 | `backup_runner.go` | Scheduled SQLite backups | Changing backup behavior |

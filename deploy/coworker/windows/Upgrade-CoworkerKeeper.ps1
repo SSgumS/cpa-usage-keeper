@@ -23,14 +23,181 @@
 param(
     [string] $KeeperZipPath,
     [string] $KeeperSha256,
-    [string] $ParserPath
+    [string] $ParserPath,
+    [switch] $FunctionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
+# ---------------------------------------------------------------------------
+# Recovery-point manifest and retention helpers (DL-018). Kept as pure
+# filesystem functions so they can be exercised on Linux temp fixtures.
+# ---------------------------------------------------------------------------
+function Test-CoworkerRecoveryPointManifest {
+    param([Parameter(Mandatory)] [string] $RecoveryDir)
+    $manifestPath = Join-Path $RecoveryDir 'manifest.txt'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $false }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($manifestPath)
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return $false }
+        if ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) { return $false }
+        $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    }
+    catch { return $false }
+    if ($text.Contains("`r")) { return $false }
+    $records = @($text -split "`n")
+    if ($records.Count -gt 0 -and [string]::Equals($records[$records.Count - 1], '', [System.StringComparison]::Ordinal)) {
+        $records = @($records[0..($records.Count - 2)])
+    }
+    if ($records.Count -lt 3) { return $false }
+    if (-not [string]::Equals($records[$records.Count - 1], 'complete', [System.StringComparison]::Ordinal)) { return $false }
+    $allowed = @('cpa-usage-keeper.exe', 'version.txt', 'app.db.backup', 'app.db.backup-wal', 'app.db.backup-shm', 'coworker-deploy-parser.exe', 'scripts-complete', 'complete')
+    $hasBinary = $false
+    $hasVersion = $false
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($record in $records) {
+        if (-not $allowed.Contains($record)) { return $false }
+        if (-not $seen.Add($record)) { return $false }
+        if ([string]::Equals($record, 'cpa-usage-keeper.exe', [System.StringComparison]::Ordinal)) { $hasBinary = $true }
+        if ([string]::Equals($record, 'version.txt', [System.StringComparison]::Ordinal)) { $hasVersion = $true }
+        if ([string]::Equals($record, 'complete', [System.StringComparison]::Ordinal) -or
+            [string]::Equals($record, 'scripts-complete', [System.StringComparison]::Ordinal)) { continue }
+        if (-not (Test-Path -LiteralPath (Join-Path $RecoveryDir $record) -PathType Leaf)) { return $false }
+    }
+    $dbDeclared = @($records | Where-Object { $_ -like 'app.db.backup*' })
+    if ($dbDeclared.Count -gt 0 -and -not $seen.Contains('app.db.backup')) { return $false }
+    if ($hasBinary -and $hasVersion) {
+        if ($seen.Contains('scripts-complete')) {
+            $backupDir = Join-Path $RecoveryDir 'scripts-backup'
+            foreach ($name in $script:CoworkerManagedScriptNames) {
+                if (-not (Test-Path -LiteralPath (Join-Path $backupDir $name) -PathType Leaf)) { return $false }
+            }
+        }
+        return $true
+    }
+    return $false
+}
+
+function Get-CoworkerRecoveryPointRetention {
+    param(
+        [Parameter(Mandatory)] [string] $VersionsRoot,
+        # The point the caller just captured: retained whenever it is manifest-valid,
+        # regardless of where its name sorts against older points.
+        [string] $KeepPath
+    )
+    $keep = $null
+    $remove = [System.Collections.Generic.List[string]]::new()
+    $remnants = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path -LiteralPath $VersionsRoot -PathType Container)) {
+        return [pscustomobject]@{ Keep = $null; Remove = @(); Remnants = @() }
+    }
+    # -Force so dot-prefixed .capturing-* remnants are visible on every platform
+    # (a dot prefix is not the Windows Hidden attribute and is skipped by
+    # Get-ChildItem without -Force on Unix-like filesystems).
+    $dirs = @(Get-ChildItem -LiteralPath $VersionsRoot -Directory -Force -ErrorAction SilentlyContinue)
+    $valid = [System.Collections.Generic.List[object]]::new()
+    foreach ($dir in $dirs) {
+        if ($dir.Name.StartsWith('.capturing-', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $remnants.Add($dir.FullName)
+            continue
+        }
+        if (Test-CoworkerRecoveryPointManifest -RecoveryDir $dir.FullName) {
+            $valid.Add($dir)
+        }
+        else {
+            $remove.Add($dir.FullName)
+        }
+    }
+    $sorted = @($valid | Sort-Object Name -Descending)
+    if ($KeepPath) {
+        $justCaptured = @($sorted | Where-Object { [string]::Equals($_.FullName, $KeepPath, [System.StringComparison]::OrdinalIgnoreCase) })
+        if ($justCaptured.Count -gt 0) {
+            $keep = $justCaptured[0].FullName
+            foreach ($other in @($sorted | Where-Object { $_.FullName -ne $justCaptured[0].FullName })) {
+                $remove.Add($other.FullName)
+            }
+        }
+    }
+    elseif ($sorted.Count -gt 0) {
+        $keep = $sorted[0].FullName
+        foreach ($old in @($sorted | Select-Object -Skip 1)) {
+            $remove.Add($old.FullName)
+        }
+    }
+    return [pscustomobject]@{
+        Keep = $keep
+        Remove = @($remove)
+        Remnants = @($remnants)
+    }
+}
+
+function Invoke-CoworkerRecoveryPointRetention {
+    param(
+        [Parameter(Mandatory)] [string] $VersionsRoot,
+        [string] $KeepPath
+    )
+    $plan = Get-CoworkerRecoveryPointRetention -VersionsRoot $VersionsRoot -KeepPath $KeepPath
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($path in @($plan.Remove) + @($plan.Remnants)) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $path) { $failed.Add($path) }
+    }
+    if ($failed.Count -gt 0) {
+        Write-Host "WARNING: could not remove old recovery artefacts: $($failed -join ', ')" -ForegroundColor Red
+    }
+    return $plan
+}
+
+# Journal fields written BEFORE the service is disabled. The prior running state
+# lets recovery restart the service on an unchanged installation; the staged
+# version lets recovery prove a committed generation before finalizing it.
+function New-CoworkerUpgradeJournalFields {
+    param(
+        [Parameter(Mandatory)] [string] $PriorStartMode,
+        [Parameter(Mandatory)] [bool] $PriorDelayedAuto,
+        [Parameter(Mandatory)] [string] $PriorState,
+        [Parameter(Mandatory)] [string] $RecoveryDir,
+        [Parameter(Mandatory)] [string] $StagedVersion
+    )
+    return ,([ordered]@{
+        prior_start_mode   = $PriorStartMode
+        prior_delayed_auto = $PriorDelayedAuto.ToString().ToLowerInvariant()
+        prior_state        = $PriorState
+        recovery_dir       = $RecoveryDir
+        staged_version     = $StagedVersion
+    })
+}
+
+# Restores the captured binary only when the recovery copy matches the hash of
+# the live binary captured earlier. A mismatched or missing copy never overwrites
+# the target: it throws and leaves the target as it is.
+function Restore-CoworkerPreviousBinary {
+    param(
+        [Parameter(Mandatory)] [string] $RecoveryExe,
+        [Parameter(Mandatory)] [string] $TargetExe,
+        [Parameter(Mandatory)] [string] $ExpectedSha256
+    )
+    if (-not (Test-Path -LiteralPath $RecoveryExe -PathType Leaf)) {
+        throw "Recovery binary missing at $RecoveryExe."
+    }
+    $expected = $ExpectedSha256.ToLowerInvariant()
+    $recoveryHash = (Get-FileHash -LiteralPath $RecoveryExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($recoveryHash -cne $expected) {
+        throw "Recovery binary SHA256 mismatch: expected $expected, got $recoveryHash. Target left unchanged."
+    }
+    Invoke-CoworkerAtomicFileReplace -SourcePath $RecoveryExe -TargetPath $TargetExe -ExpectedSha256 $expected
+}
+
+if ($FunctionsOnly) { return }
+
 Assert-Pwsh7
 Assert-Administrator
+
+# A journal from an earlier operation means the machine is in an unknown
+# half-finished state. Refuse before touching anything; only Rollback
+# -RecoverInterrupted may consume it.
+Assert-NoCoworkerJournal
 
 $targetExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
 if (-not (Test-Path -LiteralPath $targetExe)) {
@@ -153,6 +320,21 @@ if (-not $svcWmi) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw "Service $($script:CoworkerServiceName) is present but its configuration is unreadable — cannot capture the start mode; refusing to proceed."
 }
+# Plan the recovery point and protect versions BEFORE the journal and before
+# any service mutation: the journal records the planned recovery dir and the
+# versions tree must already be admin-only when the first backup lands.
+$timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$versionsRoot = Join-Path $script:CoworkerAppRoot 'versions'
+$recoveryDir = Join-Path $versionsRoot $timestamp
+if (Test-Path -LiteralPath $recoveryDir) {
+    # Two upgrades inside one second must never overwrite one recovery point.
+    $recoveryDir = Join-Path $versionsRoot ($timestamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+}
+if (Test-Path -LiteralPath $versionsRoot -PathType Leaf) {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw "versions path $versionsRoot is a file — cannot create a protected recovery-point directory."
+}
+New-CoworkerProtectedDirectory -Path $versionsRoot | Out-Null
 if ($svcWmi) {
     $originalStartMode = $svcWmi.StartMode
     $originalDelayedAuto = [bool]$svcWmi.DelayedAutoStart
@@ -160,6 +342,18 @@ if ($svcWmi) {
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         throw "Service $($script:CoworkerServiceName) is already disabled — it was left that way deliberately. Enable it before upgrading."
     }
+    # Durable journal BEFORE disabling: a crash from here on leaves a record of
+    # the operation, the prior start mode AND running state, the planned recovery
+    # point and the gate-verified version the upgrade would finalize to.
+    $priorState = [string]$svcWmi.State
+    if ($priorState -notin @('Running', 'Stopped')) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "Service state is '$priorState' (transitional) — the running state cannot be recorded for recovery. Wait for it to settle and retry; no change was made."
+    }
+    Start-CoworkerJournal -Operation 'upgrade' -Fields (New-CoworkerUpgradeJournalFields `
+        -PriorStartMode ([string]$originalStartMode) -PriorDelayedAuto $originalDelayedAuto `
+        -PriorState $priorState -RecoveryDir $recoveryDir -StagedVersion $stagedVersion)
+    Add-CoworkerJournalEntry -Entry 'phase=journal-started'
     $savedPrefDisable = $PSNativeCommandUseErrorActionPreference
     $PSNativeCommandUseErrorActionPreference = $false
     try {
@@ -173,6 +367,7 @@ if ($svcWmi) {
         $PSNativeCommandUseErrorActionPreference = $savedPrefDisable
     }
     if ($disableCode -ne 0) {
+        Complete-CoworkerJournal -Status 'unwound'
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         throw "Could not disable the service before upgrade (sc.exe config exit code $disableCode) — refusing to proceed with restart still configured."
     }
@@ -182,13 +377,17 @@ if ($svcWmi) {
     $svcAfterDisable = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue
     if (-not $svcAfterDisable) {
         if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
+        Complete-CoworkerJournal -Status 'unwound'
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         throw "Service start mode unreadable after disabling — cannot verify the disable took effect; refusing to snapshot."
     }
     if ($svcAfterDisable.StartMode -ne 'Disabled') {
+        if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
+        Complete-CoworkerJournal -Status 'unwound'
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         throw "Service start mode verified as '$($svcAfterDisable.StartMode)' after disabling — refusing to snapshot under a possible queued restart."
     }
+    Add-CoworkerJournalEntry -Entry 'phase=service-disabled'
 }
 try {
     Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction Stop
@@ -200,6 +399,7 @@ catch {
     if ($originalStartMode) {
         Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
     }
+    Complete-CoworkerJournal -Status 'unwound'
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw "Service stop failed: $($_.Exception.Message) — refusing to snapshot a database whose writer may still be running."
 }
@@ -218,27 +418,26 @@ try {
 }
 catch {
     if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
+    Complete-CoworkerJournal -Status 'unwound'
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw "Could not establish service state ($($_.Exception.Message)) — cannot prove the writer stopped; refusing to snapshot a possibly live database."
 }
 if ($svcState -and $svcState.Status -ne 'Stopped') {
     if ($originalStartMode) { Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto }
+    Complete-CoworkerJournal -Status 'unwound'
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw "Service still reports $($svcState.Status) after stop — refusing to snapshot a live database."
 }
+Add-CoworkerJournalEntry -Entry 'phase=writer-stopped'
 
 Write-Step 'Capturing recovery point'
 # The binary is untouched during this whole phase, so the correct recovery for
 # any failure here is a plain restart of the still-current binary — never a
 # rollback. A stopped service must never be the end state of a failed upgrade.
 $dbBackedUp = $false
-$timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$versionsRoot = Join-Path $script:CoworkerAppRoot 'versions'
-$recoveryDir = Join-Path $versionsRoot $timestamp
-if (Test-Path -LiteralPath $recoveryDir) {
-    # Two upgrades inside one second must never overwrite one recovery point.
-    $recoveryDir = Join-Path $versionsRoot ($timestamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
-}
+# Repair protection before every capture: versions may predate the protected
+# DACL or have been altered; recovery points hold DB copies.
+New-CoworkerProtectedDirectory -Path $versionsRoot | Out-Null
 # Capture into a hidden staging directory and publish by rename only after the
 # WHOLE set is captured. A visible partial directory would silently become the
 # newest recovery point — and rollback would accept a snapshot missing its WAL.
@@ -247,7 +446,13 @@ if (Test-Path -LiteralPath $recoveryDir) {
 $stagingDir = Join-Path $versionsRoot ('.capturing-' + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
-    Copy-Item -LiteralPath $targetExe -Destination (Join-Path $stagingDir 'cpa-usage-keeper.exe') -Force -ErrorAction Stop
+    $liveExeSha256 = (Get-FileHash -LiteralPath $targetExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $capturedExePath = Join-Path $stagingDir 'cpa-usage-keeper.exe'
+    Copy-Item -LiteralPath $targetExe -Destination $capturedExePath -Force -ErrorAction Stop
+    $capturedExeSha256 = (Get-FileHash -LiteralPath $capturedExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($capturedExeSha256 -cne $liveExeSha256) {
+        throw "Recovery binary copy SHA256 mismatch: live $liveExeSha256, captured $capturedExeSha256. The recovery point would not be the running binary; refusing to capture."
+    }
     $currentVersion = (& $targetExe --version 2>&1 | Out-String).Trim()
     Write-Utf8NoBom -Path (Join-Path $stagingDir 'version.txt') -Text ($currentVersion + "`n")
 
@@ -321,6 +526,7 @@ try {
 
     # Publish: same-volume rename, so no partial point is ever visible.
     Move-Item -LiteralPath $stagingDir -Destination $recoveryDir -ErrorAction Stop
+    Add-CoworkerJournalEntry -Entry 'phase=recovery-captured'
 }
 catch {
     $captureError = $_.Exception.Message
@@ -344,17 +550,29 @@ catch {
         Write-Host "WARNING: the unchanged service restarted but did not reach readiness: $($_.Exception.Message)" -ForegroundColor Red
     }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    # The unchanged generation is running again and nothing was committed:
+    # close the journal so later operations are not blocked by a resolved state.
+    Complete-CoworkerJournal -Status 'unwound'
     throw
 }
 
 Write-Step 'Swapping binary'
+$stagedExeSha256 = (Get-FileHash -LiteralPath $stagedExe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 try {
-    Copy-Item -LiteralPath $stagedExe.FullName -Destination $targetExe -Force -ErrorAction Stop
+    # Pre-mutation marker: a crash inside the replace is classed as changed.
+    Add-CoworkerJournalEntry -Entry 'phase=binary-replace-started'
+    Invoke-CoworkerAtomicFileReplace -SourcePath $stagedExe.FullName -TargetPath $targetExe -ExpectedSha256 $stagedExeSha256
+    Add-CoworkerJournalEntry -Entry 'phase=binary-swapped'
 }
 catch {
     $copyError = $_.Exception.Message
-    Write-Host "Binary copy failed — restoring previous binary" -ForegroundColor Yellow
-    Copy-Item -LiteralPath (Join-Path $recoveryDir 'cpa-usage-keeper.exe') -Destination $targetExe -Force
+    Write-Host "Binary replace failed — restoring previous binary" -ForegroundColor Yellow
+    try {
+        Restore-CoworkerPreviousBinary -RecoveryExe (Join-Path $recoveryDir 'cpa-usage-keeper.exe') -TargetExe $targetExe -ExpectedSha256 $liveExeSha256
+    }
+    catch {
+        throw "Binary replace failed ($copyError) AND the previous binary could not be restored with a verified hash ($($_.Exception.Message)). The journal stays at binary-replace-started, so recovery restores the recovery point; do not start the service manually."
+    }
     Restore-CoworkerStartModeQuietly -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
     try {
         Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
@@ -371,6 +589,7 @@ catch {
         Write-Host "WARNING: the unchanged service restarted but did not reach readiness: $($_.Exception.Message)" -ForegroundColor Red
     }
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    Complete-CoworkerJournal -Status 'unwound'
     throw
 }
 Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -385,6 +604,7 @@ try {
     # already in place either way.
     Restore-CoworkerStartMode -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
     Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
+    Add-CoworkerJournalEntry -Entry 'phase=service-started'
 }
 catch {
     # Symmetry with the gate-failure path below: a new binary that migrated the
@@ -399,12 +619,15 @@ catch {
     # and so rollback never treats our own disable as a pre-existing refusal.
     if ($dbBackedUp) {
         & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir -RestoreDatabase `
-            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath -InheritedJournal
     }
     else {
         & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir `
-            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath -InheritedJournal
     }
+    # Rollback returns only after /readyz verified the restored generation; a
+    # failed rollback throws and leaves this journal for -RecoverInterrupted.
+    Complete-CoworkerJournal -Status 'rolled-back'
     throw "Upgrade failed to start the service and was rolled back."
 }
 $gatesFailed = $false
@@ -425,16 +648,19 @@ if ($gatesFailed) {
     Write-Host "Post-upgrade gates failed — invoking rollback" -ForegroundColor Yellow
     if ($dbBackedUp) {
         & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir -RestoreDatabase `
-            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath -InheritedJournal
     }
     else {
         & (Join-Path $PSScriptRoot 'Rollback-CoworkerKeeper.ps1') -RecoveryDir $recoveryDir `
-            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath
+            -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath -InheritedJournal
     }
+    Complete-CoworkerJournal -Status 'rolled-back'
     throw "Upgrade failed and was rolled back."
 }
+Add-CoworkerJournalEntry -Entry 'phase=gates-passed'
 
 Write-Step 'Refreshing installed scripts at commit'
+Add-CoworkerJournalEntry -Entry 'phase=commit-started'
 # Only after every gate passes: the refresh is now backed up into the recovery
 # point itself, so a rollback can return the scripts too. Originally-absent
 # scripts are tracked so a rollback can remove what the refresh added rather
@@ -533,8 +759,17 @@ else {
             throw "Upgrade committed the binary and database but the script refresh FAILED and could not be fully reverted — the installed script set is MIXED. Backups and inventories are at $scriptsBackupDir; reconcile before running the keeper. Original refresh error: $($refreshError)"
         }
         Write-Host 'Script refresh failed; previous generation verified restored.' -ForegroundColor Yellow
+        Complete-CoworkerJournal -Status 'unwound'
         throw "Upgrade committed the binary but the script refresh failed and was reverted — the installed script set matches the OLD binary while the NEW binary is in place. Re-run the script refresh manually or reinstall scripts from the deployment folder. Original refresh error: $refreshError"
     }
 }
+Add-CoworkerJournalEntry -Entry 'phase=scripts-refreshed'
+
+# Committed: keep only the newest manifest-valid recovery point and remove
+# stale .capturing-* remnants. Retention failures are warnings — the upgrade
+# itself is already verified and must not be reported as failed.
+$retention = Invoke-CoworkerRecoveryPointRetention -VersionsRoot $versionsRoot -KeepPath $recoveryDir
+# The journal clears LAST, only after the operation is complete and verified.
+Complete-CoworkerJournal -Status 'completed'
 
 Write-Host "Upgrade complete. Recovery point kept at $recoveryDir" -ForegroundColor Green
