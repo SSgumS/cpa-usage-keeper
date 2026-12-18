@@ -154,6 +154,21 @@ jobs:
         shell: msys2 {0}
         run: go test ./cmd/... ./internal/...
 
+      - name: Run coworker PowerShell offline suites
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suites = @(Get-ChildItem -LiteralPath 'deploy/coworker/windows/tests' -Filter 'Test-*.ps1' -File | Sort-Object Name)
+          if ($suites.Count -eq 0) { throw 'No coworker PowerShell suites found under deploy/coworker/windows/tests.' }
+          foreach ($suite in $suites) {
+            Write-Host "::group::$($suite.Name)"
+            pwsh -NoProfile -File $suite.FullName
+            $suiteExitCode = $LASTEXITCODE
+            Write-Host '::endgroup::'
+            if ($suiteExitCode -ne 0) { throw "$($suite.Name) failed with exit code $suiteExitCode." }
+          }
+
   frontend:
     needs: changes
     if: ${{ needs.changes.outputs.frontend == 'true' || needs.changes.outputs.other == 'true' }}

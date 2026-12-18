@@ -525,6 +525,55 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($source -match 'Invoke-CoworkerAclLedgerRevert') 'ledger revert missing'
         Expect ($source -match 'Save-CoworkerAclLedger') 'unresolved ledger entries not persisted'
     }
+    # --- Protected directory: parent resolution, redirects, staging capacity --
+    Check 'parent directory resolves for a nested path' {
+        $nested = Join-Path $tempRoot 'nested/deeper'
+        Expect ((Get-CoworkerParentDirectory -Path $nested) -eq [IO.Path]::GetFullPath((Join-Path $tempRoot 'nested'))) 'parent of nested path wrong'
+    }
+    Check 'parent directory of a drive or filesystem root is empty' {
+        Expect (-not (Get-CoworkerParentDirectory -Path ([IO.Path]::GetPathRoot($tempRoot)))) 'root reported a parent'
+    }
+    Check 'source: no Split-Path combines -LiteralPath with -Parent' {
+        $offenders = @()
+        foreach ($file in (Get-ChildItem -LiteralPath $windowsDir -Filter '*.ps1' -File)) {
+            if ((Get-Content -LiteralPath $file.FullName -Raw) -match 'Split-Path\s+-LiteralPath[^\r\n]*-Parent') { $offenders += $file.Name }
+        }
+        Expect ($offenders.Count -eq 0) "Split-Path -LiteralPath -Parent in: $($offenders -join ', ')"
+    }
+
+    $redirectTarget = Join-Path $tempRoot 'redirect-target'
+    New-Item -ItemType Directory -Path $redirectTarget | Out-Null
+    $redirectLink = Join-Path $tempRoot 'redirect-link'
+    New-Item -ItemType SymbolicLink -Path $redirectLink -Target $redirectTarget | Out-Null
+    Check 'reparse guard accepts ordinary and not-yet-created paths' {
+        Assert-CoworkerNoReparsePointOnPath -Path (Join-Path $redirectTarget 'child/grandchild')
+    }
+    Check 'reparse guard refuses a link anywhere on the path' {
+        $refused = $false
+        try { Assert-CoworkerNoReparsePointOnPath -Path (Join-Path $redirectLink 'versions') } catch { $refused = $true }
+        Expect $refused 'link ancestor accepted'
+    }
+    Check 'protected directory refuses a link ancestor and creates nothing through it' {
+        $refused = $false
+        try { New-CoworkerProtectedDirectory -Path (Join-Path $redirectLink 'versions') | Out-Null } catch { $refused = $true }
+        Expect $refused 'protected directory created through a link'
+        Expect (-not (Test-Path -LiteralPath (Join-Path $redirectTarget 'versions'))) 'directory appeared behind the link'
+    }
+    Check 'staging capacity matches the Go rule ceil(1.25 x (db + wal))' {
+        Expect ((Get-CoworkerRequiredStagingBytes -DatabaseBytes 1000) -eq 1250) '1000 bytes requires 1250'
+        Expect ((Get-CoworkerRequiredStagingBytes -DatabaseBytes 1001) -eq 1252) '1251.25 must round up to 1252'
+        Expect ((Get-CoworkerRequiredStagingBytes -DatabaseBytes 100 -WalBytes 23) -eq 154) 'WAL must be counted, SHM excluded'
+        Expect ((Get-CoworkerRequiredStagingBytes -DatabaseBytes 0) -eq 0) 'empty database must need no space'
+    }
+    Check 'installer preflight sizes staging with the shared capacity rule' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+        $preflightStart = $source.IndexOf('$mainDatabaseBytes =')
+        $preflightEnd = $source.IndexOf('$freeBytes = Get-CoworkerAvailableFreeBytes')
+        Expect ($preflightStart -gt 0 -and $preflightEnd -gt $preflightStart) 'space preflight block not found'
+        $preflight = $source.Substring($preflightStart, $preflightEnd - $preflightStart)
+        Expect ($preflight -match 'Get-CoworkerRequiredStagingBytes') 'preflight does not use the shared rule'
+        Expect ($preflight -notmatch '-shm') 'preflight still counts the SHM sidecar'
+    }
 }
 finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

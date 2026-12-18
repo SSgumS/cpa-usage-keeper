@@ -943,6 +943,771 @@ Check 'all windows scripts parse with pwsh 7' {
     }
 }
 
+# --- Phase 1: journal validation, explicit database consent, held generations, lock ---
+function New-TestJournal {
+    param([hashtable] $Overrides = @{}, [string[]] $Entries = @())
+    $fields = [ordered]@{
+        operation        = 'upgrade'
+        status           = 'in-progress'
+        phase            = 'binary-swapped'
+        prior_start_mode = 'Auto'
+        prior_delayed_auto = 'false'
+        prior_state      = 'Running'
+        recovery_dir     = "$($script:CoworkerAppRoot)\versions\20260101-000000"
+    }
+    foreach ($key in $Overrides.Keys) {
+        if ($null -eq $Overrides[$key]) { $fields.Remove($key) } else { $fields[$key] = $Overrides[$key] }
+    }
+    return [pscustomobject]@{ Operation = 'upgrade'; Fields = $fields; Entries = @($Entries) }
+}
+
+Check 'journal plan: restore_database must be a recorded boolean literal' {
+    Expect-Throw { Get-CoworkerJournalPlan -Journal (New-TestJournal @{ restore_database = 'yes' }) } 'non-boolean restore_database accepted'
+}
+Check 'journal plan: an absent restore_database is reported as undecided' {
+    $plan = Get-CoworkerJournalPlan -Journal (New-TestJournal @{ restore_database = $null })
+    Expect (-not $plan.RestoreDatabaseRecorded) 'absent decision reported as recorded'
+}
+Check 'journal plan: a recorded restore_database is reported as recorded' {
+    $plan = Get-CoworkerJournalPlan -Journal (New-TestJournal @{ restore_database = 'false' })
+    Expect ($plan.RestoreDatabaseRecorded -and -not $plan.RestoreDatabase) 'recorded false not honoured'
+}
+Check 'recovery: a recovery point outside the protected versions folder is refused' {
+    Expect-Throw { Assert-CoworkerRecoveryDirContained -RecoveryDir 'C:\Temp\elsewhere' } 'escaped recovery point accepted'
+    Expect-Throw { Assert-CoworkerRecoveryDirContained -RecoveryDir "$($script:CoworkerAppRoot)\versions-evil\x" } 'sibling prefix accepted'
+    Assert-CoworkerRecoveryDirContained -RecoveryDir "$($script:CoworkerAppRoot)\versions\20260101-000000"
+}
+Check 'recovery DB decision: a snapshot with no recorded decision blocks and is never consent' {
+    $point = Join-Path (New-TempRoot) 'point-undecided'
+    New-Item -ItemType Directory -Path $point | Out-Null
+    Set-Content -LiteralPath (Join-Path $point 'manifest.txt') -Value "app.db.backup`ncomplete"
+    $plan = [pscustomobject]@{ RecoveryDir = $point; RestoreDatabase = $false; RestoreDatabaseRecorded = $false }
+    Expect-Throw { Resolve-CoworkerRecoveryDatabaseDecision -Plan $plan } 'snapshot inferred as consent'
+}
+Check 'recovery DB decision: a recorded false is honoured even with a snapshot present' {
+    $point = Join-Path (New-TempRoot) 'point-declined'
+    New-Item -ItemType Directory -Path $point | Out-Null
+    Set-Content -LiteralPath (Join-Path $point 'manifest.txt') -Value "app.db.backup`ncomplete"
+    $plan = [pscustomobject]@{ RecoveryDir = $point; RestoreDatabase = $false; RestoreDatabaseRecorded = $true }
+    Expect (-not (Resolve-CoworkerRecoveryDatabaseDecision -Plan $plan)) 'declined database restored'
+}
+Check 'recovery DB decision: a recorded true restores the database' {
+    $point = Join-Path (New-TempRoot) 'point-approved'
+    New-Item -ItemType Directory -Path $point | Out-Null
+    Set-Content -LiteralPath (Join-Path $point 'manifest.txt') -Value "app.db.backup`ncomplete"
+    $plan = [pscustomobject]@{ RecoveryDir = $point; RestoreDatabase = $true; RestoreDatabaseRecorded = $true }
+    Expect (Resolve-CoworkerRecoveryDatabaseDecision -Plan $plan) 'approved database not restored'
+}
+Check 'recovery DB decision: a binary-only point needs no database action without a decision' {
+    $point = Join-Path (New-TempRoot) 'point-binary-only'
+    New-Item -ItemType Directory -Path $point | Out-Null
+    Set-Content -LiteralPath (Join-Path $point 'manifest.txt') -Value "cpa-usage-keeper.exe`ncomplete"
+    $plan = [pscustomobject]@{ RecoveryDir = $point; RestoreDatabase = $false; RestoreDatabaseRecorded = $false }
+    Expect (-not (Resolve-CoworkerRecoveryDatabaseDecision -Plan $plan)) 'binary-only point restored a database'
+}
+Check 'upgrade: a held mixed generation recovers through the changed lane' {
+    Expect ((Get-CoworkerRecoveryStage -Operation 'upgrade' -Phase 'scripts-refresh-failed') -eq 'changed') 'held generation not in changed lane'
+}
+Check 'upgrade: a failed script refresh keeps the journal and holds the service stopped' {
+    $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -Raw
+    $start = $source.IndexOf('    if ($refreshFailed) {')
+    $end = $source.IndexOf("Add-CoworkerJournalEntry -Entry 'phase=scripts-refreshed'")
+    Expect ($start -gt 0 -and $end -gt $start) 'refresh block not found'
+    $block = $source.Substring($start, $end - $start)
+    Expect ($block -notmatch 'Complete-CoworkerJournal') 'refresh failure closes the journal'
+    Expect ($block -match "phase=scripts-refresh-failed") 'hold marker missing'
+    Expect ($block -match 'Invoke-CoworkerRecoveryHold') 'refresh failure does not use the verified hold'
+}
+Check 'upgrade: the database decision is recorded after the recovery point is published' {
+    $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -Raw
+    $captured = $source.IndexOf("Add-CoworkerJournalEntry -Entry 'phase=recovery-captured'")
+    $decision = $source.IndexOf('restore_database = $dbBackedUp')
+    Expect ($captured -gt 0 -and $decision -gt $captured) 'decision missing or misplaced'
+}
+Check 'rollback: a verified reversion is recorded as terminal before it reports failure' {
+    $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Rollback-CoworkerKeeper.ps1') -Raw
+    $recordAt = $source.IndexOf("Complete-CoworkerJournal -Status 'reverted'")
+    $failureAt = $source.IndexOf('(verified ready): $activationError')
+    Expect ($recordAt -gt 0 -and $recordAt -lt $failureAt) 'terminal record missing or after the failure throw'
+}
+Check 'terminal cleanup accepts a reverted journal without replay' {
+    $ops = @{
+        GetPresence     = { 'Present' }
+        GetServiceState = { [pscustomobject]@{ StartMode = 'Auto'; State = 'Running' } }
+    }
+    $journal = [pscustomobject]@{ Fields = [ordered]@{ operation = 'rollback'; status = 'reverted' } }
+    Expect ((Invoke-CoworkerTerminalJournalCleanup -Journal $journal -Ops $ops) -eq 'cleared') 'reverted journal not treated as terminal'
+}
+Check 'operation lock: nested acquisition shares one ownership and releases at the outer exit' {
+    $name = 'Global\CPA-lock-test-' + [guid]::NewGuid().ToString('N')
+    try {
+        Enter-CoworkerOperationLock -Name $name
+        Enter-CoworkerOperationLock -Name $name
+        Expect ($global:CoworkerOperationLock.Depth -eq 2) 'nested acquisition did not share ownership'
+        Exit-CoworkerOperationLock
+        Expect ($null -ne $global:CoworkerOperationLock) 'inner exit released the outer lock'
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
+    Expect ($null -eq $global:CoworkerOperationLock) 'lock still held after the outer exit'
+}
+Check 'operation lock: a lock held by another process fails fast without a second owner' {
+    $name = 'Global\CPA-lock-held-' + [guid]::NewGuid().ToString('N')
+    $ready = Join-Path (New-TempRoot) 'lock-ready.txt'
+    $holderCommand = "`$m = [System.Threading.Mutex]::new(`$false, '$name'); `$null = `$m.WaitOne(); Set-Content -LiteralPath '$ready' -Value 1; Start-Sleep -Seconds 60"
+    $holder = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-Command', $holderCommand) -PassThru
+    try {
+        $deadline = (Get-Date).AddSeconds(30)
+        while (-not (Test-Path -LiteralPath $ready) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        Expect (Test-Path -LiteralPath $ready) 'holder process never acquired the lock'
+        Expect-Throw { Enter-CoworkerOperationLock -Name $name } 'second owner entered a held lock'
+        Expect ($null -eq $global:CoworkerOperationLock) 'failed acquisition left ownership behind'
+    }
+    finally {
+        Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+        Exit-CoworkerOperationLock
+    }
+}
+Check 'every mutating script takes the machine-wide lock after its administrator check' {
+    foreach ($scriptName in 'Install-CoworkerKeeper.ps1', 'Upgrade-CoworkerKeeper.ps1', 'Rollback-CoworkerKeeper.ps1', 'Uninstall-CoworkerKeeper.ps1', 'Register-CoworkerKeeperService.ps1') {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir $scriptName) -Raw
+        $adminAt = $source.IndexOf('Assert-Administrator')
+        $lockAt = $source.IndexOf('Enter-CoworkerOperationLock')
+        Expect ($adminAt -gt 0 -and $lockAt -gt $adminAt) "$scriptName does not lock after its administrator check"
+    }
+}
+
+# --- Phase 1 completion: lock balance and ACL, journal appends, hold, budget ---
+function Invoke-WithTempAppRoot {
+    param([Parameter(Mandatory)] [scriptblock] $Body)
+    $savedRoot = $script:CoworkerAppRoot
+    $root = New-TempRoot
+    $script:CoworkerAppRoot = $root
+    try { & $Body $root }
+    finally { $script:CoworkerAppRoot = $savedRoot }
+}
+
+Check 'lock ACL: only Allow rules for Administrators and SYSTEM are accepted' {
+    $admin = [pscustomobject]@{ Sid = 'S-1-5-32-544'; Type = 'Allow' }
+    $system = [pscustomobject]@{ Sid = 'S-1-5-18'; Type = 'Allow' }
+    Expect (Test-CoworkerOperationLockAclShape -Rules @($admin, $system)).Ok 'admin+system rejected'
+    Expect (-not (Test-CoworkerOperationLockAclShape -Rules @($system)).Ok) 'lock without Administrators accepted'
+    Expect (-not (Test-CoworkerOperationLockAclShape -Rules @($admin, [pscustomobject]@{ Sid = 'S-1-1-0'; Type = 'Allow' })).Ok) 'Everyone accepted'
+    Expect (-not (Test-CoworkerOperationLockAclShape -Rules @($admin, [pscustomobject]@{ Sid = 'S-1-5-18'; Type = 'Deny' })).Ok) 'Deny rule accepted'
+}
+
+# A child script with the production shape (Enter, try, finally Exit), run in this
+# process. Mode selects a synthetic throw, an early return, or an explicit exit code.
+$lockChild = Join-Path (New-TempRoot) 'lock-child.ps1'
+$commonPath = Join-Path $windowsDir 'CoworkerKeeper.Common.ps1'
+Set-Content -LiteralPath $lockChild -Value @"
+param([string] `$Name, [string] `$Mode = 'complete')
+. '$commonPath'
+Enter-CoworkerOperationLock -Name `$Name
+try {
+    if (`$Mode -eq 'throw') { throw 'child failed while holding the lock' }
+    if (`$Mode -eq 'return') { return 'early' }
+    if (`$Mode -eq 'exit') { exit 3 }
+    'complete'
+}
+finally {
+    Exit-CoworkerOperationLock
+}
+"@
+
+Check 'lock balance: a throwing child propagates the error and releases only its own depth' {
+    $name = 'Global\CPA-lock-balance-' + [guid]::NewGuid().ToString('N')
+    try {
+        Enter-CoworkerOperationLock -Name $name
+        $failed = $false
+        try { & $lockChild -Name $name -Mode 'throw' | Out-Null } catch { $failed = $true }
+        Expect $failed 'child error was swallowed'
+        Expect ($global:CoworkerOperationLock.Depth -eq 1) "child left depth at $($global:CoworkerOperationLock.Depth)"
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
+    Expect ($null -eq $global:CoworkerOperationLock) 'lock still held after the outer exit'
+}
+Check 'lock balance: an early return releases the child depth and yields its value' {
+    $name = 'Global\CPA-lock-return-' + [guid]::NewGuid().ToString('N')
+    try {
+        Enter-CoworkerOperationLock -Name $name
+        $value = & $lockChild -Name $name -Mode 'return'
+        Expect ($value -eq 'early') "early return value lost: '$value'"
+        Expect ($global:CoworkerOperationLock.Depth -eq 1) "early return left depth at $($global:CoworkerOperationLock.Depth)"
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
+    Expect ($null -eq $global:CoworkerOperationLock) 'lock still held after the outer exit'
+}
+Check 'lock balance: an explicit exit code reaches the caller and still releases' {
+    $name = 'Global\CPA-lock-exit-' + [guid]::NewGuid().ToString('N')
+    try {
+        Enter-CoworkerOperationLock -Name $name
+        & $lockChild -Name $name -Mode 'exit' | Out-Null
+        Expect ($LASTEXITCODE -eq 3) "exit code lost: $LASTEXITCODE"
+        Expect ($global:CoworkerOperationLock.Depth -eq 1) "exit left depth at $($global:CoworkerOperationLock.Depth)"
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
+    Expect ($null -eq $global:CoworkerOperationLock) 'lock still held after the outer exit'
+}
+Check 'lock balance: a completed child leaves the outer ownership intact, then releases' {
+    $name = 'Global\CPA-lock-complete-' + [guid]::NewGuid().ToString('N')
+    try {
+        Enter-CoworkerOperationLock -Name $name
+        & $lockChild -Name $name | Out-Null
+        Expect ($global:CoworkerOperationLock.Depth -eq 1) 'completed child changed outer depth'
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
+    Expect ($null -eq $global:CoworkerOperationLock) 'lock still held after the outer exit'
+}
+Check 'lock: a second name in the same process is refused, not stacked' {
+    $name = 'Global\CPA-lock-name-' + [guid]::NewGuid().ToString('N')
+    try {
+        Enter-CoworkerOperationLock -Name $name
+        Expect-Throw { Enter-CoworkerOperationLock -Name ($name + '-other') } 'second lock name accepted'
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
+}
+Check 'lock: every mutating script acquires, then guards the body with try/finally release (AST)' {
+    $mutating = 'Install-CoworkerKeeper.ps1', 'Upgrade-CoworkerKeeper.ps1', 'Rollback-CoworkerKeeper.ps1',
+        'Uninstall-CoworkerKeeper.ps1', 'Register-CoworkerKeeperService.ps1', 'Update-CreditManagerDll.ps1'
+    $isCommand = { param($n, $name) ($n -is [System.Management.Automation.Language.CommandAst]) -and $n.GetCommandName() -ceq $name }
+    foreach ($scriptName in $mutating) {
+        $path = Join-Path $windowsDir $scriptName
+        $tokens = $null; $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+        Expect (-not $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.TrapStatementAst] }, $true)) "$scriptName still uses trap"
+        $enters = @($ast.FindAll({ param($n) & $isCommand $n 'Enter-CoworkerOperationLock' }, $true))
+        Expect ($enters.Count -gt 0) "$scriptName never acquires the lock"
+        $guardedReleases = 0
+        foreach ($enter in $enters) {
+            $pipeline = $enter.Parent
+            $statements = @($pipeline.Parent.Statements)
+            $index = [array]::IndexOf($statements, $pipeline)
+            $next = if ($index -ge 0 -and $index + 1 -lt $statements.Count) { $statements[$index + 1] } else { $null }
+            Expect ($next -is [System.Management.Automation.Language.TryStatementAst]) "$scriptName acquires the lock without an immediately following try"
+            $releases = @($next.Finally.FindAll({ param($n) & $isCommand $n 'Exit-CoworkerOperationLock' }, $true))
+            Expect ($releases.Count -eq 1) "$scriptName try does not release the lock in its finally"
+            $guardedReleases++
+        }
+        $allReleases = @($ast.FindAll({ param($n) & $isCommand $n 'Exit-CoworkerOperationLock' }, $true))
+        Expect ($allReleases.Count -eq $guardedReleases) "$scriptName releases the lock outside its finally (double release risk)"
+    }
+}
+
+Check 'journal append: a missing journal is an error, not a silent drop' {
+    Invoke-WithTempAppRoot {
+        Expect-Throw { Add-CoworkerJournalEntry -Entry 'phase=binary-swapped' } 'entry dropped without a journal'
+    }
+}
+Check 'journal append: valid entries land, duplicates and closed journals are refused' {
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade' -Fields ([ordered]@{ prior_start_mode = 'Auto' })
+        Add-CoworkerJournalEntry -Entry 'phase=journal-started'
+        Expect-Throw { Add-CoworkerJournalEntry -Entry 'phase=journal-started' } 'duplicate phase accepted'
+        Expect-Throw { Add-CoworkerJournalEntry -Entry 'status=completed' } 'hand-written status accepted'
+        Expect-Throw { Add-CoworkerJournalEntry -Entry 'bad key=value' } 'malformed key accepted'
+        $journal = Get-CoworkerJournal
+        Expect (@($journal.Entries) -contains 'phase=journal-started') 'valid entry not written'
+        Complete-CoworkerJournal -Status 'completed'
+        Expect-Throw { Add-CoworkerJournalEntry -Entry 'phase=late-write' } 'write accepted after the journal was closed'
+    }
+}
+Check 'journal append: a journal already closed by hand refuses further writes' {
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'rollback'
+        Add-Content -LiteralPath (Get-CoworkerJournalPath) -Value 'status=unwound'
+        Expect-Throw { Add-CoworkerJournalEntry -Entry 'phase=rollback-started' } 'append accepted after terminal status'
+    }
+}
+
+Check 'recovery hold: a verified hold disables startup before stopping and records the outcome' {
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        $log = [System.Collections.Generic.List[string]]::new()
+        $ops = @{
+            SetStartMode    = { param($mode) $log.Add("mode:$mode") }.GetNewClosure()
+            StopService     = { $log.Add('stop') }.GetNewClosure()
+            GetServiceState = { [pscustomobject]@{ State = 'Stopped'; StartMode = 'Disabled' } }
+        }
+        Expect ((Invoke-CoworkerRecoveryHold -Ops $ops) -ceq 'held') 'verified hold not reported as held'
+        Expect (($log -join ',') -ceq 'mode:disabled,stop') "disable must precede stop: $($log -join ',')"
+        Expect ((Get-CoworkerJournal).Entries -contains 'hold=verified-disabled-stopped') 'verified hold not recorded'
+    }
+}
+Check 'recovery hold: a service still reading Running is reported unverified, never held' {
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'rollback'
+        $ops = @{
+            SetStartMode    = { param($mode) }
+            StopService     = { }
+            GetServiceState = { [pscustomobject]@{ State = 'Running'; StartMode = 'Auto' } }
+        }
+        Expect ((Invoke-CoworkerRecoveryHold -Ops $ops) -ceq 'hold-failed') 'running service reported as held'
+        Expect ((Get-CoworkerJournal).Entries -contains 'hold=unverified') 'unverified hold not recorded'
+    }
+}
+Check 'recovery hold: a failed disable still attempts the stop and reports unverified' {
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        $log = [System.Collections.Generic.List[string]]::new()
+        $ops = @{
+            SetStartMode    = { throw 'sc refused' }
+            StopService     = { $log.Add('stop') }.GetNewClosure()
+            GetServiceState = { [pscustomobject]@{ State = 'Stopped'; StartMode = 'Auto' } }
+        }
+        Expect ((Invoke-CoworkerRecoveryHold -Ops $ops) -ceq 'hold-failed') 'failed disable reported as held'
+        Expect ($log.Contains('stop')) 'stop skipped after a failed disable'
+    }
+}
+Check 'recovery hold: a closed or absent journal needs no hold and touches nothing' {
+    Invoke-WithTempAppRoot {
+        $touched = [System.Collections.Generic.List[string]]::new()
+        $ops = @{
+            SetStartMode    = { param($mode) $touched.Add('mode') }.GetNewClosure()
+            StopService     = { $touched.Add('stop') }.GetNewClosure()
+            GetServiceState = { $touched.Add('state'); [pscustomobject]@{ State = 'Stopped'; StartMode = 'Disabled' } }.GetNewClosure()
+        }
+        Expect ((Invoke-CoworkerRecoveryHold -Ops $ops) -ceq 'not-required') 'absent journal held'
+        Start-CoworkerJournal -Operation 'upgrade'
+        Complete-CoworkerJournal -Status 'completed'
+        Expect ((Invoke-CoworkerRecoveryHold -Ops $ops) -ceq 'not-required') 'closed journal held'
+        Expect ($touched.Count -eq 0) "service touched: $($touched -join ',')"
+    }
+}
+
+# --- Resume attempts, tamper refusal, compensation, availability, paths ---
+$rollbackMarkers = @(
+    'rollback-started', 'rollback-service-disabled', 'rollback-writer-stopped',
+    'rollback-binary-replace-started', 'rollback-binary-restored',
+    'rollback-scripts-restore-started', 'rollback-scripts-restored',
+    'rollback-database-restore-started', 'rollback-database-restored',
+    'rollback-compensation-started', 'rollback-compensation-verified', 'rollback-compensation-ready'
+)
+Check 'resume attempts: a rollback interrupted at every marker can be retried repeatedly' {
+    Invoke-WithTempAppRoot {
+        for ($k = 0; $k -lt $rollbackMarkers.Count; $k++) {
+            Start-CoworkerJournal -Operation 'rollback' -Fields (New-CoworkerRollbackJournalFields `
+                -PriorStartMode 'Auto' -PriorDelayedAuto $false -PriorState 'Running' `
+                -RecoveryDir "$($script:CoworkerAppRoot)\versions\20260101-000000" -RestoreDatabase $false)
+            foreach ($marker in $rollbackMarkers[0..$k]) { Add-CoworkerJournalEntry -Entry "phase=$marker" }
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $journal = Get-CoworkerJournal
+                Add-CoworkerJournalEntry -Entry ('resume-attempt=' + (Get-CoworkerNextResumeAttempt -Entries $journal.Entries))
+                foreach ($marker in $rollbackMarkers[0..$k]) { Add-CoworkerJournalEntry -Entry "phase=$marker" }
+            }
+            $final = Get-CoworkerJournal
+            Expect ($final.Entries -contains 'resume-attempt=3') "attempt 3 missing at marker $k"
+            Expect ((Get-CoworkerRecoveryStage -Operation 'rollback' -Phase $rollbackMarkers[$k]) -cne 'unknown') "marker $($rollbackMarkers[$k]) not recognised"
+            Complete-CoworkerJournal -Status 'recovered'
+        }
+    }
+}
+Check 'resume attempts: tampered histories are refused on read, not interpreted' {
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        Add-Content -LiteralPath (Get-CoworkerJournalPath) -Value 'resume-attempt=2'
+        Expect-Throw { Get-CoworkerJournal } 'skipped resume attempt accepted'
+    }
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        Add-Content -LiteralPath (Get-CoworkerJournalPath) -Value @('phase=journal-started', 'phase=journal-started')
+        Expect-Throw { Get-CoworkerJournal } 'duplicate phase in one attempt accepted'
+    }
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        Add-Content -LiteralPath (Get-CoworkerJournalPath) -Value @('status=completed', 'phase=late-write')
+        Expect-Throw { Get-CoworkerJournal } 'record after terminal status accepted'
+    }
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        Add-Content -LiteralPath (Get-CoworkerJournalPath) -Value 'phase=Bad Phase'
+        Expect-Throw { Get-CoworkerJournal } 'malformed phase accepted'
+    }
+    Invoke-WithTempAppRoot {
+        Start-CoworkerJournal -Operation 'upgrade'
+        Add-Content -LiteralPath (Get-CoworkerJournalPath) -Value 'resume-attempt=1'
+        Add-CoworkerJournalEntry -Entry 'phase=journal-started'
+        Expect ((Get-CoworkerJournal).Entries -contains 'phase=journal-started') 'valid resumed entry lost'
+    }
+}
+# Compensation fixture: real files, a real journal and real archive copies. Only the
+# service is faked; every file operation runs for real against the temp roots.
+function Invoke-WithCompensationFixture {
+    param([Parameter(Mandatory)] [scriptblock] $Body)
+    $savedApp = $script:CoworkerAppRoot
+    $savedConfig = $script:CoworkerConfigRoot
+    $root = New-TempRoot
+    $app = Join-Path $root 'app'
+    $config = Join-Path $root 'config'
+    $archiveDir = Join-Path $app 'pre-rollback-data\20260101-000000-aaaaaa'
+    foreach ($dir in @($app, $config, $archiveDir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $script:CoworkerAppRoot = $app
+    $script:CoworkerConfigRoot = $config
+    try {
+        $fx = [pscustomobject]@{
+            App        = $app
+            Config     = $config
+            Exe        = Join-Path $app 'cpa-usage-keeper.exe'
+            ExeArchive = Join-Path $app 'cpa-usage-keeper.exe.rollback-archive-20260101-000000-aaaaaa'
+            Db         = Join-Path $config 'app.db'
+            DbArchive  = Join-Path $archiveDir 'app.db'
+            DbWal      = Join-Path $config 'app.db-wal'
+        }
+        Set-Content -LiteralPath $fx.ExeArchive -Value 'pre-rollback-binary' -NoNewline
+        Set-Content -LiteralPath $fx.Exe -Value 'failed-binary' -NoNewline
+        Set-Content -LiteralPath $fx.DbArchive -Value 'pre-rollback-db' -NoNewline
+        Set-Content -LiteralPath $fx.Db -Value 'newer-db' -NoNewline
+        & $Body $fx
+    }
+    finally {
+        $script:CoworkerAppRoot = $savedApp
+        $script:CoworkerConfigRoot = $savedConfig
+    }
+}
+# Writes a journal the way the revert does: inventory first, then the phase markers in order.
+function Start-CompensationJournal {
+    param([Parameter(Mandatory)] $Fx, [Parameter(Mandatory)] [string[]] $Phases)
+    Start-CoworkerJournal -Operation 'rollback' -Fields (New-CoworkerRollbackJournalFields `
+        -PriorStartMode 'Auto' -PriorDelayedAuto $false -PriorState 'Running' `
+        -RecoveryDir (Join-Path $Fx.App 'versions\20260101-000000') -RestoreDatabase $true)
+    $targets = @(
+        [pscustomobject]@{ Kind = 'bin'; Live = $Fx.Exe; Archive = $Fx.ExeArchive }
+        [pscustomobject]@{ Kind = 'db'; Live = $Fx.Db; Archive = $Fx.DbArchive }
+    )
+    $absent = @([pscustomobject]@{ Kind = 'db'; Live = $Fx.DbWal })
+    foreach ($line in (New-CoworkerCompensationInventoryLines -Targets $targets -Absent $absent)) {
+        Add-CoworkerJournalEntry -Entry $line
+    }
+    foreach ($phase in $Phases) { Add-CoworkerJournalEntry -Entry "phase=$phase" }
+}
+# Production-shaped recovery ops: real hashing, copying and removal; a fake service.
+function New-CompensationOps {
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [System.Collections.Generic.List[string]] $Log, [string] $State = 'Stopped', [string] $StartMode = 'Disabled')
+    $service = @{ State = $State; StartMode = $StartMode }
+    return @{
+        GetPresence     = { 'Present' }.GetNewClosure()
+        GetServiceState = { [pscustomobject]@{ State = $service.State; StartMode = $service.StartMode } }.GetNewClosure()
+        SetStartMode    = { param([string] $ScMode) $Log.Add("mode:$ScMode"); $service.StartMode = 'Auto' }.GetNewClosure()
+        StartService    = { $Log.Add('start'); $service.State = 'Running' }.GetNewClosure()
+        WaitReady       = { $Log.Add('ready') }.GetNewClosure()
+        GetFileSha256   = { param([string] $Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        CopyFile        = { param([string] $Source, [string] $Destination) $Log.Add("copy:$(Split-Path -Leaf $Destination)"); Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop }.GetNewClosure()
+        RemoveFile      = { param([string] $Path) $Log.Add("remove:$(Split-Path -Leaf $Path)"); Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }.GetNewClosure()
+        PathExists      = { param([string] $Path) Test-Path -LiteralPath $Path -PathType Leaf }
+        AppendJournal   = { param([string] $Entry) $Log.Add($Entry); Add-CoworkerJournalEntry -Entry $Entry }.GetNewClosure()
+    }
+}
+Check 'compensation: markers route to their lanes and the inventory is parsed from the journal' {
+    Expect ((Get-CoworkerRecoveryStage -Operation 'rollback' -Phase 'rollback-compensation-started') -ceq 'compensate') 'started lane wrong'
+    Expect ((Get-CoworkerRecoveryStage -Operation 'rollback' -Phase 'rollback-compensation-verified') -ceq 'compensate') 'verified lane wrong'
+    Expect ((Get-CoworkerRecoveryStage -Operation 'rollback' -Phase 'rollback-compensation-ready') -ceq 'compensated') 'ready lane wrong'
+    Expect ((Get-CoworkerRecoveryStage -Operation 'rollback' -Phase 'rollback-compensation-intent') -ceq 'unknown') 'retired intent marker still routed'
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started')
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect (@($plan.CompensationTargets).Count -eq 2) 'targets not parsed'
+        Expect (@($plan.CompensationAbsent).Count -eq 1) 'absent member not parsed'
+        Expect ($plan.CompensationTargets[0].Sha256 -cmatch '^[0-9a-f]{64}$') 'archive hash not parsed'
+        Expect (-not $plan.HoldRecorded) 'hold reported without a hold entry'
+    }
+    Invoke-WithCompensationFixture {
+        param($fx)
+        $hash = 'a' * 64
+        $good = "compensation_target=bin|$($fx.Exe)|$($fx.ExeArchive)|$hash"
+        Expect-Throw { Get-CoworkerJournalPlan -Journal (New-TestJournal @{ operation = 'rollback' } -Entries @("compensation_target=weird|$($fx.Exe)|$($fx.ExeArchive)|$hash")) } 'unknown kind accepted'
+        Expect-Throw { Get-CoworkerJournalPlan -Journal (New-TestJournal @{ operation = 'rollback' } -Entries @("compensation_target=bin|$($fx.Exe)|$($fx.ExeArchive)|not-a-hash")) } 'malformed hash accepted'
+        Expect-Throw { Get-CoworkerJournalPlan -Journal (New-TestJournal @{ operation = 'rollback' } -Entries @("compensation_target=bin|$env:SystemRoot\evil.exe|$($fx.ExeArchive)|$hash")) } 'target outside the roots accepted'
+        Expect-Throw { Get-CoworkerJournalPlan -Journal (New-TestJournal @{ operation = 'rollback' } -Entries @("compensation_target=bin|$($fx.Exe)|$env:SystemRoot\evil.exe|$hash")) } 'archive outside the app root accepted'
+        Expect-Throw { Get-CoworkerJournalPlan -Journal (New-TestJournal @{ operation = 'rollback' } -Entries @("compensation_absent=db|$($fx.DbWal)|extra")) } 'malformed absence accepted'
+        Expect ((Get-CoworkerJournalPlan -Journal (New-TestJournal @{ operation = 'rollback' } -Entries @($good))).CompensationTargets.Count -eq 1) 'valid record rejected'
+    }
+}
+Check 'compensation: a started revert refuses to copy while the writer is not proven stopped' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started')
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect-Throw { Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log -State 'Running') } 'copy accepted under a running writer'
+        Expect ((Get-Content -LiteralPath $fx.Db -Raw) -ceq 'newer-db') 'database touched while the writer ran'
+        Expect ($log.Count -eq 0) "effects while the writer ran: $($log -join ',')"
+    }
+}
+Check 'compensation: a tampered archive is refused before any copy' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started')
+        Set-Content -LiteralPath $fx.DbArchive -Value 'tampered' -NoNewline
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect-Throw { Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log) } 'tampered archive restored'
+        Expect ((Get-Content -LiteralPath $fx.Db -Raw) -ceq 'newer-db') 'database replaced from a tampered archive'
+        Expect ($log.Count -eq 0) "effects on a tampered archive: $($log -join ',')"
+    }
+}
+Check 'compensation: an interrupted started revert resumes and restores every target' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started')
+        # Crash after the binary copy and before the database copy.
+        Copy-Item -LiteralPath $fx.ExeArchive -Destination $fx.Exe -Force
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect ((Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log)) -ceq 'compensated') 'resumed started revert not completed'
+        Expect ((Get-Content -LiteralPath $fx.Exe -Raw) -ceq 'pre-rollback-binary') 'binary not restored on resume'
+        Expect ((Get-Content -LiteralPath $fx.Db -Raw) -ceq 'pre-rollback-db') 'database not restored on resume'
+        Expect (-not (Test-Path -LiteralPath $fx.DbWal)) 'absent WAL survived the resume'
+        $verifiedAt = $log.IndexOf('phase=rollback-compensation-verified')
+        $startAt = $log.IndexOf('start')
+        Expect ($verifiedAt -gt 0 -and $startAt -gt $verifiedAt) "service started before the verified marker: $($log -join ',')"
+    }
+}
+Check 'compensation: a verified revert never copies the database again after the service could run' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started', 'rollback-compensation-verified')
+        Copy-Item -LiteralPath $fx.ExeArchive -Destination $fx.Exe -Force
+        Copy-Item -LiteralPath $fx.DbArchive -Destination $fx.Db -Force
+        # The service started after the verified marker and wrote its own database.
+        Set-Content -LiteralPath $fx.Db -Value 'service-written' -NoNewline
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect ((Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log -State 'Running')) -ceq 'compensated') 'verified revert not completed'
+        Expect ((Get-Content -LiteralPath $fx.Db -Raw) -ceq 'service-written') 'database overwritten after the service ran'
+        Expect (-not ($log -match '^copy:|^remove:')) "copy after reactivation: $($log -join ',')"
+        Expect (-not $log.Contains('start')) 'running service started again'
+    }
+}
+Check 'compensation: a verified revert refuses when a restored binary no longer matches' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started', 'rollback-compensation-verified')
+        Copy-Item -LiteralPath $fx.ExeArchive -Destination $fx.Exe -Force
+        Set-Content -LiteralPath $fx.Exe -Value 'swapped-binary' -NoNewline
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect-Throw { Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log) } 'mismatched binary accepted'
+        Expect (-not $log.Contains('start')) 'service started on a mismatched binary'
+    }
+}
+Check 'compensation: a ready revert only re-verifies and keeps the service running' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started', 'rollback-compensation-verified', 'rollback-compensation-ready')
+        Copy-Item -LiteralPath $fx.ExeArchive -Destination $fx.Exe -Force
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect ((Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log -State 'Running' -StartMode 'Auto')) -ceq 'compensated') 'ready revert not completed'
+        Expect (-not ($log -match '^copy:|^remove:|^start$')) "ready revert changed state: $($log -join ',')"
+        Expect ((@((Get-CoworkerJournal).Entries | Where-Object { $_ -ceq 'phase=rollback-compensation-ready' })).Count -eq 1) 'ready marker repeated'
+    }
+}
+Check 'compensation: a hold recorded before a started revert restores the prior start mode before the start' {
+    Invoke-WithCompensationFixture {
+        param($fx)
+        Start-CompensationJournal -Fx $fx -Phases @('rollback-compensation-started')
+        Add-CoworkerJournalEntry -Entry 'hold=verified-disabled-stopped'
+        $log = [System.Collections.Generic.List[string]]::new()
+        $plan = Get-CoworkerJournalPlan -Journal (Get-CoworkerJournal)
+        Expect $plan.HoldRecorded 'hold not recognised'
+        Expect ((Invoke-CoworkerCompensationRecovery -Plan $plan -Ops (New-CompensationOps -Log $log)) -ceq 'compensated') 'held revert not completed'
+        $modeAt = @($log | Where-Object { $_ -like 'mode:*' })
+        Expect ($modeAt.Count -eq 1) "prior mode not restored once: $($log -join ',')"
+        Expect ($log.IndexOf($modeAt[0]) -lt $log.IndexOf('start')) "mode restored after the start: $($log -join ',')"
+    }
+}
+Check 'finalization: a recorded hold restores the prior start mode before readiness' {
+    Invoke-WithTempAppRoot {
+        $log = [System.Collections.Generic.List[string]]::new()
+        $recoveryDir = Join-Path $script:CoworkerAppRoot 'versions\20260101-000000'
+        New-Item -ItemType Directory -Force -Path $recoveryDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $recoveryDir 'version.txt') -Value 'v9.9.9' -NoNewline
+        $service = @{ State = 'Stopped'; StartMode = 'Disabled' }
+        $ops = @{
+            GetPresence         = { 'Present' }.GetNewClosure()
+            GetServiceState     = { [pscustomobject]@{ State = $service.State; StartMode = $service.StartMode } }.GetNewClosure()
+            SetStartMode        = { param([string] $ScMode) $log.Add("mode:$ScMode"); $service.StartMode = 'Auto' }.GetNewClosure()
+            StartService        = { $log.Add('start'); $service.State = 'Running' }.GetNewClosure()
+            WaitReady           = { $log.Add('ready') }.GetNewClosure()
+            GetInstalledVersion = { 'v9.9.9' }
+        }
+        $plan = [pscustomobject]@{
+            Operation = 'rollback'; Phase = 'rollback-readyz-passed'; RecoveryDir = $recoveryDir
+            PriorStartMode = 'Auto'; PriorDelayedAuto = $false; StagedVersion = ''; HoldRecorded = $true
+        }
+        Expect ((Invoke-CoworkerFinalization -Plan $plan -Ops $ops) -ceq 'finalized') 'held finalization not completed'
+        Expect ($log.Count -eq 3 -and $log[0] -like 'mode:*' -and $log[1] -ceq 'start' -and $log[2] -ceq 'ready') "unexpected effects: $($log -join ',')"
+        $log.Clear()
+        $service.StartMode = 'Disabled'
+        $plan.HoldRecorded = $false
+        Expect-Throw { Invoke-CoworkerFinalization -Plan $plan -Ops $ops } 'disabled service finalized without a recorded hold'
+        Expect ($log.Count -eq 0) "effects without a recorded hold: $($log -join ',')"
+    }
+}
+Check 'recovery: a journal that recorded a Stopped service completes offline without starting it' {
+    $log = [System.Collections.Generic.List[string]]::new()
+    $ops = @{
+        SetStartMode    = { param([string] $ScMode) $log.Add("mode:$ScMode") }.GetNewClosure()
+        StartService    = { $log.Add('start') }.GetNewClosure()
+        CompleteJournal = { param([string] $Status) $log.Add("complete:$Status") }.GetNewClosure()
+    }
+    $plan = [pscustomobject]@{ PriorStartMode = 'Auto'; PriorDelayedAuto = $false; PriorState = 'Stopped' }
+    Expect ((Invoke-CoworkerStoppedRecoveryCompletion -Plan $plan -Ops $ops) -ceq 'verification pending') 'verification not left pending'
+    Expect ($log.Count -eq 2 -and $log[0] -like 'mode:*' -and $log[1] -ceq 'complete:recovered') "unexpected effects: $($log -join ',')"
+    Expect (-not $log.Contains('start')) 'stopped recovery started the service'
+}
+Check 'payload guard: a file link at a payload destination is refused, including a dangling link' {
+    $root = New-TempRoot
+    $app = Join-Path $root 'app'
+    New-Item -ItemType Directory -Force -Path $app | Out-Null
+    $outside = Join-Path $root 'outside.exe'
+    Set-Content -LiteralPath $outside -Value 'x' -NoNewline
+    $linkedWinsw = Join-Path $app 'winsw.exe'
+    New-Item -ItemType SymbolicLink -Path $linkedWinsw -Target $outside | Out-Null
+    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -AppRoot $app -Targets @($linkedWinsw) } 'linked payload accepted'
+    $dangling = Join-Path $app 'cpa-usage-keeper.exe'
+    New-Item -ItemType SymbolicLink -Path $dangling -Target (Join-Path $root 'missing.exe') | Out-Null
+    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -AppRoot $app -Targets @($dangling) } 'dangling payload link accepted'
+}
+Check 'payload guard: regular payload files and absent destinations pass' {
+    $app = New-TempRoot
+    $existing = Join-Path $app 'winsw.xml'
+    Set-Content -LiteralPath $existing -Value '<service/>' -NoNewline
+    Assert-CoworkerPayloadTargetsSafe -AppRoot $app -Targets @($existing, (Join-Path $app 'absent.exe'))
+}
+Check 'payload guard: an app root reached through a link is refused' {
+    $root = New-TempRoot
+    $real = Join-Path $root 'real-app'
+    New-Item -ItemType Directory -Force -Path $real | Out-Null
+    $link = Join-Path $root 'linked-app'
+    New-Item -ItemType SymbolicLink -Path $link -Target $real | Out-Null
+    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -AppRoot $link -Targets @() } 'linked app root accepted'
+}
+Check 'recovery ops: the file hash probe reads the live executable' {
+    $exe = Join-Path (New-TempRoot) 'cpa-usage-keeper.exe'
+    Set-Content -LiteralPath $exe -Value 'verified-binary' -NoNewline
+    $ops = New-CoworkerRecoveryOps -TargetExe $exe
+    Expect ((& $ops.GetFileSha256 $exe) -ceq (Get-Sha256 -Path $exe)) 'probe does not hash the live binary'
+}
+Check 'availability: an intentionally stopped or disabled service is refused for upgrade and rollback' {
+    Expect-Throw { Assert-CoworkerServiceAvailableForOperation -StartMode 'Auto' -State 'Stopped' -Operation 'an upgrade' } 'stopped service accepted'
+    Expect-Throw { Assert-CoworkerServiceAvailableForOperation -StartMode 'Disabled' -State 'Running' -Operation 'a rollback' } 'disabled service accepted'
+    Assert-CoworkerServiceAvailableForOperation -StartMode 'Auto' -State 'Running' -Operation 'an upgrade'
+}
+$pathsRoot = New-TempRoot
+$realApp = Join-Path $pathsRoot 'app'
+$realConfig = Join-Path $pathsRoot 'config'
+$incumbentApp = Join-Path $pathsRoot 'incumbent-app'
+$incumbentWork = Join-Path $pathsRoot 'incumbent-work'
+foreach ($dir in @($realConfig, $incumbentApp, $incumbentWork)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+Check 'deployment paths: a clean layout passes before any mutation' {
+    Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $realConfig -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork
+}
+Check 'deployment paths: a config root reached through a link is refused' {
+    $link = Join-Path $pathsRoot 'config-link'
+    New-Item -ItemType SymbolicLink -Path $link -Target $realConfig | Out-Null
+    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot (Join-Path $link 'deep') -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'redirected config root accepted'
+}
+Check 'deployment paths: a logs redirect inside the config root is refused' {
+    $configWithLink = Join-Path $pathsRoot 'config-logs'
+    New-Item -ItemType Directory -Force -Path $configWithLink | Out-Null
+    New-Item -ItemType SymbolicLink -Path (Join-Path $configWithLink 'logs') -Target (Join-Path $pathsRoot 'elsewhere') | Out-Null
+    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $configWithLink -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'logs redirect accepted'
+}
+Check 'deployment paths: overlap with incumbent roots and between app and config is refused' {
+    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot (Join-Path $incumbentApp 'sub') -ConfigRoot $realConfig -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'app root inside incumbent accepted'
+    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $realApp -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'app and config overlap accepted'
+}
+Check 'lock: uses the supported MutexAcl and ThreadingAclExtensions APIs' {
+    $source = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
+    Expect ($source.Contains('[System.Threading.MutexAcl]::Create(')) 'lock does not create through MutexAcl'
+    Expect ($source.Contains('[System.Threading.ThreadingAclExtensions]::GetAccessControl($mutex)')) 'lock ACL not read through ThreadingAclExtensions'
+    Expect ([System.Threading.MutexAcl].GetMethods().Where({ $_.Name -eq 'Create' }).Count -gt 0) 'MutexAcl.Create missing on this runtime'
+    Expect ([System.Threading.ThreadingAclExtensions].GetMethods().Where({ $_.Name -eq 'GetAccessControl' }).Count -gt 0) 'ThreadingAclExtensions.GetAccessControl missing'
+}
+Check 'ordering: each guard precedes its first mutation in the source' {
+    $install = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+    Expect ($install.IndexOf('Assert-CoworkerDeploymentPathsSafe') -lt $install.IndexOf("Start-CoworkerJournal -Operation 'install'")) 'install path guard after journal'
+    Expect ($install.IndexOf('Assert-CoworkerPayloadTargetsSafe') -lt $install.IndexOf("Start-CoworkerJournal -Operation 'install'")) 'payload guard after journal'
+    $upgrade = Get-Content -LiteralPath (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -Raw
+    Expect ($upgrade.IndexOf('Assert-CoworkerServiceAvailableForOperation') -lt $upgrade.IndexOf("Start-CoworkerJournal -Operation 'upgrade'")) 'upgrade availability guard after journal'
+    Expect ($upgrade.Contains('catch {') -and $upgrade.Contains('Invoke-CoworkerRecoveryHold')) 'upgrade has no unexpected-error hold'
+    $rollback = Get-Content -LiteralPath (Join-Path $windowsDir 'Rollback-CoworkerKeeper.ps1') -Raw
+    Expect ($rollback.IndexOf('Assert-CoworkerServiceAvailableForOperation') -lt $rollback.IndexOf("Start-CoworkerJournal -Operation 'rollback'")) 'rollback availability guard after journal'
+    $startedAt = $rollback.IndexOf("Add-CoworkerJournalEntry -Entry 'phase=rollback-compensation-started'")
+    $firstCopyAt = $rollback.IndexOf('Copy-Item -LiteralPath (Join-Path $scriptArchiveDir $name) -Destination $dest')
+    Expect ($startedAt -gt 0 -and $firstCopyAt -gt $startedAt) 'compensation started marker is not recorded before the first compensating write'
+    $verifiedAt = $rollback.IndexOf("Add-CoworkerJournalEntry -Entry 'phase=rollback-compensation-verified'")
+    $startAt = $rollback.IndexOf('Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz -Label ''coworker keeper readiness after reverted rollback''')
+    Expect ($verifiedAt -gt $firstCopyAt -and $startAt -gt $verifiedAt) 'compensation verified marker is not recorded before the service starts'
+    Expect (-not $rollback.Contains('rollback-compensation-intent')) 'retired intent marker still written'
+    $stoppedAt = $rollback.IndexOf('Invoke-CoworkerStoppedRecoveryCompletion -Plan $journalPlan')
+    Expect ($stoppedAt -gt 0 -and $stoppedAt -lt $rollback.IndexOf("Write-Step 'Starting and verifying the restored version'")) 'stopped recovery does not bypass the start'
+    Expect ($rollback.Contains('Invoke-CoworkerRecoveryHold | Out-Null')) 'rollback failure does not hold the service'
+}
+
+Check 'inherited rollback: a database choice that contradicts the upgrade journal is refused' {
+    $recorded = [pscustomobject]@{ RestoreDatabaseRecorded = $true; RestoreDatabase = $true }
+    Expect-Throw { Assert-CoworkerInheritedDatabaseDecision -Plan $recorded -RestoreDatabase $false } 'contradicting choice accepted'
+    Assert-CoworkerInheritedDatabaseDecision -Plan $recorded -RestoreDatabase $true
+    Assert-CoworkerInheritedDatabaseDecision -Plan ([pscustomobject]@{ RestoreDatabaseRecorded = $false; RestoreDatabase = $false }) -RestoreDatabase $true
+}
+
+Check 'rollback: a prior start-mode override is reserved for inherited or recovered runs' {
+    Expect-Throw { Assert-CoworkerPriorOverrideScope -PriorStartMode 'Auto' -PriorDelayedAuto $false -InheritedJournal $false -RecoverInterrupted $false } 'standalone start-mode override accepted'
+    Expect-Throw { Assert-CoworkerPriorOverrideScope -PriorStartMode '' -PriorDelayedAuto $true -InheritedJournal $false -RecoverInterrupted $false } 'standalone delayed-auto override accepted'
+    Assert-CoworkerPriorOverrideScope -PriorStartMode 'Auto' -PriorDelayedAuto $false -InheritedJournal $true -RecoverInterrupted $false
+    Assert-CoworkerPriorOverrideScope -PriorStartMode 'Auto' -PriorDelayedAuto $false -InheritedJournal $false -RecoverInterrupted $true
+    Assert-CoworkerPriorOverrideScope -PriorStartMode '' -PriorDelayedAuto $false -InheritedJournal $false -RecoverInterrupted $false
+}
+
+Check 'upgrade capacity: the budget is the binary plus the staging rule for the live database and WAL' {
+    $directory = Join-Path ([IO.Path]::GetTempPath()) ('coworker-capacity-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $directory | Out-Null
+    try {
+        $exe = Join-Path $directory 'cpa-usage-keeper.exe'
+        $database = Join-Path $directory 'app.db'
+        [IO.File]::WriteAllBytes($exe, (New-Object byte[] 100))
+        [IO.File]::WriteAllBytes($database, (New-Object byte[] 1000))
+        [IO.File]::WriteAllBytes("$database-wal", (New-Object byte[] 23))
+        $budget = Get-CoworkerCaptureBudgetBytes -ExePath $exe -DatabasePath $database
+        Expect ($budget -eq (100 + (Get-CoworkerRequiredStagingBytes -DatabaseBytes 1000 -WalBytes 23))) "budget $budget does not follow the staging rule"
+        Expect-Throw { Assert-CoworkerVolumeBudget -Path $directory -RequiredBytes $budget -AvailableBytes ($budget - 1) } 'one byte short of the budget accepted'
+        Assert-CoworkerVolumeBudget -Path $directory -RequiredBytes $budget -AvailableBytes $budget
+        $withoutDatabase = Get-CoworkerCaptureBudgetBytes -ExePath $exe -DatabasePath (Join-Path $directory 'absent.db')
+        Expect ($withoutDatabase -eq 100) "a missing database should need only the binary, got $withoutDatabase"
+    }
+    finally {
+        Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Check 'upgrade capacity: the pre-downtime check precedes the service disable and the journal, and the post-stop check remains' {
+    $upgrade = Get-Content -LiteralPath (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -Raw
+    $preDowntimeAt = $upgrade.IndexOf("Write-Step 'Checking recovery point capacity before downtime'")
+    $disableAt = $upgrade.IndexOf("Write-Step 'Disabling service before capturing recovery point'")
+    $journalAt = $upgrade.IndexOf("Start-CoworkerJournal -Operation 'upgrade'")
+    Expect ($preDowntimeAt -gt 0 -and $preDowntimeAt -lt $disableAt -and $disableAt -lt $journalAt) 'capacity is not proven before downtime'
+    Expect ($upgrade.LastIndexOf('Assert-CoworkerVolumeBudget -Path $versionsRoot') -gt $disableAt) 'post-stop capacity check missing'
+}
+
+Check 'volume budget: a copy that exceeds free space is refused before it starts' {
+    Expect-Throw { Assert-CoworkerVolumeBudget -Path 'C:\' -RequiredBytes 100 -AvailableBytes 99 } 'short volume accepted'
+    Assert-CoworkerVolumeBudget -Path 'C:\' -RequiredBytes 100 -AvailableBytes 100
+}
+
 Remove-Item function:Get-CimInstance -ErrorAction SilentlyContinue
 Write-Host "$($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) { exit 1 }

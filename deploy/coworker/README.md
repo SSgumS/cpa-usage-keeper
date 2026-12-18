@@ -3,7 +3,9 @@
 Independent deployment units for the coworker keeper installation (ref: DL-010).
 
 Two supported deployment shapes; the scripts under `windows/` are the
-supported path for the current rollout.
+supported path for the current rollout. Operators use the guided entry point
+(`scripts/Start-CoworkerDeployment.ps1`, see below); the scripts under
+`windows/` remain the direct interface for maintainers and automation.
 
 - **Windows (supported, scripts in `windows/`)**: registered service under the
   per-service virtual account `NT SERVICE\CPAUsageKeeperCoworker`, with WinSW v3
@@ -16,9 +18,109 @@ supported path for the current rollout.
 
 **Deployment bundle.** The `coworker-deploy\` folder inside the Windows amd64
 release zip (`cpa-usage-keeper_<tag>_windows_amd64.zip`) IS the deployment
-bundle. Release CI assembles it on every tag as exactly 13 files: the nine
-scripts under `windows/`, this README, `coworker-deploy-parser.exe`,
-`WinSW-x64.exe` and `WinSW-LICENSE.txt`. Nothing binary is committed to git.
+bundle. Release CI assembles it on every tag as exactly 14 files: the nine
+scripts under `windows/`, `Manage-CoworkerKeeper.ps1` (the release-only guided
+controller), this README, `coworker-deploy-parser.exe`, `WinSW-x64.exe` and
+`WinSW-LICENSE.txt`. Nothing binary is committed to git. The controller is
+deliberately outside the nine installed scripts, so the installed set stays the
+recovery set and current installs remain upgradeable.
+
+- **Guided entry point.** `scripts/Start-CoworkerDeployment.ps1` is provisioned
+  once from an approved checkout or managed channel. It is not inside the ZIP
+  and must not sit inside the installed application or work-data folders. It
+  verifies one local release ZIP against a trusted `checksums.txt` (exactly one
+  matching row; a `checksums.txt` beside the ZIP is used only after an explicit
+  `YES`), copies the ZIP into an administrator-only staging folder under
+  `ProgramData`, hashes that protected copy, checks that `coworker-deploy\` holds
+  exactly the 14 expected files, the `KeeperVersion` pin equals the release tag
+  and the WinSW pin matches its file, and only then dispatches the verified
+  `Manage-CoworkerKeeper.ps1` in-process. The dispatch contract is one result
+  object with an `ExitCode` in 0..3; the launcher exits 2 when the controller
+  throws or returns a malformed result, and 1 when it refuses before dispatch.
+  Launcher and controller need Windows amd64, PowerShell 7 and an elevated
+  interactive console; redirected input is refused. The staging folder is
+  deleted on exit. The launcher's language prompt selects `fa` (default) or
+  `en`; the language comes from the verified package.
+- **Controller scope.** The controller runs one operation per invocation, shows
+  read-only status first, and asks for a separate typed confirmation for every
+  change (`yes` for approvals; `INSTALL`, `UPGRADE`, `ROLLBACK`, `RECOVER`,
+  `REMOVE`, `PURGE`, `RECORD`, `UPDATE`, `CREATE`, `RESTORE`, `RESOLVE`,
+  `STOPPED`, `STARTED`; `c` cancels). A machine-wide operation lock is held
+  while it writes. Its review fingerprint covers SCM state, folder ACLs,
+  connected Private subnets and retained data; drift under the lock stops the
+  operation with nothing changed.
+- **Plugin hold and interruption.** Plugin maintenance (`RECORD`, `UPDATE`,
+  `CREATE`, `RESTORE`, `RESOLVE`, `RECOVER HOLD`) only stops CPA when the
+  operator does it by hand. For `UPDATE`, `CREATE` and `RESTORE`, a verified
+  running Coworker is held. The controller writes `plugin-hold-intent.json` in
+  `<app root>`, a separate protected schema-2 record that never touches the
+  install receipt or the journal. Its phase moves in order. `holding` is written
+  before the first SCM change. `held` is written only after the stop and the
+  disabled start type are read back. `resuming` is written before any start-type
+  or start change. The record is deleted only after a verified run. It stores a
+  stable operation id, the exact package (Keeper tag and SHA-256), the service
+  name, the prior start type and delayed flag, the running state, the declared
+  DLL path with the declaration's SHA-256 (or `none` for a first creation), and
+  the original and candidate DLL SHA-256 values. Every use re-reads the exact
+  record text under the lock and refuses if it changed. A failed start or
+  verification re-holds the service, verified stopped and disabled, and moves the
+  record to `held` only when that verifies. A failed re-hold leaves the record in
+  its phase for manual recovery. Nothing starts the service at boot while the
+  record is open. While a record is open, install, removal, upgrade, rollback,
+  journal recovery, scope adoption and every changing Credit Manager operation
+  are refused. `RECOVER HOLD` in the plugin menu closes the record. It refuses a
+  damaged, altered, stale or other-tag record, an open journal or swap attempt,
+  an untrusted service, a live DLL that is neither the original nor the
+  candidate, and a service state the phase does not allow. A `holding` record,
+  or a `held` record whose service was started by hand, needs typed `HOLD` to
+  complete or re-establish the stop and disable. Resuming then needs typed
+  `RESUME`, a hand-started CPA, and a passing pricing check. A Coworker already
+  running with its prior start type is verified in place and never started
+  twice. A creation with no declaration yet accepts a missing declaration or one
+  for the same path only. A missing declaration is written after the passing
+  check, with typed `DECLARE`. `RESOLVE` operates on the recorded target while a
+  record is open, and it never changes the hold or the service. A Coworker that
+  was stopped before the operation never gets a record and is never started. A
+  Coworker that was not running is never held.
+  Before the typed `RESUME` prompt, an already-running Coworker in its prior
+  start mode produces a warning: if the operation is canceled or fails before it
+  is verified, Coworker is stopped and disabled again. Rejected consent (a
+  wrong typed word three times, which the prompt treats as cancellation) exits
+  before any start, and a running Coworker is not re-held. After approval, a
+  canceled step or a failed pricing check first re-proves the record, the
+  trusted service identity and the live DLL under the lock. If all still match,
+  the controller stops and disables Coworker and verifies that. If they do not
+  match, or the hold cannot be verified, the record stays open and the
+  controller warns that the hold is not proven. A failed start or verification
+  inside the resume window re-holds Coworker the same way, without repeating the
+  identity proof. An interrupted stop or disable of a Coworker that is still
+  running needs typed `HOLD` before `RESUME`. CPA stop and start are always
+  manual; the controller never stops or starts CPA.
+  `RESOLVE` reconciles an interrupted swap attempt with the live DLL: if the
+  live file equals the attempted candidate it writes the swap record, if it
+  equals the original it only clears the attempt, and otherwise it changes
+  nothing. It never changes the DLL.
+- **Network scope.** The guided install asks for one IPv4 host, a CIDR up to
+  `/24`, or an `a-b` range of at most 256 addresses, and requires the whole
+  range inside one connected subnet on a Private profile. `Any` and larger
+  scopes are refused. The approved scope is saved as protected, nonsecret
+  configuration in `network-scope.json` under the protected state root, and
+  every consumer (registration, probes, gates, upgrade, rollback) reads that
+  record. Adoption of an existing owned rule is a separate menu action that
+  records the scope without touching the firewall.
+- **Direct scripts.** The scripts under `windows/` keep their parameter
+  interfaces and exit codes. They do not show the guided review and do not ask
+  for a network scope. Without a recorded approved scope, the direct install
+  path uses the release default `CoworkerAllowedRemoteAddress = 'Any'`, which
+  opens TCP 8319 to the whole Private-profile LAN. The direct CLI also keeps the
+  `-ApproveIncumbentDirectoryRead` switch and the `-PurgeData -ConfirmPurge`
+  guard. Operator installs go through the guided controller.
+- **Tested release pairs.** Upgrade and rollback are offered by the controller
+  only for a source/target pair listed in `$script:ManagerTestedReleasePairs` in
+  `Manage-CoworkerKeeper.ps1`. That list is empty in this build, so the
+  controller offers neither action and says that no tested pair is recorded.
+  Journal-directed recovery needs no pair only when the installed files match
+  the current package.
 
 - **Trust.** Verify the zip against the release `checksums.txt` before
   extracting. The parser has no hardcoded digest; it is trusted through the
@@ -33,10 +135,12 @@ scripts under `windows/`, this README, `coworker-deploy-parser.exe`,
   explicit `-ParserPath`.
 - **WinSW.** Install order: explicit `-WinSWPath`, the copy beside the scripts,
   the pinned download. All lanes verify the same pin.
-- **Offline install.** Verify and extract the release zip, then run
-  `coworker-deploy\Install-CoworkerKeeper.ps1 -KeeperZipPath <that zip>
-  -KeeperSha256 <its row in checksums.txt>`. Scripts, parser and WinSW come
-  from the bundle.
+- **Offline install.** Operator path: place the approved ZIP and its
+  `checksums.txt` beside the trusted launcher and start the launcher; no network
+  access is needed. Direct path (maintainers): verify and extract the release
+  zip, then run `coworker-deploy\Install-CoworkerKeeper.ps1 -KeeperZipPath
+  <that zip> -KeeperSha256 <its row in checksums.txt>`. Scripts, parser and WinSW
+  come from the bundle in both paths.
 
 Maintainer runbook:
 
@@ -61,11 +165,13 @@ Maintainer runbook:
 
 | Script | What it does |
 | --- | --- |
+| `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, outside the ZIP. Language prompt, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
+| `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then one operation per invocation: guided install, install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade and rollback are gated by the empty tested-pair list. Its status states are clean install, retained data, running, stopped, interrupted, mixed and unknown. |
 | `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall exposure, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. |
 | `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then none; reset 86400) and verifies them through `sc.exe qfailure`, ensures firewall coverage (own rule Private only), starts. |
 | `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity and quoted `PathName`, failure-action shape, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also validate that model's item with the same rules as the standalone probe), DB readability, no foreign firewall exposure, ACL ledger present and consistent with the live ACE, firewall coverage. |
-| `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point, durable operation journal written before the service is disabled, protected `versions` directory, automatic rollback, retention of only the newest manifest-valid recovery point after commit. |
-| `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. Before any replacement, every rollback archives the live coworker database set into a protected `pre-rollback-data` directory below the app root; after success only the newest three archives are kept. `-RecoverInterrupted` consumes an upgrade/rollback journal: journals that stopped before the first replacement restore only the prior start mode and running state, and later journals restore from the complete recovery point. A standalone rollback that fails restores the archived pre-rollback state and restarts the service only after that restore is verified. An inherited or interrupted rollback that fails never restarts the unverified generation: the service startup type is set to Disabled where possible and the service is stopped, the journal is kept, and unresolved errors need operator review. |
+| `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point, durable operation journal written before the service is disabled, protected `versions` directory, automatic rollback, retention of only the newest manifest-valid recovery point after commit. The guided controller does not offer it until a tested pair is recorded. |
+| `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. Before any replacement, every rollback archives the live coworker database set into a protected `pre-rollback-data` directory below the app root; after success only the newest three archives are kept. `-RecoverInterrupted` consumes an upgrade/rollback journal: journals that stopped before the first replacement restore only the prior start mode and running state, and later journals restore from the complete recovery point. A standalone rollback that fails restores the archived pre-rollback state and restarts the service only after that restore is verified. An inherited or interrupted rollback that fails never restarts the unverified generation: the service startup type is set to Disabled where possible and the service is stopped, the journal is kept, and unresolved errors need operator review. The guided controller does not offer it until a tested pair is recorded; its journal-directed recovery is offered through the guided menu. |
 | `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal; refuses while any journal exists and never deletes it; reverts an ACL ledger entry only when the live ACE still matches the recorded delta and reports anything else untouched; data preserved unless `-PurgeData -ConfirmPurge`. |
 | `windows/Update-CreditManagerDll.ps1` | Optional plugin updater for the CPA-loaded `credit-manager.dll`. Operator order: (1) with CPA still running, `-RecordActivePath -CreditTargetPath <dll>` (elevated session) writes the declaration `credit-manager-active-path.txt` in `<app root>` with the path and its current SHA-256; this records what the operator declared, it does not prove what CPA has loaded, so the operator verifies the loaded path independently; (2) stop CPA; (3) swap with `-CreditManagerVersion <release tag> -CreditTargetPath <dll>`, or restore with `-RestoreBackup -CreditTargetPath <dll>`. Swap and restore refuse while `cli-proxy-api.exe` or any CPA service is not stopped (a restore whose live bytes already equal the backup changes nothing and skips the stop gate), refuse any target that differs from the declaration, and take no backup on a byte-identical no-op. Backups are timestamped `credit-manager-*.dll` in `.backup` beside the target; each is hashed and its line written to `credit-manager.backup-ledger.txt` before the live DLL is replaced. Restore accepts only a backup with a trusted ledger hash, a valid PE header, and a matching hash; backups without a ledger line, including every backup taken before the ledger existed, are refused. Downloads require an explicit `-CreditManagerVersion` release tag (stable or prerelease, e.g. `v1.10.2`) whose single `checksums.txt` row comes from the trusted Credit Manager release repository; `-RestoreBackup` needs no version. A first-time install needs `-CreateTarget` and cannot use the declaration, because the declared file must already exist. Keeper pins no plugin version. The script does not read the operation journal. |
 | `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective probe for one model using the shared validator in `CoworkerKeeper.Common.ps1`: requested pair, revision, coherent status/allowed/price, explicit integer micro-USD rates (missing is never free). A valid `disabled`, `denied` or `unpriced` item (not allowed, no price) passes with a warning that usage records as unknown cost, so the default `low` model never blocks install; explicit free passes; the seeded `bootstrap-all-models` rule and policy-allowed zero (`allowed_zero`, or an all-zero `default_priced` card) pass with a warning. |
@@ -73,7 +179,9 @@ Maintainer runbook:
 
 **Requirements**: PowerShell 7+ (`pwsh`) — the scripts refuse to run on 5.1
 because they are UTF-8 without BOM and contain non-ASCII characters that 5.1
-misdecodes. Elevated session required for every mutating script.
+misdecodes. Elevated session required for every mutating script. The launcher
+and the guided controller also require an interactive console (redirected
+input is refused) and Windows amd64.
 
 ## Env handling
 
@@ -288,7 +396,7 @@ settle after recovery.
   reused before every capture only when it already has exactly that DACL. An existing directory with any other DACL, or a link or reparse point, is refused for manual review and never rewritten; the operation stops before any binary or database replacement. After a committed upgrade only the newest
   manifest-valid recovery point is kept, and stale `.capturing-*` remnants
   are removed.
-- **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps four records.
+- **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps four records; the controller adds a fifth, `plugin-hold-intent.json`, for the open Coworker hold (see Plugin hold and interruption above).
   `credit-manager-active-path.txt` in `<app root>` is the operator declaration
   written by `-RecordActivePath`. `credit-manager.backup-ledger.txt` beside the
   live DLL holds one `backup=<name> sha256=<hex>` line per backup, written and
@@ -336,7 +444,20 @@ Synthetic-fixture tests for the release-tag resolver and pricing validator
 Offline lifecycle and install safety tests use the same form:
 `pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerLifecycleSafety.ps1` and
 `pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerInstallSafety.ps1`.
-The `tests/` folder is not part of the 13-file `coworker-deploy\` bundle.
+The `tests/` folder is not part of the 14-file `coworker-deploy\` bundle.
+The Windows CI job runs every `windows/tests/Test-*.ps1` suite (guided,
+package, install, lifecycle, maintenance, plugin and Credit Manager
+compatibility) as a separate `pwsh -NoProfile -File` invocation. Command count
+check: the bundle must list exactly 14 entries (nine scripts, the controller,
+this README, the parser and two WinSW files); the release job fails on any
+other count.
+
+Operator guide (Persian, PDF and Typst source, outside this repository):
+`../../../.local/coworker-deployment-guide/coworker-deployment-fa.pdf` and
+`coworker-deployment-fa.typ` in the same folder. Its sections follow the
+operator flow: scope and prerequisites, one start command, status and menu,
+guided install, verification and manual acceptance, plugin maintenance,
+upgrade and recovery status, removal, and the deployment record.
 
 ## Rollout gate record
 
@@ -365,19 +486,23 @@ the rollout record.
 
 Run on the target host after install, once:
 
-1. Clean install on a fresh machine with no prior service.
-2. Re-run the installer — it must refuse, not half-install.
+1. Clean install on a fresh machine with no prior service, through the guided controller.
+2. Re-run the guided install on the installed host — the menu must not offer install, and the direct installer must refuse, not half-install.
 3. Occupy port 8319 with another process — the installer must fail before mutating anything.
 4. Restart the incumbent keeper (deletes and recreates `-wal`/`-shm`) — coworker sync must keep working.
 5. Connect from a second LAN machine to `http://<host>:8319` — must load.
-6. With a narrowed scope configured, connect from outside the scope — must fail. Also run `Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | Where-Object { (Get-NetFirewallPortFilter -AssociatedNetFirewallRule $_).LocalPort -match '8319' }` and confirm no rule you do not own permits a *wider* source range: the probe reports whether the port is reachable, and deliberately leaves foreign allows untouched, so a wider foreign allow can keep outsiders in.
-7. Force a genuine version upgrade — gates must pass, not roll back.
+6. With the narrow scope recorded by the guided install, connect from outside the scope — must fail. Also run `Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | Where-Object { (Get-NetFirewallPortFilter -AssociatedNetFirewallRule $_).LocalPort -match '8319' }` and confirm no rule you do not own permits a *wider* source range: the probe reports whether the port is reachable, and deliberately leaves foreign allows untouched, so a wider foreign allow can keep outsiders in.
+7. Genuine version upgrade — the guided controller does not offer upgrade while no tested pair is recorded, so record this item as not run. A direct upgrade under maintainer control must pass its gates, not roll back.
 8. Force a gate failure (stop the incumbent) during upgrade — automatic rollback must restore a ready service.
-9. Uninstall with `-PurgeData -ConfirmPurge` — only the coworker root disappears; incumbent data untouched.
-10. With internet access disabled but the local CPA and incumbent Keeper available, install from the extracted `coworker-deploy\` folder using `-KeeperZipPath` and `-KeeperSha256` only for artifacts. No separate WinSW or parser path should be needed.
+9. Remove through the guided controller: REMOVE alone keeps settings and data; PURGE followed by REMOVE deletes them. Either way only the coworker root and service disappear; incumbent data untouched. The direct uninstall with `-PurgeData -ConfirmPurge` is the maintainer equivalent.
+10. With internet access disabled but the local CPA and incumbent Keeper available, run the launcher from a trusted folder with the approved ZIP and its `checksums.txt` beside it. No download and no separate WinSW or parser path should be needed.
 11. After the incumbent keeper restarts and recreates `-wal`/`-shm`, read coworker data again: the inherited directory Read ACE must keep sync working, and the deployment gate must prove the ledger entry matches the live ACE.
 12. Force two consecutive service failures: the SCM must restart once after 10s, once after 30s, then stop (no third restart); `sc.exe qfailure` must show the terminal `none` action and `autoRefresh=false` must be present in `winsw.xml`.
 13. Create a foreign inbound Allow rule for TCP 8319 with a wider scope or a non-Private profile: installer preflight and the deployment gate must stop, and the foreign rule must remain unchanged.
-14. Interrupt an upgrade after the journal is written and before commit, then run `Rollback-CoworkerKeeper.ps1 -RecoverInterrupted`: it must restore the binary, scripts, parser, optional DB set, and prior start mode from the complete recovery point, and complete the journal only after `/readyz` passes.
+14. Interrupt an upgrade after the journal is written and before commit, then run `Rollback-CoworkerKeeper.ps1 -RecoverInterrupted` (guided equivalent: the interrupted-operation menu item, confirmed by RECOVER): it must restore the binary, scripts, parser, optional DB set, and prior start mode from the complete recovery point, and complete the journal only after `/readyz` passes.
 15. Uninstall after an admin edits the inherited incumbent-directory ACE: the ledger entry must not be removed when the live ACE no longer matches; the difference must be reported and the ledger kept.
 16. Login with a never-online-validated key while credit-manager is unreachable: it must be rejected; a key validated online before the outage must still log in; revocation after recovery must remove its verifier and sessions at the first healthy refresh.
+17. Cancel at each guided prompt (`c`, or a wrong typed word such as `Yes` for `yes`): the controller must report no deployment change, and the status afterwards must match the status before.
+18. Enter `Any`, a range above 256 addresses, or an address outside a connected Private subnet at the scope prompt: each must be refused, and the foreign-exposure check must run before any change.
+19. Run the launcher with a ZIP whose checksum row is missing or duplicated, and with a `checksums.txt` beside the ZIP that is not typed `YES`: both must stop before extraction.
+20. Interrupt a plugin `UPDATE` after Coworker is held, or cancel at its start step: `plugin-hold-intent.json` must remain in the app root, the service must stay stopped with start type `Disabled`, and a guided install, removal, upgrade or rollback must be refused. Then run plugin `RECOVER HOLD`: typed `HOLD` completes the stop and disable when the record is still `holding`; with CPA started by hand and a passing pricing check, typed `RESUME` must start Coworker only at that point, and the record must be removed only after the verified run. Interrupt a `CREATE` before its declaration: the declaration must be written only after pricing passes and typed `DECLARE`.

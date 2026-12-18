@@ -442,6 +442,7 @@ function Invoke-CmDllSwap {
     }
     Write-CmSwapRecord -Path $RecordPath -Operation 'swap' -ActivePath $activePath `
         -OriginalSha256 $originalHash -CandidateSha256 $candidateHash -BackupPath $recordBackup | Out-Null
+    Remove-CmAttemptRecord -RecordPath $RecordPath
     return [pscustomobject]@{ Changed = $true; TargetPath = $activePath; OriginalSha256 = $originalHash; CandidateSha256 = $candidateHash; BackupPath = $recordBackup }
 }
 
@@ -483,7 +484,42 @@ function Invoke-CmDllRestore {
     }
     Write-CmSwapRecord -Path $RecordPath -Operation 'restore' -ActivePath $activePath `
         -OriginalSha256 $currentHash -CandidateSha256 $backupHash -BackupPath $backupFull | Out-Null
+    Remove-CmAttemptRecord -RecordPath $RecordPath
     return [pscustomobject]@{ Changed = $true; TargetPath = $activePath; OriginalSha256 = $currentHash; CandidateSha256 = $backupHash; BackupPath = $backupFull }
+}
+
+# Downloads a release zip into a caller-owned stage folder, verifies it against its checksum row,
+# extracts it and returns the path of the credit-manager.dll inside. Shared by the CLI download
+# path and the guided controller, which stages the candidate before any CPA downtime.
+function Get-CmVerifiedReleaseCandidate {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Release,
+        [Parameter(Mandatory)] [string] $StageDir
+    )
+    $zipPath = Join-Path $StageDir $Release.AssetName
+
+    Write-Step 'Fetching release checksums and verifying zip'
+    $checksumsText = (Invoke-WebRequest -Uri "$($Release.DownloadBase)/checksums.txt" -UseBasicParsing).Content
+    $expected = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $Release.AssetName
+    Save-VerifiedDownload -Url "$($Release.DownloadBase)/$($Release.AssetName)" `
+        -Path $zipPath -Label 'Credit Manager release zip' `
+        -Verify { Test-FileHash -Path $zipPath -ExpectedSha256 $expected -Label 'Credit Manager release zip' } | Out-Null
+
+    Write-Step 'Extracting DLL'
+    $extractDir = Join-Path $StageDir 'extract'
+    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+    $candidate = Get-ChildItem -Path $extractDir -Recurse -Filter 'credit-manager.dll' | Select-Object -First 1
+    if (-not $candidate) { throw 'credit-manager.dll missing inside the release zip' }
+    Assert-CmPortableExecutable -Path $candidate.FullName
+    return $candidate.FullName
+}
+
+# A completed swap or restore retires its attempt file; an attempt that survives is an interrupted one.
+function Remove-CmAttemptRecord {
+    param([Parameter(Mandatory)] [string] $RecordPath)
+    $attemptPath = Get-CmAttemptRecordPath -RecordPath $RecordPath
+    if (Test-Path -LiteralPath $attemptPath -PathType Leaf) { Remove-Item -LiteralPath $attemptPath -Force }
 }
 
 if ($FunctionsOnly) { return }
@@ -499,11 +535,17 @@ if ($RecordActivePath) {
         throw '-RecordActivePath records only an explicit -CreditTargetPath. It does not download, restore or derive a path.'
     }
     Assert-Administrator
+    Enter-CoworkerOperationLock
+    try {
     $declaredFile = Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $CreditTargetPath
     Write-Host "Declared active Credit Manager DLL: $CreditTargetPath"
     Write-Host "  declaration: $declaredFile"
     Write-Host 'Stop CPA, then run the swap or restore with the same -CreditTargetPath (or with no path to use this declaration).'
     return
+    }
+    finally {
+        Exit-CoworkerOperationLock
+    }
 }
 $creditRelease = $null
 if (-not $RestoreBackup) {
@@ -514,6 +556,8 @@ if (-not $RestoreBackup) {
 }
 
 Assert-Administrator
+Enter-CoworkerOperationLock
+try {
 
 # ---------------------------------------------------------------------------
 # Derivation. CPA resolves a relative plugins.dir against its process working
@@ -826,26 +870,14 @@ if ($RestoreBackup) {
 }
 
 Write-Step "Downloading credit-manager $($creditRelease.Version) release"
-$zipPath = Join-Path $env:TEMP $creditRelease.AssetName
-
-Write-Step 'Fetching release checksums and verifying zip'
-$checksumsText = (Invoke-WebRequest -Uri "$($creditRelease.DownloadBase)/checksums.txt" -UseBasicParsing).Content
-$expected = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $creditRelease.AssetName
-Save-VerifiedDownload -Url "$($creditRelease.DownloadBase)/$($creditRelease.AssetName)" `
-    -Path $zipPath -Label 'Credit Manager release zip' `
-    -Verify { Test-FileHash -Path $zipPath -ExpectedSha256 $expected -Label 'Credit Manager release zip' } | Out-Null
-
-Write-Step 'Extracting DLL'
 $stageDir = Join-Path $env:TEMP ('cm-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 try {
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir -Force
-    $candidate = Get-ChildItem -Path $stageDir -Recurse -Filter 'credit-manager.dll' | Select-Object -First 1
-    if (-not $candidate) { throw 'credit-manager.dll missing inside the release zip' }
+    $candidatePath = Get-CmVerifiedReleaseCandidate -Release $creditRelease -StageDir $stageDir
 
     # No-op detection before any backup or stop gate: identical bytes mean there
     # is nothing to swap and no backup should be burned on a no-op.
-    $candidateHash = Get-CmFileSha256 -Path $candidate.FullName
+    $candidateHash = Get-CmFileSha256 -Path $candidatePath
     if (Test-Path -LiteralPath $CreditTargetPath -PathType Leaf) {
         $targetHash = Get-CmFileSha256 -Path $CreditTargetPath
         if ($candidateHash -eq $targetHash) {
@@ -866,7 +898,7 @@ try {
     }
 
     Write-Step "Swapping DLL at $CreditTargetPath"
-    $swapResult = Invoke-CmDllSwap -TargetPath $CreditTargetPath -CandidatePath $candidate.FullName -BackupPath $backupFile -RecordPath $swapRecordPath
+    $swapResult = Invoke-CmDllSwap -TargetPath $CreditTargetPath -CandidatePath $candidatePath -BackupPath $backupFile -RecordPath $swapRecordPath
     if (-not $swapResult.Changed) {
         Write-Host 'No change: the live Credit Manager DLL is already byte-identical to the requested release.' -ForegroundColor Green
         return
@@ -882,3 +914,7 @@ Write-Host "  target: $CreditTargetPath"
 Write-Host "  backup: $backupFile"
 Write-Host "  record: $swapRecordPath"
 Write-Host 'Next: start CPA and pass the pricing/effective gate. The probe is the ground truth — a wrong target would still serve the old plugin.'
+}
+finally {
+    Exit-CoworkerOperationLock
+}

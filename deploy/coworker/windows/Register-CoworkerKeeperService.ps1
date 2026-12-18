@@ -70,6 +70,8 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+Enter-CoworkerOperationLock
+try {
 
 $exePath = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
 $winswExe = Join-Path $script:CoworkerAppRoot 'winsw.exe'
@@ -556,3 +558,7 @@ catch {
     throw "Service registration failed and was unwound: $reason"
 }
 Write-Host 'Service registered, running under the virtual account, and healthy.' -ForegroundColor Green
+}
+finally {
+    Exit-CoworkerOperationLock
+}

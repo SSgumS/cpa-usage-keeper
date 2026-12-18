@@ -33,6 +33,8 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+Enter-CoworkerOperationLock
+try {
 
 if ($PurgeData -and -not $ConfirmPurge) {
     throw '-PurgeData deletes the coworker database, logs, and backups irreversibly. Re-run with -ConfirmPurge to proceed.'
@@ -60,6 +62,67 @@ if (Test-Path -LiteralPath $journalPath) {
 # means the recorded grants cannot be reverted safely, so stop intact.
 $aclLedger = Read-CoworkerAclLedger
 
+# Progress lives in the ownership receipt. An unresolved install receipt is never removed here,
+# and a removal receipt resumes only for the same service and roots it recorded.
+$priorReceipt = Read-CoworkerOwnershipReceipt
+if ($null -ne $priorReceipt -and $priorReceipt.State -ceq 'intent') {
+    throw "Refusing to uninstall: an unresolved install receipt exists at $script:CoworkerOwnershipReceiptPath. Nothing was removed."
+}
+$hasRemovalReceipt = ($null -ne $priorReceipt -and $priorReceipt.State -ceq 'removing')
+$hasInstallReceipt = ($null -ne $priorReceipt -and $priorReceipt.Operation -ceq 'install' -and
+    @('completed', 'verification-pending') -contains [string]$priorReceipt.State -and
+    $priorReceipt.ServiceName -ceq $script:CoworkerServiceName -and $priorReceipt.AppRoot -ceq $script:CoworkerAppRoot -and
+    $priorReceipt.ConfigRoot -ceq $script:CoworkerConfigRoot)
+if ($hasRemovalReceipt -and ($priorReceipt.ServiceName -cne $script:CoworkerServiceName -or
+        $priorReceipt.AppRoot -cne $script:CoworkerAppRoot -or $priorReceipt.ConfigRoot -cne $script:CoworkerConfigRoot)) {
+    throw "Refusing to uninstall: the removal receipt at $script:CoworkerOwnershipReceiptPath belongs to a different installation. Nothing was removed."
+}
+# The purge mode is part of the removal's identity: it cannot be upgraded or downgraded mid-removal.
+if (-not (Test-CoworkerPurgeModeMatchesReceipt -Receipt $priorReceipt -PurgeRequested ([bool]$PurgeData))) {
+    throw "Refusing to uninstall: the removal in progress started with PurgeRequested=$($priorReceipt.PurgeRequested); this run asks for PurgeRequested=$([bool]$PurgeData). Nothing was removed."
+}
+# Service ownership is proven before the first receipt write or any change to the service,
+# firewall rule, ACL grant or file. An indeterminate, foreign or unproven service stops here.
+$presence = try { Test-CoworkerServicePresence } catch { 'Indeterminate' }
+$registration = $null
+if ($presence -in @('Present', 'PendingDeletion')) {
+    try { $registration = Get-CoworkerServiceRegistration } catch { $registration = $null }
+}
+$ownership = Test-CoworkerServiceOwnershipProof -Presence $presence -Registration $registration `
+    -WinSwIdentifier (Get-CoworkerWinSwIdentifier -AppRoot $script:CoworkerAppRoot) `
+    -ServiceName $script:CoworkerServiceName -ExpectedPathName ('"' + (Join-Path $script:CoworkerAppRoot 'winsw.exe') + '"') `
+    -ExpectedStartName $script:CoworkerServiceIdentity -HasInstallReceipt $hasInstallReceipt -HasRemovalReceipt $hasRemovalReceipt `
+    -RemovalStep $(if ($hasRemovalReceipt) { [string]$priorReceipt.Step } else { '' })
+if (-not $ownership.Allowed) {
+    throw "Refusing to uninstall: $($ownership.Reason). Nothing was removed."
+}
+$removalStartedUtc = [DateTime]::UtcNow.ToString('o')
+function Assert-CoworkerDeletionTarget {
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $ExpectedCanonical)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $observed = ([IO.Path]::GetFullPath($item.FullName)).TrimEnd('\')
+    $isReparse = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    if (-not (Test-CoworkerDeletionTargetStable -ExpectedCanonical $ExpectedCanonical -ObservedCanonical $observed -ObservedIsReparse $isReparse)) {
+        throw "Refusing to delete '$Path': it changed since it was validated, or it is a link. Nothing further was deleted."
+    }
+}
+function Write-UninstallReceipt {
+    param([Parameter(Mandatory)] [string] $State, [Parameter(Mandatory)] [string] $Step)
+    Write-CoworkerOwnershipReceipt -Receipt @{
+        State          = $State
+        Operation      = 'removal'
+        Step           = $Step
+        ServiceName    = $script:CoworkerServiceName
+        AppRoot        = $script:CoworkerAppRoot
+        ConfigRoot     = $script:CoworkerConfigRoot
+        Port           = $script:CoworkerPort
+        PurgeRequested = [bool]$PurgeData
+        StartedUtc     = $removalStartedUtc
+        UpdatedUtc     = [DateTime]::UtcNow.ToString('o')
+    } | Out-Null
+}
+$firewallState = 'Absent'
+
 # ---------------------------------------------------------------------------
 # Purge validation — runs BEFORE any removal. If anything here throws, the
 # service, firewall rule, and program tree are all still in place, so nothing
@@ -70,7 +133,8 @@ $canon = { param($p)
     return ([IO.Path]::GetFullPath(($p -replace '/', '\'))).TrimEnd('\')
 }
 
-if ($PurgeData) {
+if (Test-CoworkerPurgeValidationRequired -PurgeRequested ([bool]$PurgeData) -Receipt $priorReceipt `
+        -ConfigRootPresent (Test-Path -LiteralPath $script:CoworkerConfigRoot)) {
     Write-Step 'Validating the purge target before touching anything'
     # The purge target must be exactly the coworker config root — never a drive
     # root, a user profile, a parent of other data, an alias, or anything that
@@ -252,11 +316,12 @@ if ($PurgeData) {
     }
 }
 
+if (-not $hasRemovalReceipt) { Write-UninstallReceipt -State 'removing' -Step 'started' }
 Write-Step 'Removing service'
 # Fail closed on an indeterminate lookup: "cannot read the service state" is
 # NOT "no service exists". Only definitive absence (1060) permits cleanup of
-# the files and firewall rules a live service might still be using.
-$presence = Test-CoworkerServicePresence
+# the files and firewall rules a live service might still be using. The presence
+# above was proven by Test-CoworkerServiceOwnershipProof.
 if ($presence -eq 'PendingDeletion') {
     # A deletion is already in flight — its handles may still be open and the
     # keeper process may still be writing. Wait for definitive absence; only
@@ -304,6 +369,7 @@ if ($presence -eq 'Present') {
     Wait-CoworkerServiceAbsent -TimeoutSeconds 20
 }
 
+Write-UninstallReceipt -State 'removing' -Step 'service'
 Write-Step 'Removing firewall rule'
 # One shared predicate across Register and Uninstall — only delete when the
 # shape matches what this toolset creates, so a foreign same-named rule
@@ -316,6 +382,7 @@ if ($rule) {
         # Stop-on-error plus proof of absence: a swallowed removal would leave
         # a stale inbound Allow for a port nothing should answer on anymore.
         $rule | Remove-NetFirewallRule -ErrorAction Stop
+        $firewallState = 'Removed'
         # Structural absence proof: ask PowerShell to ERROR on a missing rule
         # and classify the error. ErrorRecord.FullyQualifiedErrorId is the
         # field that carries the Cmdletization not-found id — the exception's
@@ -338,9 +405,11 @@ if ($rule) {
     }
     else {
         Write-Host "  rule $ruleName exists but its shape is foreign — leaving it untouched" -ForegroundColor DarkYellow
+        $firewallState = 'Foreign'
     }
 }
 
+Write-UninstallReceipt -State 'removing' -Step 'firewall'
 Write-Step 'Reverting recorded ACL grants'
 # Only a live ACE that still matches its ledger entry is reverted; anything an
 # administrator changed since install is reported and left untouched. The
@@ -372,6 +441,7 @@ if ($unresolvedEntries.Count -gt 0) {
     Write-Host "  $($unresolvedEntries.Count) ledger entr$(if ($unresolvedEntries.Count -eq 1) { 'y' } else { 'ies' }) kept in $($aclLedger.Path) with the app root" -ForegroundColor Yellow
 }
 
+Write-UninstallReceipt -State 'removing' -Step 'acl'
 Write-Step 'Removing program files'
 # The .env now lives in the app root, so the root is NEVER recursively deleted:
 # unknown content (or another attempt's files) must not go with it, and on an
@@ -398,13 +468,22 @@ if (Test-Path -LiteralPath $versionsDir) {
     Remove-Item -LiteralPath $versionsDir -Recurse -Force -ErrorAction Stop
 }
 
+Write-UninstallReceipt -State 'removing' -Step 'files'
 if ($PurgeData) {
+    # The purging stage is persisted before the first deletion, so an interrupted purge resumes
+    # here. Config root goes first, then .env, then the app root only when it is empty.
+    Write-UninstallReceipt -State 'removing' -Step 'purging'
     Write-Host 'Purging coworker config, credentials and data (irreversible).' -ForegroundColor Yellow
+    if (Test-Path -LiteralPath $script:CoworkerConfigRoot) {
+        Assert-CoworkerDeletionTarget -Path $script:CoworkerConfigRoot `
+            -ExpectedCanonical (([IO.Path]::GetFullPath($script:CoworkerConfigRoot)).TrimEnd('\'))
+        Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force -ErrorAction Stop
+    }
     $envFile = Get-CoworkerEnvPath
     if (Test-Path -LiteralPath $envFile -PathType Leaf) {
+        Assert-CoworkerDeletionTarget -Path $envFile -ExpectedCanonical (([IO.Path]::GetFullPath($envFile)).TrimEnd('\'))
         Remove-Item -LiteralPath $envFile -Force -ErrorAction Stop
     }
-    Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force -ErrorAction Stop
     # The app root itself goes only when it is empty — never recursively. An
     # unresolved ACL ledger keeps it alive on purpose.
     if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
@@ -419,4 +498,45 @@ if ($PurgeData) {
 }
 else {
     Write-Host "Credentials preserved at $(Get-CoworkerEnvPath); configuration and data at $($script:CoworkerConfigRoot)" -ForegroundColor Green
+}
+
+# Outcome facts are read back from the disk. An absent keeper executable is not proof that the
+# app folder is gone, so the folder and its remaining entries are reported as found.
+$serviceFinal = Test-CoworkerServicePresence
+$managedRemaining = @($managedFiles | Where-Object { Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot $_) -PathType Leaf })
+$versionsState = if (Test-Path -LiteralPath $versionsDir) { 'Retained' } else { 'Removed' }
+$configRootState = 'Absent'
+if (Test-Path -LiteralPath $script:CoworkerConfigRoot) { $configRootState = 'Retained' }
+elseif ($PurgeData) { $configRootState = 'Purged' }
+$appRootRemaining = @()
+if (Test-Path -LiteralPath $script:CoworkerAppRoot) {
+    $appRootRemaining = @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force | Sort-Object Name | ForEach-Object { [string]$_.Name })
+}
+$envFinal = Get-CoworkerEnvPath
+$purgeSatisfied = (-not $PurgeData) -or ($configRootState -eq 'Purged')
+$removed = ($serviceFinal -eq 'Absent') -and ($managedRemaining.Count -eq 0) -and $purgeSatisfied -and
+    ($unresolvedEntries.Count -eq 0)
+$outcome = [pscustomobject]@{
+    Schema                = 1
+    Outcome               = $(if ($removed) { 'Removed' } else { 'Partial' })
+    ServiceState          = [string]$serviceFinal
+    FirewallState         = $firewallState
+    AclUnresolved         = @($unresolvedEntries | ForEach-Object { [string]$_.Path })
+    ManagedFilesRemaining = $managedRemaining
+    VersionsState         = $versionsState
+    CredentialsPath       = $envFinal
+    CredentialsRetained   = [bool](Test-Path -LiteralPath $envFinal -PathType Leaf)
+    ConfigRootState       = $configRootState
+    AppRootState          = $(if ($appRootRemaining.Count -gt 0 -or (Test-Path -LiteralPath $script:CoworkerAppRoot)) { 'Retained' } else { 'Absent' })
+    AppRootRemaining      = $appRootRemaining
+    PluginFilesRemaining  = @($appRootRemaining | Where-Object { $_ -like 'credit-manager*' })
+    PurgeRequested        = [bool]$PurgeData
+}
+if ($removed) { Write-UninstallReceipt -State 'removed' -Step 'complete' }
+else { Write-UninstallReceipt -State 'removing' -Step 'partial' }
+Write-Host "Removal outcome: $($outcome.Outcome)" -ForegroundColor $(if ($removed) { 'Green' } else { 'Yellow' })
+$outcome
+}
+finally {
+    Exit-CoworkerOperationLock
 }

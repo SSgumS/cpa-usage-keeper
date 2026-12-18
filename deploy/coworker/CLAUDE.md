@@ -2,7 +2,7 @@
 
 ## Overview
 
-Independent deployment units for the coworker keeper installation. Windows deployment is the supported path (scripts under `windows/`); the systemd/compose files are Linux starting points, not hardened artifacts. There is no `env.coworker.example` — the coworker env is derived from the incumbent env at install time; see `README.md` for the exact key table. The Windows amd64 release zip ships `windows/` as `coworker-deploy/` (assembled by `release-binaries.yml`).
+Independent deployment units for the coworker keeper installation. Windows deployment is the supported path (scripts under `windows/`); the systemd/compose files are Linux starting points, not hardened artifacts. There is no `env.coworker.example` — the coworker env is derived from the incumbent env at install time; see `README.md` for the exact key table. The Windows amd64 release zip ships `windows/` as `coworker-deploy/` (exactly 14 files, assembled by `release-binaries.yml`). The operator entry point `scripts/Start-CoworkerDeployment.ps1` is provisioned outside the zip.
 
 ## Files
 
@@ -10,7 +10,8 @@ Independent deployment units for the coworker keeper installation. Windows deplo
 | --- | --- | --- |
 | `cpa-coworker-keeper.example.service` | systemd unit starting point; read-only enforcement is host-configured, not in the unit | Deploying under systemd |
 | `docker-compose.coworker.example.yml` | Compose example with `:ro` Main SQLite mount and own volumes | Deploying under Docker Compose |
-| `README.md` | Script index, env derivation table, cost states and settlement, offline login, Main outage and staging, ACL approval and ledger, Windows safety, session transport, deploy-check gates, rollout record, Windows acceptance checklist | Planning rollout or rollback |
+| `README.md` | Script index, guided entry and controller scope, plugin hold and interruption, direct-CLI distinction, tested-pair gate, env derivation table, cost states and settlement, offline login, Main outage and staging, ACL approval and ledger, Windows safety, session transport, deploy-check gates, rollout record, Windows acceptance checklist, bundle count and guide pointer | Planning rollout, rollback, or operator guidance |
+| `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller (14th bundle file, not installed): read-only status, one operation per invocation, typed confirmations, guided install, plugin maintenance, scope adoption, removal, journal-directed recovery; runs only from the verified launcher | Changing the operator menu, typed confirmations, guided install, plugin hold/resume, or removal flow |
 | `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and shared pricing validator, ACL helpers and `acl-ledger.json`, operation journal read/assert, atomic replace and in-use checks, SCM probe and failure-action parser, parser resolution (explicit, bundle, installed; no digest pin) and invocation, env publish, firewall exposure evaluator and probe | Any change to scripts — all dot-source it; CI parses the `KeeperVersion`/`WinSW*` pin lines, keep their one-line form |
 | `../../cmd/coworker-deploy-parser/` | Deployment-only Go helper built by CI into the zip's `coworker-deploy/` (no digest pin; local build check: `scripts/build-coworker-deploy-parser.sh`): dotenv read/derive, CPA command-line, config.yaml plugins.dir — built on godotenv/flag/yaml.v3 | Changing how env/CLI/YAML is parsed at install |
 | `windows/Install-CoworkerKeeper.ps1` | Fail-closed installer: destination/free-space/exposure preflight → verify binary + render env in memory → hidden secrets → register stopped → additive ACL grants (incumbent directory Read only with `-ApproveIncumbentDirectoryRead`, ledger written) → protected `versions` → install payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts) → publish protected `.env` → register full → gate | Installing or changing install behavior |
@@ -24,6 +25,10 @@ Independent deployment units for the coworker keeper installation. Windows deplo
 | `windows/tests/Test-CreditManagerCompatibility.ps1` | Synthetic-fixture pwsh tests: release tags, pricing validator, gate scripts; not bundled in the release zip | Changing the resolver, validator, or gates |
 | `windows/tests/Test-CoworkerLifecycleSafety.ps1` | Offline lifecycle safety tests: upgrade and rollback recovery marker lanes, recovery points, CM DLL swap and restore; not bundled in the release zip | Changing upgrade, rollback, recovery, or DLL-swap flow |
 | `windows/tests/Test-CoworkerInstallSafety.ps1` | Offline install safety tests: incumbent `APP_PORT` derivation and firewall exposure probe; not bundled in the release zip | Changing install preflight or the exposure probe |
+| `windows/tests/Test-CoworkerGuidedDeployment.ps1` | Offline guided-controller tests: real helpers and flow, with services, firewall, ACLs, prompts, pricing, health and the installer stub mocked; not bundled in the release zip | Changing the controller menu, prompts, or guided install flow |
+| `windows/tests/Test-CoworkerDeploymentPackage.ps1` | Offline launcher trust tests: checksum rows, archive entry safety, 13- and 14-file inventory, WinSW pin, safe expansion, staging ownership markers; not bundled in the release zip | Changing launcher verification or bundle inventory |
+| `windows/tests/Test-CoworkerMaintenance.ps1` | Offline tests for guided remove, upgrade, rollback and interrupted recovery: menu gating, prompts, trust, recovery lanes; not bundled in the release zip | Changing removal, upgrade, rollback, or recovery flow |
+| `windows/tests/Test-CoworkerPlugin.ps1` | Offline plugin tests: update, first creation, ledger restore, interrupted-attempt resolution, declaration, and the Coworker hold, start-mode and resume window; not bundled in the release zip | Changing plugin maintenance or the Coworker hold |
 
 ## Operational
 
@@ -33,6 +38,9 @@ COWORKER_DEPLOY_CHECK_DISPOSABLE_HOST=1 scripts/coworker_deploy_check.sh
 
 # Confirm the deployment parser builds; prints its SHA-256
 bash scripts/build-coworker-deploy-parser.sh /tmp/coworker-deploy-parser.exe
+
+# Windows: run every offline suite, as the CI Windows job does (requires pwsh 7; not in the release zip)
+Get-ChildItem -LiteralPath deploy/coworker/windows/tests -Filter 'Test-*.ps1' -File | Sort-Object Name | ForEach-Object { pwsh -NoProfile -File $_.FullName }
 
 # Windows: syntax-parse every script (requires pwsh 7)
 pwsh -NoProfile -Command '$e=$null; [System.Management.Automation.Language.Parser]::ParseFile("<script>",[ref]$null,[ref]$e) > $null; if ($e.Count) { $e | ForEach-Object Message } else { "PASS" }'

@@ -321,6 +321,7 @@ jobs:
               'CoworkerKeeper.Common.ps1', 'Install-CoworkerKeeper.ps1', 'Register-CoworkerKeeperService.ps1',
               'Rollback-CoworkerKeeper.ps1', 'Test-CoworkerKeeperDeployment.ps1', 'Test-CreditManagerPricingGate.ps1',
               'Uninstall-CoworkerKeeper.ps1', 'Update-CreditManagerDll.ps1', 'Upgrade-CoworkerKeeper.ps1',
+              'Manage-CoworkerKeeper.ps1',
               'README.md', 'coworker-deploy-parser.exe', $winswFile, 'WinSW-LICENSE.txt')
           $actualNames = @(Get-ChildItem -LiteralPath $bundleDir -Force -Recurse | ForEach-Object Name)
           $difference = @(Compare-Object -ReferenceObject $expectedNames -DifferenceObject $actualNames -CaseSensitive)
@@ -341,6 +342,23 @@ jobs:
         run: |
           $packageName = "cpa-usage-keeper_${env:VERSION}_windows_${env:ASSET_ARCH}"
           Compress-Archive -Path "dist/$packageName" -DestinationPath "dist/$packageName.zip"
+
+      # Smoke only: validates the packaged ZIP and tampered copies. Nothing is installed or deployed.
+      - name: Smoke-test packaged coworker ZIP
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+          ASSET_ARCH: ${{ matrix.asset_arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archiveName = "cpa-usage-keeper_${env:VERSION}_windows_${env:ASSET_ARCH}.zip"
+          $archivePath = Join-Path 'dist' $archiveName
+          $checksumPath = Join-Path $env:RUNNER_TEMP 'coworker-smoke-checksums.txt'
+          $archiveDigest = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText($checksumPath, "$archiveDigest  $archiveName`n")
+          pwsh -NoProfile -File 'deploy/coworker/windows/tests/Test-CoworkerDeploymentPackage.ps1' -PackageZipPath $archivePath -PackageChecksumPath $checksumPath
+          if ($LASTEXITCODE -ne 0) { throw "Packaged coworker ZIP smoke failed with exit code $LASTEXITCODE." }
 
       - name: Upload binary package artifact
         uses: actions/upload-artifact@v6

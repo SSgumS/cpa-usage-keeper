@@ -100,8 +100,27 @@ function Get-CoworkerJournalPlan {
     $recovery = if ($fields.Contains('recovery_dir')) { $fields['recovery_dir'] } else { '' }
     if (-not $recovery) { throw 'Journal has no recovery_dir — cannot locate the recovery point.' }
     $restoreDb = $false
+    $restoreDbRecorded = $false
     if ($fields.Contains('restore_database')) {
-        $restoreDb = ($fields['restore_database'] -eq 'true')
+        $restoreDbText = $fields['restore_database']
+        if ($restoreDbText -notin @('true', 'false')) {
+            throw "Journal restore_database '$restoreDbText' is invalid."
+        }
+        $restoreDbRecorded = $true
+        $restoreDb = ($restoreDbText -eq 'true')
+    }
+    $compensationTargets = [System.Collections.Generic.List[object]]::new()
+    $compensationAbsent = [System.Collections.Generic.List[object]]::new()
+    $entries = if ($Journal.PSObject.Properties.Match('Entries').Count -gt 0) { @($Journal.Entries) } else { @() }
+    foreach ($entry in $entries) {
+        if ($entry -cmatch '^compensation_target=(.*)$') {
+            $parts = ConvertFrom-CoworkerCompensationRecord -Value $Matches[1] -FieldCount 4
+            $compensationTargets.Add([pscustomobject]@{ Kind = $parts[0]; Live = $parts[1]; Archive = $parts[2]; Sha256 = $parts[3] })
+        }
+        elseif ($entry -cmatch '^compensation_absent=(.*)$') {
+            $parts = ConvertFrom-CoworkerCompensationRecord -Value $Matches[1] -FieldCount 2
+            $compensationAbsent.Add([pscustomobject]@{ Kind = $parts[0]; Live = $parts[1] })
+        }
     }
     return [pscustomobject]@{
         Operation       = $operation
@@ -109,10 +128,207 @@ function Get-CoworkerJournalPlan {
         PriorStartMode  = $startMode
         PriorDelayedAuto = $delayed
         RestoreDatabase = $restoreDb
+        RestoreDatabaseRecorded = $restoreDbRecorded
+        HoldRecorded    = [bool]$fields.Contains('hold')
+        CompensationTargets = @($compensationTargets)
+        CompensationAbsent  = @($compensationAbsent)
         Phase           = if ($fields.Contains('phase')) { $fields['phase'] } else { '' }
         PriorState      = if ($fields.Contains('prior_state')) { $fields['prior_state'] } else { '' }
         StagedVersion   = if ($fields.Contains('staged_version')) { $fields['staged_version'] } else { '' }
     }
+}
+
+# A recovery point is restored only from inside the protected versions folder, so a
+# journal edited to point elsewhere cannot make recovery copy arbitrary files in.
+function Assert-CoworkerRecoveryDirContained {
+    param([Parameter(Mandatory)] [string] $RecoveryDir)
+    $versionsPrefix = $script:CoworkerAppRoot.TrimEnd('\') + '\versions\'
+    if (-not $RecoveryDir.StartsWith($versionsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Recovery point '$RecoveryDir' is outside the protected versions folder — refusing to restore from it. No files were changed."
+    }
+}
+
+# Compensation inventory record: "kind|live|archive|sha256" for a restore target and
+# "kind|live" for a member that must be absent. Kinds are a closed set and every live
+# path must sit inside a deployment root, so a tampered journal cannot direct writes
+# elsewhere. Only restore targets carry an archive, which must sit inside the app root.
+$script:CoworkerCompensationKinds = @('bin', 'script', 'parser', 'db')
+function ConvertFrom-CoworkerCompensationRecord {
+    param([Parameter(Mandatory)] [string] $Value, [Parameter(Mandatory)] [int] $FieldCount)
+    $fields = @($Value -split '\|')
+    if ($fields.Count -ne $FieldCount) { throw 'Journal compensation record is malformed. Journal left intact; no archive was restored.' }
+    if ($script:CoworkerCompensationKinds -cnotcontains $fields[0]) {
+        throw "Journal compensation kind '$($fields[0])' is unknown. Journal left intact; no archive was restored."
+    }
+    $live = $fields[1]
+    $insideAppRoot = Test-CoworkerPathWithin $live $script:CoworkerAppRoot
+    $insideConfigRoot = [bool]$script:CoworkerConfigRoot -and (Test-CoworkerPathWithin $live $script:CoworkerConfigRoot)
+    if (-not $insideAppRoot -and -not $insideConfigRoot) {
+        throw "Journal compensation target '$live' is outside the deployment roots. Journal left intact; no archive was restored."
+    }
+    if ($FieldCount -eq 4) {
+        if ($fields[3] -cnotmatch '^[0-9a-f]{64}$') { throw 'Journal compensation hash is invalid. Journal left intact; no archive was restored.' }
+        if (-not (Test-CoworkerPathWithin $fields[2] $script:CoworkerAppRoot)) {
+            throw "Journal compensation archive '$($fields[2])' is outside the app root. Journal left intact; no archive was restored."
+        }
+    }
+    return $fields
+}
+
+# Builds the complete restore inventory and hashes every archive copy. Runs BEFORE the
+# first compensating write: a missing or unreadable archive throws here, so nothing live
+# has been touched yet, and every restore target carries the hash recovery will verify.
+function New-CoworkerCompensationInventoryLines {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Targets,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Absent
+    )
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($target in $Targets) {
+        $sha = (Get-FileHash -LiteralPath $target.Archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        $lines.Add("compensation_target=$($target.Kind)|$($target.Live)|$($target.Archive)|$sha")
+    }
+    foreach ($member in $Absent) {
+        $lines.Add("compensation_absent=$($member.Kind)|$($member.Live)")
+    }
+    return $lines.ToArray()
+}
+
+# Sets the recorded startup policy. A recorded hold leaves the service Disabled on
+# purpose, so restoring the prior policy is the only way to start it again.
+function Restore-CoworkerHeldStartMode {
+    param([Parameter(Mandatory)] $Plan, [Parameter(Mandatory)] [hashtable] $Ops)
+    $scMode = ConvertTo-ScStartMode -Mode $Plan.PriorStartMode -DelayedAuto $Plan.PriorDelayedAuto
+    if (-not $scMode) { throw "Unsupported journal start mode '$($Plan.PriorStartMode)' - journal left intact." }
+    & $Ops.SetStartMode $scMode
+}
+
+# Compensation recovery, lane chosen by the last phase marker of the revert:
+#   started  - copies may be partial. The writer must be proven Stopped. Every recorded
+#              target is restored from its hash-verified archive, every recorded absence is
+#              removed, all targets are verified, then 'verified' is recorded before any start.
+#   verified - every copy was verified before the start. The service may have run since
+#              and written the database, so only non-database members are re-verified.
+#   ready    - readiness was reached before. Non-database members are re-verified.
+# Lanes started and verified/ready end with the start (prior policy restored first when a
+# hold was recorded), readiness, and the 'ready' marker. The database is never copied
+# after the service may have run.
+function Invoke-CoworkerCompensationRecovery {
+    param(
+        [Parameter(Mandatory)] $Plan,
+        [Parameter(Mandatory)] [hashtable] $Ops
+    )
+    if (@($Plan.CompensationTargets).Count -eq 0) {
+        throw 'The journal records a compensation without its restore inventory. Journal left intact; no archive was restored.'
+    }
+    $presence = & $Ops.GetPresence
+    if ($presence -ne 'Present') { throw "Service presence is '$presence' - journal left intact for manual review." }
+    $state = & $Ops.GetServiceState
+    if ($Plan.Phase -ceq 'rollback-compensation-started') {
+        if ([string]$state.State -cne 'Stopped') {
+            throw "Service state is '$($state.State)', not Stopped - the writer is not proven stopped. Journal left intact; no archive was restored."
+        }
+        foreach ($target in @($Plan.CompensationTargets)) {
+            if ([string](& $Ops.GetFileSha256 $target.Archive) -cne $target.Sha256) {
+                throw "Archive $($target.Archive) no longer matches its recorded hash. Journal left intact; no archive was restored."
+            }
+        }
+        foreach ($target in @($Plan.CompensationTargets)) {
+            & $Ops.CopyFile $target.Archive $target.Live
+        }
+        foreach ($member in @($Plan.CompensationAbsent)) {
+            if (& $Ops.PathExists $member.Live) { & $Ops.RemoveFile $member.Live }
+        }
+        foreach ($target in @($Plan.CompensationTargets)) {
+            if ([string](& $Ops.GetFileSha256 $target.Live) -cne $target.Sha256) {
+                throw "Restored $($target.Live) does not match its recorded hash. Journal left intact; the service was not started."
+            }
+        }
+        foreach ($member in @($Plan.CompensationAbsent)) {
+            if (& $Ops.PathExists $member.Live) { throw "$($member.Live) survived the reversion. Journal left intact; the service was not started." }
+        }
+        & $Ops.AppendJournal 'phase=rollback-compensation-verified'
+    }
+    else {
+        if ([string]$state.State -cnotin @('Running', 'Stopped')) {
+            throw "Service state is '$($state.State)' (transitional) - journal left intact; retry once it settles."
+        }
+        foreach ($target in @($Plan.CompensationTargets | Where-Object { $_.Kind -cne 'db' })) {
+            if ([string](& $Ops.GetFileSha256 $target.Live) -cne $target.Sha256) {
+                throw "Restored $($target.Live) no longer matches its recorded hash. Journal left intact."
+            }
+        }
+        foreach ($member in @($Plan.CompensationAbsent | Where-Object { $_.Kind -cne 'db' })) {
+            if (& $Ops.PathExists $member.Live) { throw "$($member.Live) reappeared after the reversion. Journal left intact." }
+        }
+    }
+    $current = & $Ops.GetServiceState
+    if ([string]$current.StartMode -cne $Plan.PriorStartMode) {
+        Restore-CoworkerHeldStartMode -Plan $Plan -Ops $Ops
+    }
+    if ([string]$current.State -cne 'Running') { & $Ops.StartService }
+    & $Ops.WaitReady
+    if ($Plan.Phase -cne 'rollback-compensation-ready') { & $Ops.AppendJournal 'phase=rollback-compensation-ready' }
+    return 'compensated'
+}
+
+# A recovered generation whose journal recorded a Stopped service is left stopped: the
+# prior startup policy is restored, nothing is started, the journal closes as recovered,
+# and verification is left to the operator.
+function Invoke-CoworkerStoppedRecoveryCompletion {
+    param([Parameter(Mandatory)] $Plan, [Parameter(Mandatory)] [hashtable] $Ops)
+    Restore-CoworkerHeldStartMode -Plan $Plan -Ops $Ops
+    & $Ops.CompleteJournal 'recovered'
+    return 'verification pending'
+}
+
+# An inherited rollback (called by a failed Upgrade) must carry the database choice the
+# upgrade journal recorded, never a different one: the journal is the operator's decision.
+function Assert-CoworkerInheritedDatabaseDecision {
+    param([Parameter(Mandatory)] $Plan, [Parameter(Mandatory)] [bool] $RestoreDatabase)
+    if (-not $Plan.RestoreDatabaseRecorded) { return }
+    if ([bool]$Plan.RestoreDatabase -ne $RestoreDatabase) {
+        throw "Inherited rollback asked for database restore=$RestoreDatabase, but the upgrade journal records restore=$([bool]$Plan.RestoreDatabase). No files were changed."
+    }
+}
+
+# The database is replaced only by a recorded decision. A recovery point that holds a
+# database snapshot with no recorded decision is ambiguous, so recovery blocks; the
+# snapshot's presence alone is never consent. A recorded decision is final: an operator
+# -RestoreDatabase flag cannot override a journal that declined it.
+function Resolve-CoworkerRecoveryDatabaseDecision {
+    param([Parameter(Mandatory)] $Plan, [switch] $RequestedRestore)
+    if ($Plan.RestoreDatabaseRecorded) {
+        if ($RequestedRestore -and -not $Plan.RestoreDatabase) {
+            throw 'Recovery was asked to restore the database, but the journal records that the database replacement was not approved. No files were changed.'
+        }
+        return [bool]$Plan.RestoreDatabase
+    }
+    $manifestPath = Join-Path $Plan.RecoveryDir 'manifest.txt'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        if ($RequestedRestore) { throw 'Recovery was asked to restore the database, but the recovery point has no manifest. No files were changed.' }
+        return $false
+    }
+    $members = [IO.File]::ReadAllText($manifestPath) -split "`r?`n" | ForEach-Object { $_.Trim() }
+    if ($members -contains 'app.db.backup') {
+        throw "The recovery point holds a database snapshot, but the journal records no database decision. Recovery is blocked so the database is not replaced without approval. No files were changed; reconcile manually."
+    }
+    if ($RequestedRestore) { throw 'Recovery was asked to restore the database, but the recovery point holds no database snapshot. No files were changed.' }
+    return $false
+}
+
+# Prior start-mode overrides belong to a run that inherits or recovers an existing journal. A standalone
+# rollback captures the live service state and owns the journal it starts, so an override there is refused.
+function Assert-CoworkerPriorOverrideScope {
+    param(
+        [AllowEmptyString()] [string] $PriorStartMode,
+        [bool] $PriorDelayedAuto,
+        [bool] $InheritedJournal,
+        [bool] $RecoverInterrupted
+    )
+    if ([string]::IsNullOrEmpty($PriorStartMode) -and -not $PriorDelayedAuto) { return }
+    if ($InheritedJournal -or $RecoverInterrupted) { return }
+    throw 'Prior start-mode overrides are reserved for journal-inherited or recovered runs. A standalone rollback captures the live service state and starts its own journal. No files were changed.'
 }
 
 # Journal field sets for the two operations. Built here, not inline, so the
@@ -150,6 +366,8 @@ function Get-CoworkerRecoveryStage {
     if ([string]::IsNullOrEmpty($Phase)) { return 'unchanged' }
     if ($Phase.StartsWith('rollback-', [System.StringComparison]::Ordinal)) {
         if ($Phase -ceq 'rollback-readyz-passed') { return 'finalize' }
+        if ($Phase -ceq 'rollback-compensation-started' -or $Phase -ceq 'rollback-compensation-verified') { return 'compensate' }
+        if ($Phase -ceq 'rollback-compensation-ready') { return 'compensated' }
         $rollbackChangedPhases = @(
             'rollback-started', 'rollback-service-disabled', 'rollback-writer-stopped',
             'rollback-binary-replace-started', 'rollback-binary-restored',
@@ -161,7 +379,7 @@ function Get-CoworkerRecoveryStage {
     }
     if ($Operation -ceq 'rollback') { return 'unknown' }
     $upgradeUnchangedPhases = @('journal-started', 'service-disabled', 'writer-stopped', 'recovery-captured')
-    $upgradeChangedPhases = @('binary-replace-started', 'binary-swapped', 'service-started', 'gates-passed', 'commit-started')
+    $upgradeChangedPhases = @('binary-replace-started', 'binary-swapped', 'service-started', 'gates-passed', 'commit-started', 'scripts-refresh-failed')
     if ($upgradeUnchangedPhases -ccontains $Phase) { return 'unchanged' }
     if ($upgradeChangedPhases -ccontains $Phase) { return 'changed' }
     if ($Phase -ceq 'scripts-refreshed') { return 'finalize' }
@@ -230,7 +448,11 @@ function Invoke-CoworkerFinalization {
     if ($presence -ne 'Present') { throw "Service presence is '$presence' — journal left intact." }
     $current = & $Ops.GetServiceState
     if ($current.StartMode -ne $Plan.PriorStartMode) {
-        throw "Service start mode is '$($current.StartMode)', not the recorded '$($Plan.PriorStartMode)' — journal left intact."
+        # A recorded hold leaves the service Disabled on purpose; the prior policy is restored before readiness.
+        if (-not ($Plan.HoldRecorded -and $current.StartMode -ceq 'Disabled')) {
+            throw "Service start mode is '$($current.StartMode)', not the recorded '$($Plan.PriorStartMode)' — journal left intact."
+        }
+        Restore-CoworkerHeldStartMode -Plan $Plan -Ops $Ops
     }
     $installedVersion = & $Ops.GetInstalledVersion
     if ($installedVersion -cne $expectedVersion) {
@@ -247,7 +469,7 @@ function Invoke-CoworkerFinalization {
 # and not left Disabled; otherwise the state is ambiguous and the journal stays.
 function Invoke-CoworkerTerminalJournalCleanup {
     param([Parameter(Mandatory)] $Journal, [Parameter(Mandatory)] [hashtable] $Ops)
-    $terminal = @('completed', 'recovered', 'rolled-back', 'unwound')
+    $terminal = @('completed', 'recovered', 'rolled-back', 'unwound', 'reverted')
     $status = [string]$Journal.Fields['status']
     if ($status -notin $terminal) {
         throw "Journal status '$status' is neither in-progress nor a known terminal state — journal left intact."
@@ -282,6 +504,12 @@ function New-CoworkerRecoveryOps {
                 -Label 'coworker keeper readiness during recovery' -TimeoutSeconds 45
         }.GetNewClosure()
         GetInstalledVersion = { (& $TargetExe --version 2>&1 | Out-String).Trim() }.GetNewClosure()
+        GetFileSha256   = { param([string] $Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        CopyFile        = { param([string] $Source, [string] $Destination) Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop }
+        RemoveFile      = { param([string] $Path) Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        PathExists      = { param([string] $Path) Test-Path -LiteralPath $Path -PathType Leaf }
+        AppendJournal   = { param([string] $Entry) Add-CoworkerJournalEntry -Entry $Entry }
+        CompleteJournal = { param([string] $Status) Complete-CoworkerJournal -Status $Status }
         RunRetention    = {
             param([string] $KeepPath)
             . $upgradeScript -FunctionsOnly
@@ -385,8 +613,13 @@ function Disable-CoworkerHeldGeneration {
 
 if ($FunctionsOnly) { return }
 
+Assert-CoworkerPriorOverrideScope -PriorStartMode $PriorStartMode -PriorDelayedAuto ([bool]$PriorDelayedAuto) `
+    -InheritedJournal ([bool]$InheritedJournal) -RecoverInterrupted ([bool]$RecoverInterrupted)
+
 Assert-Pwsh7
 Assert-Administrator
+Enter-CoworkerOperationLock
+try {
 
 # Journal gate: an existing journal blocks every normal rollback; only
 # -RecoverInterrupted (or Upgrade's -InheritedJournal call) may consume one.
@@ -410,6 +643,9 @@ if ($RecoverInterrupted) {
         # it and stop rather than guessing.
         throw "Operation journal at $($journal.Path) cannot be used for recovery: $($_.Exception.Message) The journal was NOT deleted."
     }
+    Assert-CoworkerRecoveryDirContained -RecoveryDir $journalPlan.RecoveryDir
+    # Every recovery run is an explicit, numbered resume attempt. A marker may repeat only inside a new attempt.
+    Add-CoworkerJournalEntry -Entry ('resume-attempt=' + (Get-CoworkerNextResumeAttempt -Entries $journal.Entries))
     $recoveryStage = Get-CoworkerRecoveryStage -Operation $journalPlan.Operation -Phase $journalPlan.Phase
     switch ($recoveryStage) {
         'unchanged' {
@@ -424,6 +660,18 @@ if ($RecoverInterrupted) {
             Write-Host "Interrupted $($journalPlan.Operation) had already committed the new generation; finalized without restoring the previous one." -ForegroundColor Green
             return
         }
+        'compensate' {
+            Invoke-CoworkerCompensationRecovery -Plan $journalPlan -Ops $recoveryOps | Out-Null
+            Complete-CoworkerJournal -Status 'reverted'
+            Write-Host "Interrupted $($journalPlan.Operation) was compensated on disk: the verified pre-rollback state is running and ready." -ForegroundColor Green
+            return
+        }
+        'compensated' {
+            Invoke-CoworkerCompensationRecovery -Plan $journalPlan -Ops $recoveryOps | Out-Null
+            Complete-CoworkerJournal -Status 'reverted'
+            Write-Host "Interrupted $($journalPlan.Operation) was already compensated; the verified pre-rollback state is ready. Database archives were not copied after the service could run." -ForegroundColor Green
+            return
+        }
         'changed' { }
         default {
             throw "Journal phase '$($journalPlan.Phase)' is not a recognised recovery phase for $($journalPlan.Operation) — journal NOT deleted."
@@ -432,22 +680,7 @@ if ($RecoverInterrupted) {
     $RecoveryDir = $journalPlan.RecoveryDir
     $PriorStartMode = $journalPlan.PriorStartMode
     $PriorDelayedAuto = $journalPlan.PriorDelayedAuto
-    if ($journalPlan.RestoreDatabase) { $RestoreDatabase = $true }
-    # When recovering from an upgrade/rollback that already had a recovery
-    # dir, the DB set is restored when the point captured one and the
-    # journal recorded it as needed. A binary swap failure after the binary
-    # changed is also covered by the same complete point.
-    if (-not $journalPlan.RestoreDatabase) {
-        $pointManifest = Join-Path $RecoveryDir 'manifest.txt'
-        if (Test-Path -LiteralPath $pointManifest -PathType Leaf) {
-            $manifestText = [IO.File]::ReadAllText($pointManifest)
-            if ($manifestText -split "`n" -contains 'app.db.backup') {
-                # A complete point with a DB snapshot must restore the data as
-                # well as the binary so recovery never leaves a mixed pair.
-                $RestoreDatabase = $true
-            }
-        }
-    }
+    $RestoreDatabase = Resolve-CoworkerRecoveryDatabaseDecision -Plan $journalPlan -RequestedRestore:$RestoreDatabase
 }
 elseif ($InheritedJournal) {
     # Called from Upgrade on a failed activation: reuse the upgrade journal
@@ -456,6 +689,9 @@ elseif ($InheritedJournal) {
     $journal = Assert-NoCoworkerJournal -AllowedOperations @('upgrade', 'rollback')
     if (-not $journal) {
         $journal = $null
+    }
+    else {
+        Assert-CoworkerInheritedDatabaseDecision -Plan (Get-CoworkerJournalPlan -Journal $journal) -RestoreDatabase ([bool]$RestoreDatabase)
     }
 }
 else {
@@ -656,18 +892,21 @@ if ($svcWmiRb) {
         }
         throw "Service $($script:CoworkerServiceName) is already disabled — enable it before rolling back."
     }
-    # Upgrade-invoked lane: the caller's disable explains the state, and the
-    # caller's capture is the truth about what to restore — not 'Disabled'.
-    if ($PriorStartMode) {
+    # Inherited or recovered lane: the journal's capture is the truth about what to restore — not 'Disabled'.
+    if ($RecoverInterrupted -or $InheritedJournal) {
+        if (-not $PriorStartMode) {
+            throw 'The inherited or recovered journal records no prior start mode — cannot restore the startup policy. No files were changed.'
+        }
         $rollbackStartMode = $PriorStartMode
         $rollbackDelayedAuto = [bool]$PriorDelayedAuto
     }
     else {
-        # Standalone rollback: start the operation journal BEFORE disabling.
+        # Standalone rollback owns its journal: the live state is recorded BEFORE disabling.
         $rollbackPriorState = [string]$svcWmiRb.State
         if ($rollbackPriorState -notin @('Running', 'Stopped')) {
             throw "Service state is '$rollbackPriorState' (transitional) — wait for it to settle before rolling back; no change was made."
         }
+        Assert-CoworkerServiceAvailableForOperation -StartMode ([string]$rollbackStartMode) -State $rollbackPriorState -Operation 'a rollback'
         Start-CoworkerJournal -Operation 'rollback' -Fields (New-CoworkerRollbackJournalFields `
             -PriorStartMode ([string]$rollbackStartMode) -PriorDelayedAuto ([bool]$rollbackDelayedAuto) `
             -PriorState $rollbackPriorState -RecoveryDir $RecoveryDir -RestoreDatabase ([bool]$RestoreDatabase))
@@ -884,6 +1123,13 @@ try {
     # Candidate verification INSIDE the transaction: a binary that copies fine
     # but never becomes ready is a failed rollback, and leaving it installed
     # would strand the service in a non-serving state with the archive unused.
+    # A recovery whose journal recorded a Stopped service must not start it: the
+    # swap is complete, so it is closed offline and verification is left pending.
+    if ($RecoverInterrupted -and $journalPlan.PriorState -ceq 'Stopped') {
+        Invoke-CoworkerStoppedRecoveryCompletion -Plan $journalPlan -Ops $recoveryOps | Out-Null
+        Write-Host 'Recovered offline: the service was recorded as Stopped and was NOT started. Verification pending: start it and confirm readiness manually.' -ForegroundColor Yellow
+        return
+    }
     Write-Step 'Starting and verifying the restored version'
     # Re-enable BEFORE starting: a disabled service refuses Start-Service (SCM
     # error 1058). The swap is complete at this point — a crash-restart now is
@@ -932,6 +1178,36 @@ catch {
     }
     Invoke-CoworkerRollbackRestartGate -Owned $ownsJournal -FailureReason "Rollback activation failed ($activationError)." -HeldState 'stopped, startup type Disabled' -Restart {
     $revertFailed = $false
+    # Complete restore inventory BEFORE the first compensating write. Every archive is
+    # hashed here, and the 'started' marker is recorded last: a crash before it leaves
+    # the pre-rollback markers, a crash after it resumes from this inventory.
+    $compensationTargets = [System.Collections.Generic.List[object]]::new()
+    foreach ($pair in @($archivedPairs)) {
+        $pairKind = if ($pair.Live -ceq $targetExe) { 'bin' } else { 'db' }
+        $compensationTargets.Add([pscustomobject]@{ Kind = $pairKind; Live = $pair.Live; Archive = $pair.Archive })
+    }
+    foreach ($name in $archivedScripts) {
+        $compensationTargets.Add([pscustomobject]@{ Kind = 'script'; Live = (Join-Path $script:CoworkerAppRoot $name); Archive = (Join-Path $scriptArchiveDir $name) })
+    }
+    if ($parserArchivePath) {
+        $compensationTargets.Add([pscustomobject]@{ Kind = 'parser'; Live = $liveParserRb; Archive = $parserArchivePath })
+    }
+    $compensationAbsent = [System.Collections.Generic.List[object]]::new()
+    foreach ($name in $absentScripts) {
+        $compensationAbsent.Add([pscustomobject]@{ Kind = 'script'; Live = (Join-Path $script:CoworkerAppRoot $name) })
+    }
+    if ($parserOriginallyAbsent) {
+        $compensationAbsent.Add([pscustomobject]@{ Kind = 'parser'; Live = $liveParserRb })
+    }
+    foreach ($absent in @($absentMembers)) {
+        if (-not $absent) { continue }
+        $absentKind = if ($absent -ceq $targetExe) { 'bin' } else { 'db' }
+        $compensationAbsent.Add([pscustomobject]@{ Kind = $absentKind; Live = $absent })
+    }
+    foreach ($line in (New-CoworkerCompensationInventoryLines -Targets $compensationTargets -Absent $compensationAbsent)) {
+        Add-CoworkerJournalEntry -Entry $line
+    }
+    Add-CoworkerJournalEntry -Entry 'phase=rollback-compensation-started'
     foreach ($name in $archivedScripts) {
         $dest = Join-Path $script:CoworkerAppRoot $name
         try {
@@ -996,6 +1272,21 @@ catch {
     if ($revertFailed) {
         throw "Rollback failed AND the pre-rollback state could not be fully restored — the service is stopped and the system is in a mixed state. Review the archived copies (*$archiveSuffix) and repair manually before starting. Original error: $activationError"
     }
+    # Every restored target must equal its archive copy and every absent member must be
+    # gone before the service can start. The database is checked here only, before start.
+    foreach ($target in $compensationTargets) {
+        $archiveSha = (Get-FileHash -LiteralPath $target.Archive -Algorithm SHA256).Hash
+        $liveSha = (Get-FileHash -LiteralPath $target.Live -Algorithm SHA256).Hash
+        if ($liveSha -cne $archiveSha) {
+            throw "Reverted $($target.Live) does not match its archived copy - the service was not started. Original error: $activationError"
+        }
+    }
+    foreach ($member in $compensationAbsent) {
+        if (Test-Path -LiteralPath $member.Live -PathType Leaf) {
+            throw "$($member.Live) survived the reversion - the service was not started. Original error: $activationError"
+        }
+    }
+    Add-CoworkerJournalEntry -Entry 'phase=rollback-compensation-verified'
     # Same 1058 rule as the activation lane: the service is still disabled
     # here, so re-enable before asking SCM to start it. The reverted file set
     # is complete and verified, so a crash-restart is ordinary recovery.
@@ -1011,6 +1302,10 @@ catch {
     catch {
         throw "Pre-rollback state restored and verified on disk, but the service did not reach readiness: $($_.Exception.Message) — inspect logs before starting it manually. Original rollback error: $activationError"
     }
+    # Verified ready. An owned journal closes as terminal; an inherited one stays for its
+    # caller, and recovery from 'compensated' finalizes it without replaying the archives.
+    Add-CoworkerJournalEntry -Entry 'phase=rollback-compensation-ready'
+    if ($ownsJournal) { Complete-CoworkerJournal -Status 'reverted' }
     throw "Rollback failed and was reverted to the pre-rollback state (verified ready): $activationError"
     }
 }
@@ -1064,3 +1359,12 @@ elseif ($ownsJournal) {
 # InheritedJournal: the calling Upgrade completes its own journal after this returns.
 
 Write-Host "Rollback complete. Running version: $restoredVersion — readiness verified." -ForegroundColor Green
+}
+catch {
+    # Any failure while a journal is open holds the service: stopped and startup disabled, verified.
+    Invoke-CoworkerRecoveryHold | Out-Null
+    throw
+}
+finally {
+    Exit-CoworkerOperationLock
+}

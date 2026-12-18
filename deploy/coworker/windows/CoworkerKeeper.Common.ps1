@@ -151,13 +151,84 @@ function Start-CoworkerJournal {
     finally { $fs.Close() }
 }
 
+# Validates new journal lines against the journal already on disk. A record is never
+# silently dropped: a missing journal, a closed journal, a status key written by hand,
+# a malformed key or a repeated phase marker all fail before anything is written.
+# Validates the ordered history of a journal, record by record. A resume-attempt
+# number runs 1..N with no gaps. A phase marker may recur only in a later resume
+# attempt (an explicit retry), never twice within one attempt. Nothing may follow a
+# terminal status. Keys and phase names are plain tokens. Tampered or reordered
+# history is refused, never interpreted.
+function Test-CoworkerJournalSequence {
+    param([AllowEmptyCollection()] [string[]] $Lines = @())
+    $attempt = 0
+    $phasesThisAttempt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $terminal = $false
+    foreach ($line in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($terminal) { throw "Journal has a record after its terminal status: '$line'." }
+        if ($line -notmatch '^([A-Za-z0-9_.-]+)=(.*)$') { throw "Journal line '$line' is malformed." }
+        $key = $Matches[1]
+        $value = $Matches[2]
+        if ($key -ceq 'resume-attempt') {
+            if ($value -cne [string]($attempt + 1)) {
+                throw "Journal resume-attempt '$value' is out of sequence; expected $($attempt + 1)."
+            }
+            $attempt++
+            $phasesThisAttempt.Clear()
+        }
+        elseif ($key -ceq 'phase') {
+            if ($value -notmatch '^[a-z][a-z0-9-]*$') { throw "Journal phase '$value' is malformed." }
+            if (-not $phasesThisAttempt.Add($value)) {
+                throw "Journal phase '$value' repeats within resume attempt $attempt; a repeated marker is ambiguous."
+            }
+        }
+        elseif ($key -ceq 'status') {
+            if ($value -notmatch '^[a-z][a-z-]*$') { throw "Journal status '$value' is malformed." }
+            if ($value -cne 'in-progress') { $terminal = $true }
+        }
+    }
+}
+
+# The next resume attempt number is one past the attempts already recorded.
+function Get-CoworkerNextResumeAttempt {
+    param([AllowEmptyCollection()] [string[]] $Entries = @())
+    $count = @($Entries | Where-Object { $_ -cmatch '^resume-attempt=' }).Count
+    return ($count + 1)
+}
+
+# Validates new journal lines against the journal already on disk. A record is never
+# silently dropped: a missing journal, a closed journal, a hand-written status, a
+# malformed key or an out-of-sequence marker all fail before anything is written.
+function Assert-CoworkerJournalAppend {
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string[]] $Lines)
+    $existing = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    $existingLines = @($existing -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^([A-Za-z0-9_.-]+)=') {
+            throw "Journal line '$line' is malformed: expected key=value with a plain key."
+        }
+        if ($Matches[1] -ceq 'status') {
+            throw "Journal status is written only by Complete-CoworkerJournal; refusing to append 'status='."
+        }
+    }
+    try {
+        Test-CoworkerJournalSequence -Lines @($existingLines + $Lines)
+    }
+    catch {
+        throw "Refusing to append to ${Path}: $($_.Exception.Message)"
+    }
+}
+
 function Add-CoworkerJournalEntry {
     param(
         [string] $Entry,
         [System.Collections.IDictionary] $Fields
     )
     $path = Get-CoworkerJournalPath
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Operation journal $path is missing; refusing to record a change without its recovery record."
+    }
     $lines = @()
     if ($PSBoundParameters.ContainsKey('Entry')) {
         if ($Entry -match "[`r`n]") { throw 'Journal entry must be a single line.' }
@@ -169,6 +240,7 @@ function Add-CoworkerJournalEntry {
         }
     }
     if ($lines.Count -eq 0) { return }
+    Assert-CoworkerJournalAppend -Path $path -Lines $lines
     # Append and FLUSH TO DISK: AppendAllText leaves the bytes in the OS cache,
     # so a power loss could leave the journal header but not the recovery data
     # it promises. A crash-safe record must reach the platter before the next
@@ -212,6 +284,12 @@ function Get-CoworkerJournal {
             throw "Journal $Path is malformed at line ${lineNo}: invalid field key."
         }
         $fields[$key] = $value
+    }
+    try {
+        Test-CoworkerJournalSequence -Lines @($entries)
+    }
+    catch {
+        throw "Journal $Path is tampered or out of order: $($_.Exception.Message)"
     }
     if (-not $fields.Contains('operation') -or [string]::IsNullOrWhiteSpace([string]$fields['operation'])) {
         throw "Journal $Path is missing an operation record."
@@ -276,6 +354,252 @@ function Complete-CoworkerJournal {
     if (Test-Path -LiteralPath $path -PathType Leaf) {
         throw "Journal $path could not be removed — delete it manually before the next operation; a leftover status=completed journal blocks retries."
     }
+}
+
+# Recovery failure hold. An open journal means the generation is unverified, so the
+# service is held: startup disabled first (so a reboot cannot start it), then stopped,
+# then both verified. The original start mode and prior state stay in the journal, and
+# the journal is never rewritten beyond a hold record. Every failure is reported as
+# hold-failed; nothing is swallowed.
+function New-CoworkerHoldOps {
+    $serviceName = $script:CoworkerServiceName
+    return @{
+        SetStartMode    = { Set-CoworkerServiceStartMode -ScStartMode 'disabled' }
+        StopService     = { Stop-Service -Name $serviceName -Force -ErrorAction Stop }
+        GetServiceState = {
+            $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
+            if (-not $svc) { throw "Service $serviceName configuration is unreadable." }
+            [pscustomobject]@{ StartMode = [string]$svc.StartMode; State = [string]$svc.State }
+        }
+    }
+}
+
+function Invoke-CoworkerRecoveryHold {
+    param([hashtable] $Ops = $null)
+    if ($null -eq $Ops) { $Ops = New-CoworkerHoldOps }
+    $path = Get-CoworkerJournalPath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'not-required' }
+    try {
+        $journal = Get-CoworkerJournal -Path $path
+        if ([string]$journal.Fields['status'] -cne 'in-progress') { return 'not-required' }
+    }
+    catch {
+        # An unreadable or tampered journal is still an open recovery record: hold.
+    }
+    $problems = [System.Collections.Generic.List[string]]::new()
+    try { & $Ops.SetStartMode 'disabled' }
+    catch { $problems.Add("startup type could not be disabled ($($_.Exception.Message))") }
+    try { & $Ops.StopService }
+    catch { $problems.Add("stop failed ($($_.Exception.Message))") }
+    try {
+        $observed = & $Ops.GetServiceState
+        if ([string]$observed.State -cne 'Stopped') { $problems.Add("service reads '$($observed.State)', not Stopped") }
+        if ([string]$observed.StartMode -cne 'Disabled') { $problems.Add("startup reads '$($observed.StartMode)', not Disabled") }
+    }
+    catch { $problems.Add("state could not be read ($($_.Exception.Message))") }
+    $verdict = if ($problems.Count -eq 0) { 'held' } else { 'hold-failed' }
+    $record = if ($verdict -eq 'held') { 'hold=verified-disabled-stopped' } else { 'hold=unverified' }
+    try { Add-CoworkerJournalEntry -Entry $record }
+    catch { Write-Host "WARNING: could not record the hold in the journal ($($_.Exception.Message))." -ForegroundColor Red }
+    if ($verdict -eq 'held') {
+        Write-Host 'Recovery did not complete. The service is verified stopped and disabled; the journal and recovery point are kept for -RecoverInterrupted.' -ForegroundColor Red
+    }
+    else {
+        Write-Host "WARNING: the hold is NOT verified: $($problems -join '; '). Stop and disable the service manually before anything else." -ForegroundColor Red
+    }
+    return $verdict
+}
+
+# Refuses an operation on a service an operator stopped or disabled on purpose.
+# Journal-directed recovery is a separate lane and does not use this check.
+function Assert-CoworkerServiceAvailableForOperation {
+    param(
+        [Parameter(Mandatory)] [string] $StartMode,
+        [Parameter(Mandatory)] [string] $State,
+        [Parameter(Mandatory)] [string] $Operation
+    )
+    if ($StartMode -ceq 'Disabled') {
+        throw "Service is Disabled, which was left deliberately. Enable it yourself before $Operation; no change was made."
+    }
+    if ($State -ceq 'Stopped') {
+        throw "Service is intentionally stopped. $Operation refuses a stopped service: restore normal operation first; no change was made."
+    }
+}
+
+# Proves deployment roots are safe BEFORE any mutation: no link or junction on any
+# existing ancestor of a destination, destinations disjoint from each other's roots and
+# from incumbent roots, and logs and backups held inside the config root.
+function Assert-CoworkerDeploymentPathsSafe {
+    param(
+        [Parameter(Mandatory)] [string] $AppRoot,
+        [Parameter(Mandatory)] [string] $ConfigRoot,
+        [Parameter(Mandatory)] [string] $IncumbentAppRoot,
+        [Parameter(Mandatory)] [string] $IncumbentWorkDir
+    )
+    $destinations = [ordered]@{
+        AppRoot    = $AppRoot
+        ConfigRoot = $ConfigRoot
+        Versions   = (Join-Path $AppRoot 'versions')
+        Logs       = (Join-Path $ConfigRoot 'logs')
+        Backups    = (Join-Path $ConfigRoot 'backups')
+    }
+    foreach ($name in $destinations.Keys) {
+        $path = [string]$destinations[$name]
+        if (-not [IO.Path]::IsPathRooted($path)) { throw "$name path '$path' is not absolute." }
+        Assert-CoworkerNoReparsePointOnPath -Path $path
+    }
+    if (-not (Test-CoworkerPathsDisjoint $AppRoot $ConfigRoot)) {
+        throw "AppRoot '$AppRoot' and ConfigRoot '$ConfigRoot' overlap."
+    }
+    if (-not (Test-CoworkerPathWithin $destinations.Logs $ConfigRoot) -or -not (Test-CoworkerPathWithin $destinations.Backups $ConfigRoot)) {
+        throw 'logs and backups must be inside the config root.'
+    }
+    foreach ($incumbent in @($IncumbentAppRoot, $IncumbentWorkDir)) {
+        foreach ($candidate in @($AppRoot, $ConfigRoot)) {
+            if (-not (Test-CoworkerPathsDisjoint $candidate $incumbent)) {
+                throw "'$candidate' overlaps incumbent root '$incumbent'."
+            }
+        }
+    }
+}
+
+# Refuses any existing payload destination that is a symbolic link or junction,
+# including a dangling direct file link. Get-Item sees the link itself where
+# Test-Path would report it absent, so a redirect cannot hide from the check.
+function Assert-CoworkerPayloadTargetsSafe {
+    param(
+        [Parameter(Mandatory)] [string] $AppRoot,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $Targets
+    )
+    Assert-CoworkerNoReparsePointOnPath -Path $AppRoot
+    foreach ($target in $Targets) {
+        $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if ($null -eq $existing) { continue }
+        if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Payload destination $target is a symbolic link or junction. Refusing to write through a redirect; no change was made."
+        }
+    }
+}
+
+# Refuses a copy that would exhaust its volume. Required bytes are the caller's
+# budget for every copy it makes on that volume at once.
+function Assert-CoworkerVolumeBudget {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [long] $RequiredBytes,
+        [long] $AvailableBytes = -1
+    )
+    if ($AvailableBytes -lt 0) {
+        $measured = Get-CoworkerAvailableFreeBytes -Path $Path
+        if ($null -eq $measured) { throw "Could not determine free space for $Path. Refusing to copy." }
+        $AvailableBytes = [long]$measured
+    }
+    if ($AvailableBytes -lt $RequiredBytes) {
+        throw "Free space on the volume of $Path is $AvailableBytes bytes, below the $RequiredBytes bytes required for this copy. No copy was made."
+    }
+}
+
+# Machine-wide mutation lock. The outermost operation acquires it; nested calls in the
+# same process only increase the depth. The OS releases it when the owning process
+# exits, and the journal check that follows acquisition decides whether an abandoned
+# operation needs recovery.
+$script:CoworkerOperationLockName = 'Global\CPAUsageKeeperCoworkerDeployment'
+
+# Only Administrators and SYSTEM may hold or observe the lock. A lock object that
+# already exists with any other access is treated as hostile, not reused.
+$script:CoworkerOperationLockAllowedSids = @('S-1-5-32-544', 'S-1-5-18')
+
+function New-CoworkerOperationLockSecurity {
+    $security = [System.Security.AccessControl.MutexSecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $script:CoworkerOperationLockAllowedSids) {
+        $rule = [System.Security.AccessControl.MutexAccessRule]::new(
+            [System.Security.Principal.SecurityIdentifier]::new($sid),
+            [System.Security.AccessControl.MutexRights]::FullControl,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+        $security.AddAccessRule($rule)
+    }
+    return $security
+}
+
+# Pure check of a lock object's access rules as (Sid, Type) pairs. Every rule must be
+# an Allow for an allowed SID, and Administrators must be present.
+function Test-CoworkerOperationLockAclShape {
+    param([AllowEmptyCollection()] [object[]] $Rules = @())
+    $allowed = $script:CoworkerOperationLockAllowedSids
+    $sawAdministrators = $false
+    foreach ($rule in @($Rules)) {
+        if ([string]$rule.Type -cne 'Allow') {
+            return [pscustomobject]@{ Ok = $false; Reason = "lock grants a non-Allow rule to $($rule.Sid)" }
+        }
+        if ($allowed -cnotcontains [string]$rule.Sid) {
+            return [pscustomobject]@{ Ok = $false; Reason = "lock is accessible to unexpected principal $($rule.Sid)" }
+        }
+        if ([string]$rule.Sid -ceq 'S-1-5-32-544') { $sawAdministrators = $true }
+    }
+    if (-not $sawAdministrators) {
+        return [pscustomobject]@{ Ok = $false; Reason = 'lock has no Administrators rule' }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = '' }
+}
+
+# Acquires the machine-wide lock. Same-process nested calls share one ownership by
+# depth; the outermost owner must pair this with Exit-CoworkerOperationLock.
+function Enter-CoworkerOperationLock {
+    param([string] $Name = $script:CoworkerOperationLockName)
+    if ($null -ne $global:CoworkerOperationLock) {
+        if ($global:CoworkerOperationLock.Name -cne $Name) {
+            throw "Operation lock is already held as '$($global:CoworkerOperationLock.Name)'; refusing a second lock '$Name' in the same process."
+        }
+        $global:CoworkerOperationLock.Depth++
+        return
+    }
+    $created = $false
+    if ($IsWindows) {
+        # MutexAcl.Create is the supported constructor that accepts a MutexSecurity.
+        $mutex = [System.Threading.MutexAcl]::Create($false, $Name, [ref]$created, (New-CoworkerOperationLockSecurity))
+    }
+    else {
+        $mutex = [System.Threading.Mutex]::new($false, $Name, [ref]$created)
+    }
+    if (-not $created -and $IsWindows) {
+        $existingSecurity = [System.Threading.ThreadingAclExtensions]::GetAccessControl($mutex)
+        $rules = @($existingSecurity.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+            ForEach-Object { [pscustomobject]@{ Sid = [string]$_.IdentityReference.Value; Type = [string]$_.AccessControlType } })
+        $shape = Test-CoworkerOperationLockAclShape -Rules $rules
+        if (-not $shape.Ok) {
+            $mutex.Dispose()
+            throw "A pre-existing deployment lock ($Name) is unsafe: $($shape.Reason). Refusing to proceed; remove the unexpected object before retrying. No change was made."
+        }
+    }
+    $acquired = $false
+    try {
+        $acquired = $mutex.WaitOne(0)
+    }
+    catch [System.Threading.AbandonedMutexException] {
+        # The previous owner exited without releasing. Ownership now belongs to us;
+        # the caller's journal check decides whether that operation needs recovery.
+        $acquired = $true
+    }
+    catch {
+        $mutex.Dispose()
+        throw
+    }
+    if (-not $acquired) {
+        $mutex.Dispose()
+        throw "Another Coworker Keeper deployment operation holds the machine-wide lock ($Name). Wait for it to finish, then retry. No change was made."
+    }
+    $global:CoworkerOperationLock = [pscustomobject]@{ Name = $Name; Mutex = $mutex; Depth = 1 }
+}
+
+function Exit-CoworkerOperationLock {
+    $lock = $global:CoworkerOperationLock
+    if ($null -eq $lock) { return }
+    $lock.Depth--
+    if ($lock.Depth -gt 0) { return }
+    $global:CoworkerOperationLock = $null
+    $lock.Mutex.ReleaseMutex()
+    $lock.Mutex.Dispose()
 }
 
 # Pinned upstream artifacts. Hashes are verified at every install/upgrade;
@@ -1543,7 +1867,9 @@ function Test-CoworkerPortCovered {
         $activeProfiles = @(Get-NetConnectionProfile -ErrorAction Stop | ForEach-Object {
             if ($_.NetworkCategory -eq 'DomainAuthenticated') { 'Domain' } else { "$($_.NetworkCategory)" }
         })
-        if ($activeProfiles.Count -eq 0) { $activeProfiles = @('Private') }
+        # No known active profile means coverage cannot be proven. Falling back to
+        # Private would let an unknown network read as a trusted one.
+        if ($activeProfiles.Count -eq 0) { return $false }
 
         $allowRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop)
         foreach ($rule in $allowRules) {
@@ -1770,20 +2096,21 @@ function Test-CoworkerFirewallRuleOwned {
     # one as foreign.
     if (-not [string]::Equals($Rule.Name, $expectedName, [System.StringComparison]::Ordinal)) { return $false }
     if ($Rule.Direction -ne 'Inbound') { return $false }
+    # Ownership is an exact allow on the Private profile. A same-name Block rule
+    # or one that drifted to another profile is foreign: it must never be read as
+    # ours, and never be rewritten into an allow.
+    if ("$($Rule.Action)" -ne 'Allow') { return $false }
+    if ("$($Rule.Enabled)" -notin @('True', 'true')) { return $false }
+    if ("$($Rule.Profile)" -ne 'Private') { return $false }
     $portFilter = $Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
     # TCP by name or by its numeric form — the API returns either, and a
     # numeric 6 must count as TCP here exactly as it does in the coverage test.
     if (-not $portFilter -or "$($portFilter.Protocol)" -notin @('TCP', '6')) { return $false }
     $lp = $portFilter.LocalPort
     if (-not $lp -or "$lp" -eq 'Any') { return $false }
-    foreach ($piece in ((@($lp) -join ',') -split ',')) {
-        $piece = $piece.Trim()
-        if ($piece -match '^(\d+)-(\d+)$') {
-            if ($Port -ge [int]$Matches[1] -and $Port -le [int]$Matches[2]) { return $true }
-        }
-        elseif ($piece -match '^\d+$' -and [int]$piece -eq $Port) { return $true }
-    }
-    return $false
+    # Exact port: a range or list that merely includes the port is not this rule.
+    $pieces = @((@($lp) -join ',') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    return ($pieces.Count -eq 1 -and $pieces[0] -ceq "$Port")
 }
 
 # Block-rule test: same shape checks, but the question is OVERLAP — a block
@@ -1970,11 +2297,42 @@ function Assert-CoworkerProtectedDirectoryAtPath {
 # A missing directory is created with its protected DACL in the same call
 # (FileSystemAclExtensions.Create), so it never exists unprotected. Whether it was
 # created here or concurrently, it is read back and verified, never rewritten.
+# Split-Path rejects -LiteralPath combined with -Parent in pwsh 7. GetDirectoryName
+# is the literal equivalent and returns $null at a root.
+function Get-CoworkerParentDirectory {
+    param([Parameter(Mandatory)] [string] $Path)
+    return [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+}
+
+# Refuses a path whose existing components include a symbolic link or junction, so a
+# protected directory is never created or trusted through a redirect.
+function Assert-CoworkerNoReparsePointOnPath {
+    param([Parameter(Mandatory)] [string] $Path)
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Path component $current is a symbolic link or junction. Refusing to use $Path through a redirect."
+            }
+        }
+        $current = Get-CoworkerParentDirectory -Path $current
+    }
+}
+
+# Mirrors internal/coworkersync ensureStagingSpace: a staged database copy needs
+# ceil(1.25 x (database + WAL)) bytes on the target volume.
+function Get-CoworkerRequiredStagingBytes {
+    param([Parameter(Mandatory)] [long] $DatabaseBytes, [long] $WalBytes = 0)
+    return [long][math]::Ceiling(([double]($DatabaseBytes + $WalBytes)) * 1.25)
+}
+
 function New-CoworkerProtectedDirectory {
     param([Parameter(Mandatory)] [string] $Path)
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         throw "Protected directory path $Path is an existing file."
     }
+    Assert-CoworkerNoReparsePointOnPath -Path $Path
     $onWindows = ($IsWindows -or $env:OS -eq 'Windows_NT')
     if (-not $onWindows) {
         if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
@@ -1983,7 +2341,7 @@ function New-CoworkerProtectedDirectory {
         return $Path
     }
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
-        $parent = Split-Path -LiteralPath $Path -Parent
+        $parent = Get-CoworkerParentDirectory -Path $Path
         if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
             New-Item -ItemType Directory -Path $parent -ErrorAction Stop | Out-Null
         }
@@ -2694,11 +3052,315 @@ function Get-CoworkerAvailableFreeBytes {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Protected deployment state. These files live OUTSIDE the replaceable release
+# folder, so an upgrade or rollback of scripts cannot silently widen or reset
+# the approved exposure or erase the record of what a guided install created.
+# ---------------------------------------------------------------------------
+$script:CoworkerProtectedStateRoot = 'C:\ProgramData\CPAUsageKeeperCoworker'
+$script:CoworkerNetworkScopePath = "$($script:CoworkerProtectedStateRoot)\network-scope.json"
+$script:CoworkerOwnershipReceiptPath = "$($script:CoworkerProtectedStateRoot)\install-receipt.json"
+$script:CoworkerMaxApprovedScopeAddresses = 256
+$script:CoworkerOwnerName = 'Manage-CoworkerKeeper'
+# Keys the derive step overrides and the coworker-only keys it adds. The
+# install script builds its hashtables from these names; a static contract test
+# in Test-CoworkerGuidedDeployment.ps1 keeps both lists identical.
+$script:CoworkerEnvOverrideKeys = @(
+    'APP_HOST', 'APP_PORT', 'WORK_DIR', 'TLS_ENABLED', 'AUTH_ENABLED', 'LOGIN_PASSWORD',
+    'CPA_BASE_URL', 'CPA_MANAGEMENT_KEY', 'CPA_REQUEST_LOG_ACCESS_ENABLED'
+)
+$script:CoworkerEnvOnlyKeys = @(
+    'MAIN_SQLITE_PATH', 'SYNC_INTERVAL', 'SYNC_READ_OVERLAP', 'SYNC_STALE_AFTER', 'SYNC_REPAIR_LOOKBACK',
+    'CREDIT_MANAGER_BASE_URL', 'CREDIT_MANAGER_ADMIN_KEY', 'PRICING_STALE_AFTER', 'COWORKER_REVALIDATE_INTERVAL',
+    'CONNECTED_ACCOUNTS_PAGE_SIZE', 'CONNECTED_ACCOUNTS_MAX_PAGES', 'CONNECTED_ACCOUNTS_MAX_ACCOUNTS'
+)
+
+function Get-CoworkerEnvOverriddenKeyNames {
+    return @($script:CoworkerEnvOverrideKeys) + @($script:CoworkerEnvOnlyKeys)
+}
+
+function ConvertTo-CoworkerIPv4Text {
+    param([Parameter(Mandatory)] [double] $Value)
+    $n = [uint32]$Value
+    return '{0}.{1}.{2}.{3}' -f (($n -shr 24) -band 255), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255)
+}
+
+# Accepts exactly one IPv4 host, one CIDR block, or one explicit a-b range.
+# Canonical text keeps the operator's form so the firewall rule's reported
+# RemoteAddress compares equal to it. Refuses Any and anything wider than the
+# approved address budget.
+function ConvertTo-CoworkerNetworkScope {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Text)
+    $trimmed = $Text.Trim()
+    if ($trimmed -eq '' -or $trimmed -ieq 'Any' -or $trimmed -eq '*') {
+        throw "Scope '$trimmed' is refused: give one IPv4 host, one CIDR block, or one a-b range."
+    }
+    $range = ConvertTo-IPv4Range -Token $trimmed
+    if ($null -eq $range) {
+        throw "Scope '$trimmed' is not one IPv4 host, CIDR block, or a-b range."
+    }
+    $count = [double]($range.End - $range.Start + 1)
+    if ($count -gt $script:CoworkerMaxApprovedScopeAddresses) {
+        throw "Scope '$trimmed' covers $count addresses; the approved limit is $($script:CoworkerMaxApprovedScopeAddresses)."
+    }
+    $canonical = if ($trimmed -match '/') {
+        $prefixBits = 32
+        $blockAddresses = [double]1
+        while ($blockAddresses -lt $count) { $blockAddresses *= 2; $prefixBits-- }
+        "$(ConvertTo-CoworkerIPv4Text $range.Start)/$prefixBits"
+    }
+    elseif ($trimmed -match '-') {
+        "$(ConvertTo-CoworkerIPv4Text $range.Start)-$(ConvertTo-CoworkerIPv4Text $range.End)"
+    }
+    else {
+        ConvertTo-CoworkerIPv4Text $range.Start
+    }
+    return [pscustomobject]@{
+        Canonical = $canonical
+        First     = ConvertTo-CoworkerIPv4Text $range.Start
+        Last      = ConvertTo-CoworkerIPv4Text $range.End
+        Count     = [int]$count
+        Start     = [double]$range.Start
+        End       = [double]$range.End
+    }
+}
+
+# Adapters: objects with IPAddress, PrefixLength and Category ('Private' or other).
+# The scope passes only when BOTH ends fall inside one connected subnet whose
+# network profile is Private.
+function Test-CoworkerScopeInConnectedPrivateSubnet {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Scope,
+        [AllowEmptyCollection()] [object[]] $Adapters = @()
+    )
+    foreach ($adapter in @($Adapters)) {
+        if ("$($adapter.Category)" -cne 'Private') { continue }
+        $address = ConvertTo-IPv4Range -Token ([string]$adapter.IPAddress)
+        $prefix = [int]$adapter.PrefixLength
+        if ($null -eq $address -or $prefix -lt 0 -or $prefix -gt 32) { continue }
+        $blockSize = [math]::Pow(2, 32 - $prefix)
+        $subnetStart = $address.Start - ($address.Start % $blockSize)
+        $subnetEnd = $subnetStart + $blockSize - 1
+        if ($Scope.Start -ge $subnetStart -and $Scope.End -le $subnetEnd) {
+            return [pscustomobject]@{ Ok = $true; Subnet = "$(ConvertTo-CoworkerIPv4Text $subnetStart)/$prefix"; Reason = '' }
+        }
+    }
+    return [pscustomobject]@{
+        Ok     = $false
+        Subnet = ''
+        Reason = "Scope $($Scope.Canonical) is not inside one directly connected Private-profile subnet on this host."
+    }
+}
+
+function Get-CoworkerConnectedIPv4Adapters {
+    $categories = @{}
+    foreach ($profile in @(Get-NetConnectionProfile -ErrorAction Stop)) {
+        $categories[[int]$profile.InterfaceIndex] = [string]$profile.NetworkCategory
+    }
+    $adapters = [System.Collections.Generic.List[object]]::new()
+    foreach ($address in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop)) {
+        $category = $categories[[int]$address.InterfaceIndex]
+        $adapters.Add([pscustomobject]@{
+                IPAddress    = [string]$address.IPAddress
+                PrefixLength = [int]$address.PrefixLength
+                Category     = [string]$category
+            })
+    }
+    return , $adapters.ToArray()
+}
+
+function Read-CoworkerProtectedNetworkScope {
+    param([string] $Path = $script:CoworkerNetworkScopePath)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        throw "Protected network scope path $Path is a directory."
+    }
+    Assert-CoworkerNoReparsePointOnPath -Path $Path
+    try {
+        $document = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Protected network scope $Path is not valid JSON. Refusing to guess the approved exposure."
+    }
+    if ($document.Schema -ne 1 -or $document.Scope -isnot [string]) {
+        throw "Protected network scope $Path has an unsupported shape. Refusing to guess the approved exposure."
+    }
+    $parsed = ConvertTo-CoworkerNetworkScope -Text $document.Scope
+    if ($parsed.Canonical -cne $document.Scope) {
+        throw "Protected network scope $Path is not in canonical form. Re-approve the scope."
+    }
+    return $parsed
+}
+
+function Save-CoworkerProtectedNetworkScope {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Scope,
+        [string] $Path = $script:CoworkerNetworkScopePath
+    )
+    $parsed = ConvertTo-CoworkerNetworkScope -Text $Scope.Canonical
+    New-CoworkerProtectedDirectory -Path (Split-Path -Path $Path -Parent) | Out-Null
+    $json = [ordered]@{ Schema = 1; Scope = $parsed.Canonical } | ConvertTo-Json -Compress
+    Write-CoworkerProtectedText -Path $Path -Text $json
+}
+
+function Read-CoworkerOwnershipReceipt {
+    param([string] $Path = $script:CoworkerOwnershipReceiptPath)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        throw "Ownership receipt path $Path is a directory."
+    }
+    Assert-CoworkerNoReparsePointOnPath -Path $Path
+    try {
+        $receipt = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Ownership receipt $Path is not valid JSON. Do not remove artifacts until it is reconciled."
+    }
+    if ($receipt.Schema -ne 1 -or $receipt.Owner -cne $script:CoworkerOwnerName) {
+        throw "Ownership receipt $Path has an unsupported owner or schema."
+    }
+    return $receipt
+}
+
+function Write-CoworkerOwnershipReceipt {
+    param(
+        [Parameter(Mandatory)] [hashtable] $Receipt,
+        [string] $Path = $script:CoworkerOwnershipReceiptPath
+    )
+    New-CoworkerProtectedDirectory -Path (Split-Path -Path $Path -Parent) | Out-Null
+    $document = [ordered]@{ Schema = 1; Owner = $script:CoworkerOwnerName }
+    foreach ($key in $Receipt.Keys) { $document[$key] = $Receipt[$key] }
+    Write-CoworkerProtectedText -Path $Path -Text (ConvertTo-Json -InputObject $document -Depth 6)
+}
+
 # Called once at dot-source end — the grammar check needs ConvertTo-IPv4Range,
 # which is defined above, so it cannot run earlier in this file.
 if ($script:CoworkerAllowedRemoteAddress -ne 'Any') {
     $scopeProbe = ConvertTo-IPv4Range -Token $script:CoworkerAllowedRemoteAddress
     if ($null -eq $scopeProbe) {
         throw "CoworkerAllowedRemoteAddress '$($script:CoworkerAllowedRemoteAddress)' is not a parseable IPv4 address, range, or CIDR — only 'Any' or a valid IPv4 spelling is supported."
+    }
+}
+
+# An approved scope persisted by a guided install overrides the release default
+# for every consumer that dot-sources this file: registration, firewall probes,
+# deployment gates, upgrade and rollback. Absent file keeps the direct-CLI default.
+$persistedScope = Read-CoworkerProtectedNetworkScope
+if ($null -ne $persistedScope) {
+    $script:CoworkerAllowedRemoteAddress = $persistedScope.Canonical
+}
+
+# ---------------------------------------------------------------------------
+# Removal decisions. Pure functions decide from facts the caller already read, so the
+# uninstall script gathers facts and acts only on the result, and tests exercise the rules
+# with inert fixtures. Nothing here changes the host.
+# ---------------------------------------------------------------------------
+
+# Boundary: the <id> element of the installed winsw.xml, or '' when absent or unreadable.
+function Get-CoworkerWinSwIdentifier {
+    param([Parameter(Mandatory)] [string] $AppRoot)
+    $path = Join-Path $AppRoot 'winsw.xml'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return '' }
+    try {
+        $document = [xml]([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))
+        return [string]$document.service.id
+    }
+    catch { return '' }
+}
+
+# Boundary: SCM registration facts for the coworker service. Returns $null when SCM holds no
+# record. Throws when the record cannot be read, so the caller refuses instead of guessing.
+function Get-CoworkerServiceRegistration {
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction Stop
+    if (-not $service) { return $null }
+    return [pscustomobject]@{ PathName = [string]$service.PathName; StartName = [string]$service.StartName }
+}
+
+# Pure. A direct uninstall may touch the service only with proof that it is this installation's
+# service. Presence is the Test-CoworkerServicePresence result, or 'Indeterminate' when that probe
+# threw. Registration is the Get-CoworkerServiceRegistration record, or $null when none was read.
+# RemovalStep is the step of an unfinished removal for this installation, or '' when there is none.
+function Test-CoworkerServiceOwnershipProof {
+    param(
+        [Parameter(Mandatory)] [ValidateSet('Absent', 'Present', 'PendingDeletion', 'Indeterminate')] [string] $Presence,
+        [AllowNull()] $Registration,
+        [AllowEmptyString()] [string] $WinSwIdentifier,
+        [Parameter(Mandatory)] [string] $ServiceName,
+        [Parameter(Mandatory)] [string] $ExpectedPathName,
+        [Parameter(Mandatory)] [string] $ExpectedStartName,
+        [Parameter(Mandatory)] [bool] $HasInstallReceipt,
+        [Parameter(Mandatory)] [bool] $HasRemovalReceipt,
+        [AllowEmptyString()] [string] $RemovalStep
+    )
+    $allowed = { param($reason) [pscustomobject]@{ Allowed = $true; Reason = $reason } }
+    $refused = { param($reason) [pscustomobject]@{ Allowed = $false; Reason = $reason } }
+    if ($Presence -eq 'Indeterminate') { return & $refused 'the service state could not be read' }
+    if ($Presence -eq 'Absent') {
+        if ($HasRemovalReceipt -and $RemovalStep -ceq 'started') {
+            return & $refused 'the removal has not yet touched the service, so a present proven service is required'
+        }
+        if ($HasRemovalReceipt -or $HasInstallReceipt) { return & $allowed 'the service is absent and a receipt proves this installation' }
+        return & $refused 'the service is absent and no installation or removal receipt proves this installation'
+    }
+    if ($null -eq $Registration) { return & $refused 'the SCM registration could not be read' }
+    if ($WinSwIdentifier -cne $ServiceName) { return & $refused "winsw.xml identifier '$WinSwIdentifier' does not name $ServiceName" }
+    if ($Registration.PathName -cne $ExpectedPathName) { return & $refused 'the registered path is not the quoted WinSW path of this installation' }
+    if ($Registration.StartName -cne $ExpectedStartName) { return & $refused 'the service runs as a different account than this installation registered' }
+    if ($Presence -eq 'PendingDeletion') {
+        if (-not $HasRemovalReceipt) { return & $refused 'the service is marked for deletion and no removal receipt proves ownership' }
+        if ($RemovalStep -ceq 'started') { return & $refused 'the service is marked for deletion before the removal recorded its service step' }
+        return & $allowed 'the service is marked for deletion and the removal receipt proves ownership'
+    }
+    return & $allowed 'the service is present and proven as this installation'
+}
+
+# Pure. A removal keeps the purge mode it started with: a keep never becomes a purge and a purge
+# never becomes a keep mid-removal. A receipt without a recorded mode cannot prove the mode.
+function Test-CoworkerPurgeModeMatchesReceipt {
+    param([AllowNull()] $Receipt, [Parameter(Mandatory)] [bool] $PurgeRequested)
+    if ($null -eq $Receipt -or $Receipt.State -cne 'removing') { return $true }
+    if ($Receipt.PSObject.Properties.Name -notcontains 'PurgeRequested') { return $false }
+    return ([bool]$Receipt.PurgeRequested -eq $PurgeRequested)
+}
+
+# Pure. A purge validates the config root before any deletion. A resumed purge whose config root
+# is already gone (stage files or purging, or partial) needs no config validation; the remaining
+# steps are idempotent and never depend on the .env they delete.
+function Test-CoworkerPurgeValidationRequired {
+    param(
+        [Parameter(Mandatory)] [bool] $PurgeRequested,
+        [AllowNull()] $Receipt,
+        [Parameter(Mandatory)] [bool] $ConfigRootPresent
+    )
+    if (-not $PurgeRequested) { return $false }
+    if ($null -ne $Receipt -and $Receipt.State -ceq 'removing' -and -not $ConfigRootPresent -and
+        $Receipt.Step -in @('files', 'purging', 'partial')) {
+        return $false
+    }
+    return $true
+}
+
+# Pure. A deletion target is safe only when its live canonical path is still the validated one
+# and it is not a link.
+function Test-CoworkerDeletionTargetStable {
+    param(
+        [Parameter(Mandatory)] [string] $ExpectedCanonical,
+        [Parameter(Mandatory)] [string] $ObservedCanonical,
+        [Parameter(Mandatory)] [bool] $ObservedIsReparse
+    )
+    if ($ObservedIsReparse) { return $false }
+    return ($ObservedCanonical -ieq $ExpectedCanonical)
+}
+
+# Pure. An approved backup is still the same bytes at the same path when every fact matches.
+function Assert-CoworkerBackupFactUnchanged {
+    param(
+        [Parameter(Mandatory)] $Approved,
+        [Parameter(Mandatory)] $Current,
+        [Parameter(Mandatory)] [string] $Label
+    )
+    if ($Approved.Path -cne $Current.Path -or $Approved.Sha256 -cne $Current.Sha256 -or
+        [long]$Approved.Length -ne [long]$Current.Length -or $Approved.LastWriteUtc -cne $Current.LastWriteUtc) {
+        throw "$Label changed after it was approved. Nothing was changed; start the review again."
     }
 }

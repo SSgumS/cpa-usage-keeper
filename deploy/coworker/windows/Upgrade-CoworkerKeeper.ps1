@@ -24,6 +24,8 @@ param(
     [string] $KeeperZipPath,
     [string] $KeeperSha256,
     [string] $ParserPath,
+    # Pricing model for the post-upgrade gate, as chosen in the guided review. Empty uses the gate's default.
+    [string] $PricingModel,
     [switch] $FunctionsOnly
 )
 
@@ -189,10 +191,30 @@ function Restore-CoworkerPreviousBinary {
     Invoke-CoworkerAtomicFileReplace -SourcePath $RecoveryExe -TargetPath $TargetExe -ExpectedSha256 $expected
 }
 
+# Bytes a recovery-point capture needs: the live binary plus the staging rule for the database and its WAL.
+function Get-CoworkerCaptureBudgetBytes {
+    param(
+        [Parameter(Mandatory)] [string] $ExePath,
+        [Parameter(Mandatory)] [string] $DatabasePath
+    )
+    $exeBytes = [long](Get-Item -LiteralPath $ExePath -ErrorAction Stop).Length
+    $databaseBytes = 0L
+    $walBytes = 0L
+    if (Test-Path -LiteralPath $DatabasePath -PathType Leaf) {
+        $databaseBytes = [long](Get-Item -LiteralPath $DatabasePath -ErrorAction Stop).Length
+        if (Test-Path -LiteralPath "$DatabasePath-wal" -PathType Leaf) {
+            $walBytes = [long](Get-Item -LiteralPath "$DatabasePath-wal" -ErrorAction Stop).Length
+        }
+    }
+    return ($exeBytes + (Get-CoworkerRequiredStagingBytes -DatabaseBytes $databaseBytes -WalBytes $walBytes))
+}
+
 if ($FunctionsOnly) { return }
 
 Assert-Pwsh7
 Assert-Administrator
+Enter-CoworkerOperationLock
+try {
 
 # A journal from an earlier operation means the machine is in an unknown
 # half-finished state. Refuse before touching anything; only Rollback
@@ -268,6 +290,18 @@ catch {
 # no need to overwrite installed scripts before downtime — that used to put
 # unrecoverable changes outside every recovery point. The refresh moves to the
 # post-gate commit where it is backed up into the recovery point.
+
+# Capacity is proven before downtime as well as after the stop: a short volume refuses here with no
+# service change, and the post-stop check below still measures the quiesced database.
+Write-Step 'Checking recovery point capacity before downtime'
+try {
+    Assert-CoworkerVolumeBudget -Path $script:CoworkerAppRoot -RequiredBytes (Get-CoworkerCaptureBudgetBytes -ExePath $targetExe `
+            -DatabasePath (Join-Path $script:CoworkerConfigRoot 'app.db'))
+}
+catch {
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw
+}
 
 Write-Step 'Disabling service before capturing recovery point'
 # Disable BEFORE stop (#4): a Stopped observation alone does not cancel queued
@@ -349,6 +383,13 @@ if ($svcWmi) {
     if ($priorState -notin @('Running', 'Stopped')) {
         Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         throw "Service state is '$priorState' (transitional) — the running state cannot be recorded for recovery. Wait for it to settle and retry; no change was made."
+    }
+    try {
+        Assert-CoworkerServiceAvailableForOperation -StartMode ([string]$originalStartMode) -State $priorState -Operation 'an upgrade'
+    }
+    catch {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw
     }
     Start-CoworkerJournal -Operation 'upgrade' -Fields (New-CoworkerUpgradeJournalFields `
         -PriorStartMode ([string]$originalStartMode) -PriorDelayedAuto $originalDelayedAuto `
@@ -443,6 +484,8 @@ New-CoworkerProtectedDirectory -Path $versionsRoot | Out-Null
 # newest recovery point — and rollback would accept a snapshot missing its WAL.
 # (A legitimately absent -wal/-shm after clean close is fine; what must never
 # happen is a capture that failed partway posing as complete.)
+$captureDbPath = Join-Path $script:CoworkerConfigRoot 'app.db'
+Assert-CoworkerVolumeBudget -Path $versionsRoot -RequiredBytes (Get-CoworkerCaptureBudgetBytes -ExePath $targetExe -DatabasePath $captureDbPath)
 $stagingDir = Join-Path $versionsRoot ('.capturing-' + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
@@ -527,6 +570,8 @@ try {
     # Publish: same-volume rename, so no partial point is ever visible.
     Move-Item -LiteralPath $stagingDir -Destination $recoveryDir -ErrorAction Stop
     Add-CoworkerJournalEntry -Entry 'phase=recovery-captured'
+    # Recorded after publication: recovery restores the database only from this decision.
+    Add-CoworkerJournalEntry -Fields @{ restore_database = $dbBackedUp.ToString().ToLowerInvariant() }
 }
 catch {
     $captureError = $_.Exception.Message
@@ -638,7 +683,10 @@ try {
     # any recovery point. Running the new gates from here lets the refresh move
     # to the post-gate commit where it can be backed up properly. The staged
     # version is still passed explicitly for the same reason as before.
-    & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') -ExpectedVersion $stagedVersion -ParserPath $ParserPath
+    # The gate's readiness wait is bounded (30 s); the pricing model is the one the operator chose.
+    $gateArguments = @{ ExpectedVersion = $stagedVersion; ParserPath = $ParserPath }
+    if ($PricingModel) { $gateArguments['PricingModel'] = $PricingModel }
+    & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') @gateArguments
     if ($LASTEXITCODE -ne 0) { $gatesFailed = $true }
 }
 catch {
@@ -755,12 +803,13 @@ else {
                 }
             }
         }
-        if ($restoreIncomplete) {
-            throw "Upgrade committed the binary and database but the script refresh FAILED and could not be fully reverted — the installed script set is MIXED. Backups and inventories are at $scriptsBackupDir; reconcile before running the keeper. Original refresh error: $($refreshError)"
-        }
-        Write-Host 'Script refresh failed; previous generation verified restored.' -ForegroundColor Yellow
-        Complete-CoworkerJournal -Status 'unwound'
-        throw "Upgrade committed the binary but the script refresh failed and was reverted — the installed script set matches the OLD binary while the NEW binary is in place. Re-run the script refresh manually or reinstall scripts from the deployment folder. Original refresh error: $refreshError"
+        # The new binary stays in place, so the installed generation is mixed whether
+        # or not the old scripts came back. Keep the journal and hold the service
+        # stopped; -RecoverInterrupted restores the binary and scripts together.
+        Add-CoworkerJournalEntry -Entry 'phase=scripts-refresh-failed'
+        Invoke-CoworkerRecoveryHold | Out-Null
+        $scriptState = if ($restoreIncomplete) { 'some previous script copies could not be restored' } else { 'the previous scripts were restored' }
+        throw "Upgrade committed the binary but the script refresh failed ($refreshError) and $scriptState. The installed generation is MIXED: the service is held stopped and the journal is kept. Run Rollback-CoworkerKeeper.ps1 -RecoverInterrupted to restore one consistent set. Script backups: $scriptsBackupDir."
     }
 }
 Add-CoworkerJournalEntry -Entry 'phase=scripts-refreshed'
@@ -773,3 +822,12 @@ $retention = Invoke-CoworkerRecoveryPointRetention -VersionsRoot $versionsRoot -
 Complete-CoworkerJournal -Status 'completed'
 
 Write-Host "Upgrade complete. Recovery point kept at $recoveryDir" -ForegroundColor Green
+}
+catch {
+    # Any unexpected failure while the upgrade journal is open holds the service verified stopped and disabled.
+    Invoke-CoworkerRecoveryHold | Out-Null
+    throw
+}
+finally {
+    Exit-CoworkerOperationLock
+}

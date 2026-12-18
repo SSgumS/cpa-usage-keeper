@@ -87,6 +87,8 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+Enter-CoworkerOperationLock
+try {
 
 $promptedManagementKey = -not $PSBoundParameters.ContainsKey('ManagementKey')
 $promptedLoginPassword = -not $PSBoundParameters.ContainsKey('LoginPassword')
@@ -241,13 +243,13 @@ catch {
 }
 $profileParent = Split-Path -Path $script:CoworkerConfigRoot -Parent
 $profileParentExists = ($profileParent -and (Test-Path -LiteralPath $profileParent -PathType Container))
-$requiredFree = [long](Get-Item -LiteralPath $MainSqlitePath -ErrorAction Stop).Length
-foreach ($sidecar in @('-wal', '-shm')) {
-    $sidecarPath = "$MainSqlitePath$sidecar"
-    if (Test-Path -LiteralPath $sidecarPath -PathType Leaf) {
-        $requiredFree += [long](Get-Item -LiteralPath $sidecarPath -ErrorAction Stop).Length
-    }
+$mainDatabaseBytes = [long](Get-Item -LiteralPath $MainSqlitePath -ErrorAction Stop).Length
+$mainWalBytes = 0L
+$mainWalPath = "$MainSqlitePath-wal"
+if (Test-Path -LiteralPath $mainWalPath -PathType Leaf) {
+    $mainWalBytes = [long](Get-Item -LiteralPath $mainWalPath -ErrorAction Stop).Length
 }
+$requiredFree = Get-CoworkerRequiredStagingBytes -DatabaseBytes $mainDatabaseBytes -WalBytes $mainWalBytes
 $freeBytes = Get-CoworkerAvailableFreeBytes -Path $script:CoworkerConfigRoot
 if ($null -eq $freeBytes) {
     throw "Could not determine available free space for $($script:CoworkerConfigRoot). Refusing to create any directories."
@@ -435,6 +437,16 @@ $aclSnapshots = [System.Collections.Generic.List[object]]::new()
 # the process, so a kill or power loss after the first mutation would leave
 # nothing to unwind from. The journal is the crash path's only compensation
 # record; it is deleted only on commit or complete unwind.
+Assert-CoworkerDeploymentPathsSafe -AppRoot $script:CoworkerAppRoot -ConfigRoot $script:CoworkerConfigRoot `
+    -IncumbentAppRoot $script:IncumbentAppRoot -IncumbentWorkDir $incumbentWorkDir
+$payloadTargets = @(
+    (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe')
+    (Get-CoworkerEnvPath)
+    (Join-Path $script:CoworkerAppRoot 'winsw.exe')
+    (Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe')
+    (Join-Path $script:CoworkerAppRoot 'winsw.xml')
+) + @($script:CoworkerManagedScriptNames | ForEach-Object { Join-Path $script:CoworkerAppRoot $_ })
+Assert-CoworkerPayloadTargetsSafe -AppRoot $script:CoworkerAppRoot -Targets $payloadTargets
 Start-CoworkerJournal -Operation 'install'
 try {
     Write-Step 'Creating install roots'
@@ -634,8 +646,16 @@ try {
     # is only reconfigured/started inside Register), so the copy is consistent.
     $coworkerDb = Join-Path $script:CoworkerConfigRoot 'app.db'
     if (Test-Path -LiteralPath $coworkerDb -PathType Leaf) {
-        $snapDir = Join-Path $env:TEMP ("coworker-preinstall-" + [guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
+        $coworkerWalPath = "$coworkerDb-wal"
+        $coworkerWalBytes = 0L
+        if (Test-Path -LiteralPath $coworkerWalPath -PathType Leaf) {
+            $coworkerWalBytes = [long](Get-Item -LiteralPath $coworkerWalPath -ErrorAction Stop).Length
+        }
+        $snapshotBudget = Get-CoworkerRequiredStagingBytes -DatabaseBytes ([long](Get-Item -LiteralPath $coworkerDb -ErrorAction Stop).Length) -WalBytes $coworkerWalBytes
+        Assert-CoworkerVolumeBudget -Path $script:CoworkerConfigRoot -RequiredBytes $snapshotBudget
+        # Protected, never TEMP: the snapshot is a plaintext copy of the operator's database.
+        $snapDir = Join-Path $script:CoworkerConfigRoot ('preinstall-' + [guid]::NewGuid().ToString('N'))
+        New-CoworkerProtectedDirectory -Path $snapDir | Out-Null
         # Capture completeness is recorded INDEPENDENTLY of what got copied.
         # A failed copy mid-set must not leave a partial list that the unwind
         # reads as a complete inventory — committed frames live only in the
@@ -687,7 +707,7 @@ try {
     # from a before/after name probe is how foreign resources get deleted.
     # ($txState is deliberately NOT re-initialized here — that would erase the
     # service-creation claim from the first phase.)
-    & (Join-Path $script:CoworkerAppRoot 'Register-CoworkerKeeperService.ps1') -OwnedByCaller -XmlWriteMode $xmlWriteMode -TransactionState $txState
+    & (Join-Path $PSScriptRoot 'Register-CoworkerKeeperService.ps1') -OwnedByCaller -XmlWriteMode $xmlWriteMode -TransactionState $txState
     $serviceRegistered = $true
     $script:attemptCreatedFirewallRule = ($txState['FwAction'] -eq 'created')
     $script:attemptReconciledFirewall = $null
@@ -699,7 +719,7 @@ try {
     $script:xmlCreatedByRegister = [bool]$txState['XmlCreated']
 
     Write-Step 'Running deployment gates'
-    & (Join-Path $script:CoworkerAppRoot 'Test-CoworkerKeeperDeployment.ps1') -PricingModel $PricingModel -BeforeCommit
+    & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') -PricingModel $PricingModel -BeforeCommit
     if ($LASTEXITCODE -ne 0) {
         # Fail closed: a half-installed service is more dangerous than none,
         # because everything "looks successful".
@@ -710,7 +730,7 @@ try {
     # service that passed every gate is safe to bring up at boot, but doing
     # this anywhere earlier would let a broken install respawn or look alive.
     Write-Step 'Committing service to automatic start'
-    & (Join-Path $script:CoworkerAppRoot 'Register-CoworkerKeeperService.ps1') -Commit
+    & (Join-Path $PSScriptRoot 'Register-CoworkerKeeperService.ps1') -Commit
     # Journal completes BEFORE any retirement of recovery material: once the
     # commit is recorded, a failure below must never reach the unwind catch —
     # it would destroy a committed install whose backups are already gone.
@@ -1105,3 +1125,7 @@ Write-Host "  config: $script:CoworkerConfigRoot"
 # expanded credential (APP_BASE_PATH=$LOGIN_PASSWORD) that escaping does not
 # redact and that would persist in console transcripts.
 Write-Host "  health: http://127.0.0.1:$($script:CoworkerPort)/ (see deployed env for any APP_BASE_PATH prefix)"
+}
+finally {
+    Exit-CoworkerOperationLock
+}
