@@ -145,10 +145,10 @@ recovery set and current installs remain upgradeable.
 Maintainer runbook:
 
 1. Tag every coworker release `v<upstream-base-version>-coworker-betaNN`, where
-   the base version matches the upstream release the coworker branch was
-   rebased onto (for example `v2.2.2-coworker-beta01` on upstream `v2.2.2`).
+   the base version matches the upstream release integrated into the coworker
+   branch (for example `v2.2.3-coworker-beta01` on upstream `v2.2.3`).
    Increment `NN` (01 to 99) for each successive release on the same base;
-   restart at `01` after rebasing onto a new upstream version.
+   restart at `01` for a new upstream version.
    Every tag needs a commit that first bumps `$script:KeeperVersion` in
    `Common.ps1` to the exact tag. `release-policy.yml` fails the release
    (Docker and binaries) when the pin differs from the tag.

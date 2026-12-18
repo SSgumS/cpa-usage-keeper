@@ -183,8 +183,9 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		UsageRawRetentionDays: cfg.UsageRawRetentionDays,
 		// coworker 镜像实例关闭本地归档：事件冷热 lane 跟随源库生命周期，
 		// 否则源仍热本地已冷的同一事件会在重放时双写并重复聚合。
-		MirrorUsageEvents:  cfg.MainSQLitePath != "",
-		CredentialMetadata: credentialMetadata,
+		MirrorUsageEvents:   cfg.MainSQLitePath != "",
+		CredentialMetadata:  credentialMetadata,
+		OnCredentialsSynced: quotaService.ReconcilePluginQuotas,
 		// usage_events 事务提交后通过这个缓存做非阻塞增量追加，供 Overview realtime 和右边界补偿复用。
 		RecentUsageEvents: recentUsageCache,
 		// usage 与 metadata 提交后只唤醒单 writer runner，不在前台链路执行派生聚合。
