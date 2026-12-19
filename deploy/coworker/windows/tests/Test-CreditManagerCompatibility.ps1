@@ -87,8 +87,8 @@ Check 'Common carries no plugin version pin or hardcoded asset name' {
     Expect ($common -notmatch '\$script:CreditManagerVersion\b') 'plugin version pin still present'
     Expect ($common -notmatch '(?m)^\s*\$script:CreditManager\w*\s*=.*\bv?\d+\.\d+\.\d+') 'hardcoded plugin tag still present'
     Expect ($common -notmatch 'credit-manager_\$\(\$script') 'hardcoded plugin asset name still present'
-    Expect ($common -match "(?m)^\`$script:KeeperVersion = '[^']+'$") 'Keeper pin must remain'
-    Expect ($common -match "(?m)^\`$script:WinSWSha256 = '[0-9a-f]{64}'$") 'WinSW pin must remain'
+    Expect ($common -match "(?m)^\`$script:KeeperVersion = '[^']+'\r?$") 'Keeper pin must remain'
+    Expect ($common -match "(?m)^\`$script:WinSWSha256 = '[0-9a-f]{64}'\r?$") 'WinSW pin must remain'
 }
 Check 'Updater demands -CreditManagerVersion before anything else when downloading' {
     $output = & pwsh -NoProfile -File (Join-Path $windowsDir 'Update-CreditManagerDll.ps1') -CreditTargetPath '/nonexistent/credit-manager.dll' 2>&1 | Out-String
