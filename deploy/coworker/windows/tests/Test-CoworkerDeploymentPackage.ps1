@@ -604,7 +604,7 @@ param([pscustomobject] $VerifiedPackage)
         $programDataRoot = Join-Path $workRoot 'programdata-failure'
         New-Item -ItemType Directory -Path $programDataRoot | Out-Null
         $preExisting = Join-Path $programDataRoot 'CoworkerKeeperDeployment'
-        New-Item -ItemType Directory -Path $preExisting | Out-Null
+        New-CoworkerRestrictedDirectory -Path $preExisting
         [IO.File]::WriteAllText((Join-Path $preExisting 'keep.txt'), 'operator data')
         $savedMarkerWriter = ${function:Write-CoworkerStagingMarker}
         Set-Item -Path function:Write-CoworkerStagingMarker -Value { param([string] $Path, [string] $Id) throw 'injected marker failure' }
