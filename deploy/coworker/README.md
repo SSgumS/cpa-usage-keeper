@@ -4,8 +4,8 @@ Independent deployment units for the coworker keeper installation (ref: DL-010).
 
 Two supported deployment shapes; the scripts under `windows/` are the
 supported path for the current rollout. Operators use the guided entry point
-(`scripts/Start-CoworkerDeployment.ps1`, see below); the scripts under
-`windows/` remain the direct interface for maintainers and automation.
+(`Start-CoworkerDeployment.ps1`, a separate release asset, see below); the scripts
+under `windows/` remain the direct interface for maintainers and automation.
 
 - **Windows (supported, scripts in `windows/`)**: registered service under the
   per-service virtual account `NT SERVICE\CPAUsageKeeperCoworker`, with WinSW v3
@@ -25,22 +25,63 @@ controller), this README, `coworker-deploy-parser.exe`, `WinSW-x64.exe` and
 deliberately outside the nine installed scripts, so the installed set stays the
 recovery set and current installs remain upgradeable.
 
-- **Guided entry point.** `scripts/Start-CoworkerDeployment.ps1` is provisioned
-  once from an approved checkout or managed channel. It is not inside the ZIP
-  and must not sit inside the installed application or work-data folders. It
-  verifies one local release ZIP against a trusted `checksums.txt` (exactly one
-  matching row; a `checksums.txt` beside the ZIP is used only after an explicit
-  `YES`), copies the ZIP into an administrator-only staging folder under
-  `ProgramData`, hashes that protected copy, checks that `coworker-deploy\` holds
-  exactly the 14 expected files, the `KeeperVersion` pin equals the release tag
-  and the WinSW pin matches its file, and only then dispatches the verified
-  `Manage-CoworkerKeeper.ps1` in-process. The dispatch contract is one result
-  object with an `ExitCode` in 0..3; the launcher exits 2 when the controller
-  throws or returns a malformed result, and 1 when it refuses before dispatch.
-  Launcher and controller need Windows amd64, PowerShell 7 and an elevated
-  interactive console; redirected input is refused. The staging folder is
-  deleted on exit. The launcher's language prompt selects `fa` (default) or
-  `en`; the language comes from the verified package.
+- **Guided entry point.** `Start-CoworkerDeployment.ps1` is published as its own
+  asset beside the Windows amd64 ZIP and its `checksums.txt`. It is never inside
+  the ZIP, and it must not sit inside the installed application or work-data
+  folders. Before running it, compare its SHA-256 with its row in the release
+  `checksums.txt`, viewed on the official release page, and use `Unblock-File`
+  only after that check. Keep the launcher, the ZIP and the checksum list in one
+  folder outside the installed application and work data, then run
+  `pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1` from an elevated
+  PowerShell 7.
+  - **Source modes.** After the language prompt the launcher asks for the source,
+    with no default: `1` downloads from the official GitHub release, `2` uses
+    local files. `-ReleaseTag <tag>` downloads that release directly, without a
+    list query. `-PackagePath` or `-ChecksumPath` selects local files directly.
+    `-ReleaseTag` cannot be combined with either local parameter. The launcher
+    never switches source by itself: a failed download stops with a message that
+    names the local fallback.
+  - **Release list.** Mode `1` queries `https://api.github.com/repos/SSgumS/cpa-usage-keeper/releases?per_page=100`
+    with a generic User-Agent and bounded timeouts. A release is listed only when
+    it is not a draft, its tag is `v2.M.P-coworker-betaNN` (NN 01 to 99) at or
+    above `v2.2.3-coworker-beta01`, and it carries exactly one
+    `cpa-usage-keeper_<tag>_windows_amd64.zip` and one `checksums.txt`. Releases are
+    numbered newest first by numeric M, P and NN. The picker gives three tries, has
+    no default, and `q` cancels. Historical `v2.2.3-coworker-beta01` needs no launcher
+    asset, so use the launcher from an approved checkout for it.
+  - **Download addresses.** Only the fixed
+    `https://github.com/SSgumS/cpa-usage-keeper/releases/download/<tag>/<file>`
+    addresses are requested, for `checksums.txt` first and then the ZIP. No URL
+    is taken from the operator or from the API response. Transient failures retry
+    three times, and refusals (HTTP 401, 403, 429 and other client errors) and missing
+    assets (HTTP 404) are not retried.
+  - **Verification.** Every mode runs the same checks: exactly one checksum row
+    for the ZIP name, the staged SHA-256, the ZIP layout (27 files, the 14-file
+    bundle plus root and docs, with `Manage-CoworkerKeeper.ps1`), safe expansion,
+    the `KeeperVersion` pin against the tag, the WinSW pin, and the disk inventory.
+    A launcher inside the ZIP is refused, and a legacy 13-file package without the
+    controller is refused. Nothing is extracted before the checksum row and the ZIP
+    layout pass.
+  - **Saved pair and offline reuse.** A GitHub download that verifies is published to
+    `ProgramData\CoworkerKeeperDeployment\releases\<tag>\` (the ZIP and its
+    `checksums.txt`) before dispatch. The folder is restricted to Administrators and
+    SYSTEM, and it is created with a fresh folder and an atomic rename, so an existing
+    folder is never replaced. An identical saved pair is reused as is. A saved pair
+    that differs, or that has extra files, stops before dispatch and nothing is
+    overwritten. Failed downloads and failed verification leave nothing behind. The
+    saved folder is kept after the launcher exits, so the same pair can run offline:
+    `pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1 -PackagePath <saved zip> -ChecksumPath <saved checksums.txt>`.
+  - **Dispatch.** After every check passes, the launcher dispatches the verified
+    `Manage-CoworkerKeeper.ps1` in-process. The package's `ZipPath` is the staged ZIP
+    under the staging folder, which stays in place until the manager returns; the
+    retained saved pair is the `SourcePath` and sits outside staging. The dispatch
+    contract is one result
+    object with an `ExitCode` in 0..3; the launcher exits 2 when the controller
+    throws or returns a malformed result, and 1 when it refuses before dispatch.
+    Launcher and controller need Windows amd64, PowerShell 7 and an elevated
+    interactive console; redirected input is refused. The staging folder is
+    deleted on exit. The launcher's language prompt selects `fa` (default) or
+    `en`; the language comes from the verified package.
 - **Controller scope.** The controller runs one operation per invocation, shows
   read-only status first, and asks for a separate typed confirmation for every
   change (`yes` for approvals; `INSTALL`, `UPGRADE`, `ROLLBACK`, `RECOVER`,
@@ -123,7 +164,9 @@ recovery set and current installs remain upgradeable.
   the current package.
 
 - **Trust.** Verify the zip against the release `checksums.txt` before
-  extracting. The parser has no hardcoded digest; it is trusted through the
+  extracting. The release publishes `Start-CoworkerDeployment.ps1` beside the ZIP
+  as a separate asset, with its own row in the same `checksums.txt`; the ZIP never
+  contains it. The parser has no hardcoded digest; it is trusted through the
   zip's checksum row, the same chain the keeper zip uses. WinSW keeps its
   SHA-256 pin in `windows/CoworkerKeeper.Common.ps1` because its origin is
   external; CI checks that pin before zipping and the installer checks it again.
@@ -136,8 +179,10 @@ recovery set and current installs remain upgradeable.
 - **WinSW.** Install order: explicit `-WinSWPath`, the copy beside the scripts,
   the pinned download. All lanes verify the same pin.
 - **Offline install.** Operator path: place the approved ZIP and its
-  `checksums.txt` beside the trusted launcher and start the launcher; no network
-  access is needed. Direct path (maintainers): verify and extract the release
+  `checksums.txt` beside the trusted launcher, or reuse a saved pair under
+  `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and start the launcher
+  with `-PackagePath` and `-ChecksumPath`; no network access is needed. Scripts,
+  parser and WinSW come from the bundle. Direct path (maintainers): verify and extract the release
   zip, then run `coworker-deploy\Install-CoworkerKeeper.ps1 -KeeperZipPath
   <that zip> -KeeperSha256 <its row in checksums.txt>`. Scripts, parser and WinSW
   come from the bundle in both paths.
@@ -165,7 +210,7 @@ Maintainer runbook:
 
 | Script | What it does |
 | --- | --- |
-| `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, outside the ZIP. Language prompt, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
+| `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, published as a separate release asset beside the Windows ZIP and never inside it. Language prompt, source prompt (GitHub release or local files, no default), `-ReleaseTag` direct download, numbered release picker, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), a verified GitHub pair saved under `ProgramData\CoworkerKeeperDeployment\releases\<tag>` (kept), checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
 | `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then one operation per invocation: guided install, install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade and rollback are gated by the empty tested-pair list. Its status states are clean install, retained data, running, stopped, interrupted, mixed and unknown. |
 | `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall exposure, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. |
 | `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then none; reset 86400) and verifies them through `sc.exe qfailure`, ensures firewall coverage (own rule Private only), starts. |
@@ -495,7 +540,7 @@ Run on the target host after install, once:
 7. Genuine version upgrade — the guided controller does not offer upgrade while no tested pair is recorded, so record this item as not run. A direct upgrade under maintainer control must pass its gates, not roll back.
 8. Force a gate failure (stop the incumbent) during upgrade — automatic rollback must restore a ready service.
 9. Remove through the guided controller: REMOVE alone keeps settings and data; PURGE followed by REMOVE deletes them. Either way only the coworker root and service disappear; incumbent data untouched. The direct uninstall with `-PurgeData -ConfirmPurge` is the maintainer equivalent.
-10. With internet access disabled but the local CPA and incumbent Keeper available, run the launcher from a trusted folder with the approved ZIP and its `checksums.txt` beside it. No download and no separate WinSW or parser path should be needed.
+10. With internet access disabled but the local CPA and incumbent Keeper available, run the launcher from a trusted folder with the approved ZIP and its `checksums.txt` beside it, or with `-PackagePath` and `-ChecksumPath` pointing at a saved pair. No download and no separate WinSW or parser path should be needed, and the run must make no network call.
 11. After the incumbent keeper restarts and recreates `-wal`/`-shm`, read coworker data again: the inherited directory Read ACE must keep sync working, and the deployment gate must prove the ledger entry matches the live ACE.
 12. Force two consecutive service failures: the SCM must restart once after 10s, once after 30s, then stop (no third restart); `sc.exe qfailure` must show the terminal `none` action and `autoRefresh=false` must be present in `winsw.xml`.
 13. Create a foreign inbound Allow rule for TCP 8319 with a wider scope or a non-Private profile: installer preflight and the deployment gate must stop, and the foreign rule must remain unchanged.
@@ -506,3 +551,6 @@ Run on the target host after install, once:
 18. Enter `Any`, a range above 256 addresses, or an address outside a connected Private subnet at the scope prompt: each must be refused, and the foreign-exposure check must run before any change.
 19. Run the launcher with a ZIP whose checksum row is missing or duplicated, and with a `checksums.txt` beside the ZIP that is not typed `YES`: both must stop before extraction.
 20. Interrupt a plugin `UPDATE` after Coworker is held, or cancel at its start step: `plugin-hold-intent.json` must remain in the app root, the service must stay stopped with start type `Disabled`, and a guided install, removal, upgrade or rollback must be refused. Then run plugin `RECOVER HOLD`: typed `HOLD` completes the stop and disable when the record is still `holding`; with CPA started by hand and a passing pricing check, typed `RESUME` must start Coworker only at that point, and the record must be removed only after the verified run. Interrupt a `CREATE` before its declaration: the declaration must be written only after pricing passes and typed `DECLARE`.
+21. Online, current beta: on a clean host with network access, run the launcher, choose `1`, and pick the current release (`v2.2.3-coworker-beta01` or the newer tag in the picker). Confirm the two downloads come from `https://github.com/SSgumS/cpa-usage-keeper/releases/download/<tag>/`, that the saved pair appears under `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and that the staging folder is gone after exit.
+22. Offline reuse: with network access disabled, run the launcher with `-PackagePath` and `-ChecksumPath` pointing at the saved pair; it must dispatch the same pair without any download.
+23. Refusals: with network access disabled, choose `1` (the launcher stops with the local fallback message and saves nothing), and with a tampered saved ZIP run it again online (it stops with the differs message and leaves the saved files unchanged).

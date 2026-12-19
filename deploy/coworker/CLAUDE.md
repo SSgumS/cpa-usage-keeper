@@ -2,7 +2,7 @@
 
 ## Overview
 
-Independent deployment units for the coworker keeper installation. Windows deployment is the supported path (scripts under `windows/`); the systemd/compose files are Linux starting points, not hardened artifacts. There is no `env.coworker.example` — the coworker env is derived from the incumbent env at install time; see `README.md` for the exact key table. The Windows amd64 release zip ships `windows/` as `coworker-deploy/` (exactly 14 files, assembled by `release-binaries.yml`). The operator entry point `scripts/Start-CoworkerDeployment.ps1` is provisioned outside the zip.
+Independent deployment units for the coworker keeper installation. Windows deployment is the supported path (scripts under `windows/`); the systemd/compose files are Linux starting points, not hardened artifacts. There is no `env.coworker.example` — the coworker env is derived from the incumbent env at install time; see `README.md` for the exact key table. The Windows amd64 release zip ships `windows/` as `coworker-deploy/` (exactly 14 files, assembled by `release-binaries.yml`). The operator entry point `scripts/Start-CoworkerDeployment.ps1` is published as a separate release asset beside the zip, outside the 14 files and never inside the zip.
 
 ## Files
 
@@ -26,7 +26,7 @@ Independent deployment units for the coworker keeper installation. Windows deplo
 | `windows/tests/Test-CoworkerLifecycleSafety.ps1` | Offline lifecycle safety tests: upgrade and rollback recovery marker lanes, recovery points, CM DLL swap and restore; not bundled in the release zip | Changing upgrade, rollback, recovery, or DLL-swap flow |
 | `windows/tests/Test-CoworkerInstallSafety.ps1` | Offline install safety tests: incumbent `APP_PORT` derivation and firewall exposure probe; not bundled in the release zip | Changing install preflight or the exposure probe |
 | `windows/tests/Test-CoworkerGuidedDeployment.ps1` | Offline guided-controller tests: real helpers and flow, with services, firewall, ACLs, prompts, pricing, health and the installer stub mocked; not bundled in the release zip | Changing the controller menu, prompts, or guided install flow |
-| `windows/tests/Test-CoworkerDeploymentPackage.ps1` | Offline launcher trust tests: checksum rows, archive entry safety, 13- and 14-file inventory, WinSW pin, safe expansion, staging ownership markers; not bundled in the release zip | Changing launcher verification or bundle inventory |
+| `windows/tests/Test-CoworkerDeploymentPackage.ps1` | Offline launcher tests with fake release lister and downloader: checksum rows, archive entry safety, 13- and 14-file inventory, WinSW pin, staging ownership, source modes (GitHub or local), release tags, candidate filtering and picker, retries, saved-pair publication and reuse, symlink refusal; not bundled in the release zip | Changing launcher verification, source modes, release picking or bundle inventory |
 | `windows/tests/Test-CoworkerMaintenance.ps1` | Offline tests for guided remove, upgrade, rollback and interrupted recovery: menu gating, prompts, trust, recovery lanes; not bundled in the release zip | Changing removal, upgrade, rollback, or recovery flow |
 | `windows/tests/Test-CoworkerPlugin.ps1` | Offline plugin tests: update, first creation, ledger restore, interrupted-attempt resolution, declaration, and the Coworker hold, start-mode and resume window; not bundled in the release zip | Changing plugin maintenance or the Coworker hold |
 

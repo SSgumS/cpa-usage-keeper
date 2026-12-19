@@ -11,17 +11,21 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type workflowStep struct {
+	Name string            `yaml:"name"`
+	If   string            `yaml:"if"`
+	Run  string            `yaml:"run"`
+	Uses string            `yaml:"uses"`
+	With map[string]string `yaml:"with"`
+}
+
 type releaseWorkflow struct {
 	On   map[string]yaml.Node `yaml:"on"`
 	Jobs map[string]struct {
 		Uses  string         `yaml:"uses"`
 		Needs yaml.Node      `yaml:"needs"`
 		With  map[string]any `yaml:"with"`
-		Steps []struct {
-			Run  string            `yaml:"run"`
-			Uses string            `yaml:"uses"`
-			With map[string]string `yaml:"with"`
-		} `yaml:"steps"`
+		Steps []workflowStep `yaml:"steps"`
 	} `yaml:"jobs"`
 }
 
@@ -62,6 +66,213 @@ func TestReleaseDownloadsOnlyCurrentBinaryPackages(t *testing.T) {
 			}
 			if downloads != 1 {
 				t.Fatalf("expected one filtered download, got %d", downloads)
+			}
+		})
+	}
+}
+
+const launcherTestTag = "v1.15.12"
+
+func findWorkflowStep(t *testing.T, steps []workflowStep, name string) workflowStep {
+	t.Helper()
+	for _, step := range steps {
+		if step.Name == name {
+			return step
+		}
+	}
+	t.Fatalf("workflow step %q not found", name)
+	return workflowStep{}
+}
+
+func TestWindowsLauncherIsSeparateAmd64Artifact(t *testing.T) {
+	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	steps := workflow.Jobs["binary-release-windows"].Steps
+
+	stage := findWorkflowStep(t, steps, "Stage coworker launcher")
+	if stage.If != "${{ matrix.asset_arch == 'amd64' }}" {
+		t.Errorf("launcher staging must be amd64 only, got if=%q", stage.If)
+	}
+	for _, expected := range []string{"scripts/Start-CoworkerDeployment.ps1", "dist/launcher", "Get-FileHash", "ParseFile"} {
+		if !strings.Contains(stage.Run, expected) {
+			t.Errorf("launcher staging step lacks %q", expected)
+		}
+	}
+
+	archive := findWorkflowStep(t, steps, "Archive binary package")
+	if strings.Contains(archive.Run, "launcher") {
+		t.Error("the Windows ZIP must not contain the launcher")
+	}
+
+	var upload workflowStep
+	found := false
+	for _, step := range steps {
+		if strings.HasPrefix(step.Uses, "actions/upload-artifact@") && step.With["name"] == "cpa-usage-keeper-${{ github.ref_name }}-coworker-launcher" {
+			upload = step
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("launcher artifact upload step is missing")
+	}
+	if upload.If != "${{ matrix.asset_arch == 'amd64' }}" {
+		t.Errorf("launcher upload must be amd64 only, got if=%q", upload.If)
+	}
+	if upload.With["path"] != "dist/launcher/Start-CoworkerDeployment.ps1" {
+		t.Errorf("launcher upload path = %q", upload.With["path"])
+	}
+	if upload.With["if-no-files-found"] != "error" {
+		t.Error("launcher upload must fail when the launcher is missing")
+	}
+
+	publishDownload := findWorkflowStep(t, workflow.Jobs["publish-release"].Steps, "Download binary package artifacts")
+	pattern := strings.ReplaceAll(publishDownload.With["pattern"], "${{ github.ref_name }}", launcherTestTag)
+	artifactName := strings.ReplaceAll(upload.With["name"], "${{ github.ref_name }}", launcherTestTag)
+	if matched, err := path.Match(pattern, artifactName); err != nil || !matched {
+		t.Errorf("publish-release download pattern %q does not match launcher artifact %q (err=%v)", pattern, artifactName, err)
+	}
+}
+
+func TestPublishReleasePublishesLauncherBesideArchives(t *testing.T) {
+	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	steps := workflow.Jobs["publish-release"].Steps
+
+	checksums := findWorkflowStep(t, steps, "Generate checksums")
+	if !strings.Contains(checksums.Run, "Start-CoworkerDeployment.ps1") || !strings.Contains(checksums.Run, "exit 1") {
+		t.Error("checksum step must require and checksum the launcher")
+	}
+	if !strings.Contains(checksums.Run, "sha256sum *.tar.gz *.zip Start-CoworkerDeployment.ps1") {
+		t.Error("checksum step must list the launcher with the archives")
+	}
+
+	upload := findWorkflowStep(t, steps, "Upload release assets")
+	hasLauncher := false
+	for _, line := range strings.Split(upload.With["files"], "\n") {
+		if strings.TrimSpace(line) == "dist/Start-CoworkerDeployment.ps1" {
+			hasLauncher = true
+		}
+	}
+	if !hasLauncher {
+		t.Error("release assets must include dist/Start-CoworkerDeployment.ps1")
+	}
+}
+
+func TestPublishChecksumStepRequiresLauncher(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required to run the checksum step")
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("sha256sum is required to run the checksum step")
+	}
+	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	run := findWorkflowStep(t, workflow.Jobs["publish-release"].Steps, "Generate checksums").Run
+
+	archives := []string{
+		"cpa-usage-keeper_" + launcherTestTag + "_darwin_arm64.tar.gz",
+		"cpa-usage-keeper_" + launcherTestTag + "_windows_amd64.zip",
+	}
+	cases := []struct {
+		name      string
+		files     []string
+		wantRows  int
+		wantError string
+	}{
+		{name: "with launcher", files: append(append([]string{}, archives...), "Start-CoworkerDeployment.ps1"), wantRows: 3},
+		{name: "without launcher", files: archives, wantError: "Start-CoworkerDeployment.ps1 is missing"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dist := filepath.Join(root, "dist")
+			if err := os.Mkdir(dist, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range tc.files {
+				if err := os.WriteFile(filepath.Join(dist, name), []byte("fake "+name+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := exec.Command(bash, "-c", run)
+			command.Dir = root
+			output, runErr := command.CombinedOutput()
+			checksums, readErr := os.ReadFile(filepath.Join(dist, "checksums.txt"))
+			if tc.wantError != "" {
+				if runErr == nil {
+					t.Fatalf("checksum step passed without the launcher:\n%s", output)
+				}
+				if !strings.Contains(string(output), tc.wantError) {
+					t.Errorf("missing launcher message not reported:\n%s", output)
+				}
+				if readErr == nil {
+					t.Error("checksums.txt was written despite the missing launcher")
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("checksum step failed: %v\n%s", runErr, output)
+			}
+			rows := strings.Split(strings.TrimSpace(string(checksums)), "\n")
+			if len(rows) != tc.wantRows {
+				t.Fatalf("checksum rows = %d, want %d: %q", len(rows), tc.wantRows, checksums)
+			}
+			if !strings.HasSuffix(rows[len(rows)-1], "  Start-CoworkerDeployment.ps1") {
+				t.Errorf("launcher row missing or misplaced: %q", rows)
+			}
+		})
+	}
+}
+
+func TestWindowsLauncherStagingStepCopiesUnchangedSource(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh is required to run the launcher staging step")
+	}
+	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	run := findWorkflowStep(t, workflow.Jobs["binary-release-windows"].Steps, "Stage coworker launcher").Run
+	source, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "Start-CoworkerDeployment.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		source   []byte
+		wantPass bool
+	}{
+		{name: "unchanged launcher", source: source, wantPass: true},
+		{name: "unparseable launcher", source: []byte("function {\n"), wantPass: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "scripts"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "scripts", "Start-CoworkerDeployment.ps1"), tc.source, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			script := filepath.Join(root, "stage.ps1")
+			if err := os.WriteFile(script, []byte(run), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			command := exec.Command(pwsh, "-NoProfile", "-File", script)
+			command.Dir = root
+			output, runErr := command.CombinedOutput()
+			if !tc.wantPass {
+				if runErr == nil {
+					t.Fatalf("staging passed for an unparseable launcher:\n%s", output)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("staging failed: %v\n%s", runErr, output)
+			}
+			staged, err := os.ReadFile(filepath.Join(root, "dist", "launcher", "Start-CoworkerDeployment.ps1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(staged) != string(source) {
+				t.Error("staged launcher differs from the source bytes")
 			}
 		})
 	}

@@ -1,12 +1,16 @@
 <#
 .SYNOPSIS
-    Offline tests for the trusted ZIP startup path in scripts/Start-CoworkerDeployment.ps1:
+    Offline tests for the trusted startup path in scripts/Start-CoworkerDeployment.ps1:
     checksum row selection, archive entry safety, exact coworker-deploy inventory
     (legacy 13-file and current 14-file generations), disk evidence with the WinSW
     pin check, safe expansion, restricted staging with ownership markers and owned
     cleanup, source refusal under replaceable roots, bilingual selection prompts with
     explicit checksum acknowledgement, and in-process dispatch that consumes exactly one
-    ExitCode result object (native $LASTEXITCODE contamination included). Synthetic files
+    ExitCode result object (native $LASTEXITCODE contamination included). The GitHub
+    source modes run with a fake release lister and downloader: release tag validation,
+    candidate filtering and newest-first picker, retries and refusals, direct-tag URLs,
+    the saved verified pair (publish, identical reuse, mismatch, links) and the failure
+    paths that must neither save nor dispatch. No network call is made. Synthetic files
     only; nothing runs a packaged script. With -PackageZipPath and -PackageChecksumPath,
     the same evidence checks run against a real packaged ZIP plus tampered copies
     (release smoke step).
@@ -190,6 +194,189 @@ function New-SelectionFolder {
     foreach ($zip in $ZipNames) { [IO.File]::WriteAllText((Join-Path $folder $zip), 'x') }
     if ($ChecksumRows.Count -gt 0) { Write-ChecksumFile -Path (Join-Path $folder 'checksums.txt') -Lines $ChecksumRows }
     return $folder
+}
+
+$onlineTag = 'v2.2.3-coworker-beta01'
+$onlineTop = "cpa-usage-keeper_${onlineTag}_windows_amd64"
+$onlineZipName = "$onlineTop.zip"
+$recordingManager = @'
+param([pscustomobject] $VerifiedPackage)
+[IO.File]::WriteAllText($env:COWORKER_TEST_DISPATCH_RECORD, "$($VerifiedPackage.Tag)|$($VerifiedPackage.SourcePath)|$($VerifiedPackage.Generation)")
+[pscustomobject]@{ ExitCode = [int] 0 }
+'@
+$script:listerState = @{ Calls = 0; Failures = 0 }
+$script:downloadUrls = [Collections.Generic.List[string]]::new()
+$script:forbiddenLister = { throw 'the release list must not be queried in this mode' }
+$script:forbiddenDownloader = { param([string] $Url, [string] $Destination) throw 'the network must not be used in this mode' }
+
+$controllerPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..' 'Manage-CoworkerKeeper.ps1'))
+# Dispatch-time probe. It runs while the staging folder still exists: it stores the handed-over package
+# and runs the real controller guard (Assert-CoworkerVerifiedPackage) in a child pwsh process.
+$handoffManager = @'
+param([pscustomobject] $VerifiedPackage)
+$recordDir = Split-Path -Parent $env:COWORKER_TEST_DISPATCH_RECORD
+$packageJson = Join-Path $recordDir 'package.json'
+$VerifiedPackage | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $packageJson -Encoding utf8
+$guardOutput = @(& pwsh -NoProfile -File $env:COWORKER_TEST_GUARD_HARNESS -PackageJsonPath $packageJson -ManagerPath $env:COWORKER_TEST_MANAGER_PATH 2>&1)
+$guardExitCode = $LASTEXITCODE
+$zipSha256 = ''
+if (Test-Path -LiteralPath $VerifiedPackage.ZipPath -PathType Leaf) {
+    $zipSha256 = (Get-FileHash -LiteralPath $VerifiedPackage.ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+[pscustomobject]@{
+    GuardExitCode = [int] $guardExitCode
+    GuardOutput   = ($guardOutput -join ' ')
+    ZipSha256     = $zipSha256
+    ZipExists     = [bool] (Test-Path -LiteralPath $VerifiedPackage.ZipPath -PathType Leaf)
+    BundleExists  = [bool] (Test-Path -LiteralPath $VerifiedPackage.BundleDir -PathType Container)
+    StagingExists = [bool] (Test-Path -LiteralPath $VerifiedPackage.StagingDirectory -PathType Container)
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $recordDir 'handoff.json') -Encoding utf8
+[pscustomobject]@{ ExitCode = [int] 0 }
+'@
+# Loads the real controller and runs its handoff guard on the package stored at dispatch time.
+$guardHarness = @'
+param([Parameter(Mandatory)] [string] $PackageJsonPath, [Parameter(Mandatory)] [string] $ManagerPath)
+$ErrorActionPreference = 'Stop'
+. $ManagerPath
+$package = Get-Content -LiteralPath $PackageJsonPath -Raw | ConvertFrom-Json
+try {
+    Assert-CoworkerVerifiedPackage -Package $package
+    Write-Output 'GUARD PASS'
+    exit 0
+}
+catch {
+    Write-Output "GUARD FAIL: $($_.Exception.Message)"
+    exit 1
+}
+'@
+
+function Test-PathUnder {
+    param([string] $Child, [string] $Parent)
+    $parentPrefix = [IO.Path]::GetFullPath($Parent).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    return [IO.Path]::GetFullPath($Child).StartsWith($parentPrefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# Returns the refusal message raised by the block, or $null when it completes.
+function Get-Refusal {
+    param([scriptblock] $Body)
+    try { & $Body | Out-Null } catch { return $_.Exception.Message }
+    return $null
+}
+
+function New-ProgramDataSim {
+    param([string] $Name)
+    $root = Join-Path $workRoot $Name
+    New-Item -ItemType Directory -Path $root | Out-Null
+    return $root
+}
+
+function Get-PairNames {
+    param([string] $Tag)
+    return @((Get-CoworkerArchiveName -Tag $Tag), 'checksums.txt')
+}
+
+function New-FakeRelease {
+    param([string] $Tag, [string[]] $AssetNames = @(), [bool] $Draft = $false)
+    return [pscustomobject]@{
+        tag_name = $Tag
+        draft    = $Draft
+        assets   = @($AssetNames | ForEach-Object { [pscustomobject]@{ name = $_ } })
+    }
+}
+
+# Entries for a Current14 (or Legacy13) ZIP whose pins name $Version. The manager records the dispatch.
+function New-OnlineEntries {
+    param([string] $Version = $onlineTag, [string] $ManagerContent = $recordingManager, [switch] $Legacy, [switch] $WithLauncher)
+    $common = $commonContent.Replace($tag, $Version)
+    $entries = @(New-SyntheticPackageEntries -CommonContent $common -Legacy:$Legacy | ForEach-Object {
+            if ($_.Name -eq 'coworker-deploy/Manage-CoworkerKeeper.ps1') { New-EntryRecord -Name $_.Name -Content $ManagerContent } else { $_ }
+        })
+    if ($WithLauncher) { $entries += New-EntryRecord -Name 'Start-CoworkerDeployment.ps1' -Content 'embedded launcher' }
+    return ConvertTo-ZipEntries -Entries $entries -Top "cpa-usage-keeper_${Version}_windows_amd64"
+}
+
+# Builds a release-named ZIP and a checksums.txt whose single row is its real SHA-256.
+function New-OnlinePair {
+    param([Parameter(Mandatory)] [string] $Name, [Parameter(Mandatory)] [object[]] $Entries)
+    $folder = Join-Path $workRoot $Name
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $built = New-SyntheticZipFile -Name "$Name.build.zip" -Entries $Entries
+    $zipPath = Join-Path $folder $onlineZipName
+    Move-Item -LiteralPath $built -Destination $zipPath
+    $sha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $checksumPath = Join-Path $folder 'checksums.txt'
+    Write-ChecksumFile -Path $checksumPath -Lines @("$sha  $onlineZipName")
+    return [pscustomobject]@{ ZipPath = $zipPath; ChecksumPath = $checksumPath }
+}
+
+# Serves named assets from $Files. A missing name is a 404, as on GitHub. The first $TransientFailures calls time out.
+# GetNewClosure gives the block its own script scope, so shared state is passed in as local parameters.
+function New-FakeDownloader {
+    param([Parameter(Mandatory)] [hashtable] $Files, [int] $TransientFailures = 0, [Collections.Generic.List[string]] $RequestLog = $script:downloadUrls)
+    $state = @{ Failures = $TransientFailures }
+    return {
+        param([string] $Url, [string] $Destination)
+        $RequestLog.Add($Url)
+        if ($state['Failures'] -gt 0) {
+            $state['Failures'] -= 1
+            throw ([Exception]::new('request timed out'))
+        }
+        $name = Split-Path -Leaf $Url
+        if (-not $Files.ContainsKey($name)) {
+            $missing = [Exception]::new("no asset named $name")
+            $missing.Data['CoworkerHttpStatus'] = 404
+            throw $missing
+        }
+        Copy-Item -LiteralPath $Files[$name] -Destination $Destination
+    }.GetNewClosure()
+}
+
+function New-FakeLister {
+    param([AllowEmptyCollection()] [object[]] $Releases = @(), [hashtable] $State = $script:listerState)
+    return {
+        $State['Calls'] += 1
+        if ($State['Failures'] -gt 0) {
+            $State['Failures'] -= 1
+            throw ([Exception]::new('connection reset by peer'))
+        }
+        return $Releases
+    }.GetNewClosure()
+}
+
+# Runs the launcher with the console and administrator gates replaced by no-ops, then restores them.
+function Invoke-CheckedLauncher {
+    param([Parameter(Mandatory)] [hashtable] $Arguments)
+    $gates = @('Assert-CoworkerWindowsHost', 'Assert-CoworkerAdministrator', 'Assert-CoworkerInteractiveSession')
+    $saved = @{}
+    foreach ($gate in $gates) {
+        $saved[$gate] = (Get-Item -Path "function:$gate").ScriptBlock
+        Set-Item -Path "function:$gate" -Value { }
+    }
+    try { return Invoke-CoworkerDeploymentLauncher @Arguments }
+    finally {
+        foreach ($gate in $gates) { Set-Item -Path "function:$gate" -Value $saved[$gate] }
+    }
+}
+
+function Invoke-DirectRelease {
+    param(
+        [Parameter(Mandatory)] [string] $ProgramDataRoot,
+        [Parameter(Mandatory)] [hashtable] $Files,
+        [string] $Tag = $onlineTag,
+        [int] $TransientFailures = 0
+    )
+    $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $ProgramDataRoot 'record.txt'
+    return Invoke-CheckedLauncher -Arguments @{
+        ReleaseTag        = $Tag
+        Language          = 'en'
+        Prompt            = $scriptedPrompt
+        ReleaseLister     = $script:forbiddenLister
+        AssetDownloader   = (New-FakeDownloader -Files $Files -TransientFailures $TransientFailures)
+        RetryDelaySeconds = 0
+        ProgramDataRoot   = $ProgramDataRoot
+        SearchDirectory   = $workRoot
+        ReplaceableRoots  = @()
+    }
 }
 
 $workRoot = Join-Path ([IO.Path]::GetTempPath()) "coworker-deploy-package-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
@@ -640,6 +827,313 @@ param([pscustomobject] $VerifiedPackage)
         Write-SyntheticPackageTree -Entries (New-SyntheticPackageEntries) -PackageRoot (Join-Path $junctionRoot $top)
         New-Item -ItemType Junction -Path (Join-Path (Join-Path $junctionRoot $top) 'docs\link') -Target $workRoot | Out-Null
         Expect-Refusal -Body { Get-CoworkerPackageEvidence -PackageRoot (Join-Path $junctionRoot $top) -Tag $tag } -Pattern 'reparse point'
+    }
+
+    # --- Release tags, candidate filtering and the picker ----------------------
+    Check 'release tag: supported coworker tags pass and malformed or off-channel tags are refused' {
+        foreach ($supported in @('v2.2.3-coworker-beta01', 'v2.10.0-coworker-beta99')) {
+            Expect ((Get-CoworkerReleaseTagStatus -Tag $supported).Status -ceq 'Supported') "$supported is not supported"
+        }
+        foreach ($malformed in @('v2.2.3-coworker-beta00', 'v2.2.3-coworker-beta100', 'V2.2.3-COWORKER-BETA01', 'v2.2.3-coworker-beta1',
+                'v2.2.3-coworker-beta01/../x', "v2.2.3-coworker-beta01`n", 'v2.2.3-coworker-beta01 ', 'v2.2.3-beta01',
+                'v2.2.3', 'v3.0.0-coworker-beta01', '..', '')) {
+            Expect ((Get-CoworkerReleaseTagStatus -Tag $malformed).Status -ceq 'Malformed') "'$malformed' is not malformed"
+        }
+    }
+    Check 'release tag: versions below v2.2.3-coworker-beta01 are BelowFloor and the floor itself is inclusive' {
+        foreach ($old in @('v2.2.2-coworker-beta99', 'v2.2.2-coworker-beta01', 'v2.1.9-coworker-beta01')) {
+            Expect ((Get-CoworkerReleaseTagStatus -Tag $old).Status -ceq 'BelowFloor') "$old is not below the floor"
+        }
+        Expect ((Get-CoworkerReleaseTagStatus -Tag 'v2.2.3-coworker-beta01').Status -ceq 'Supported') 'the floor must be inclusive'
+    }
+    Check 'release candidates: drafts, off-channel, below-floor and inexact asset sets are dropped and the rest sorts newest first' {
+        $releases = @(
+            (New-FakeRelease -Tag 'v2.2.3-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.3-coworker-beta01'))
+            (New-FakeRelease -Tag 'v2.9.0-coworker-beta05' -AssetNames (Get-PairNames 'v2.9.0-coworker-beta05'))
+            (New-FakeRelease -Tag 'v2.9.0-coworker-beta06' -AssetNames (Get-PairNames 'v2.9.0-coworker-beta06') -Draft $true)
+            (New-FakeRelease -Tag 'v2.9.1-coworker-beta01' -AssetNames @((Get-CoworkerArchiveName -Tag 'v2.9.1-coworker-beta01')))
+            (New-FakeRelease -Tag 'v2.9.1-coworker-beta02' -AssetNames @((Get-CoworkerArchiveName -Tag 'v2.9.1-coworker-beta02'), (Get-CoworkerArchiveName -Tag 'v2.9.1-coworker-beta02'), 'checksums.txt'))
+            (New-FakeRelease -Tag 'v2.2.2-coworker-beta99' -AssetNames (Get-PairNames 'v2.2.2-coworker-beta99'))
+            (New-FakeRelease -Tag 'v2.9.2-coworker-beta01' -AssetNames @("$(Get-CoworkerArchiveName -Tag 'v2.9.2-coworker-beta01').sig", 'checksums.txt'))
+            (New-FakeRelease -Tag 'v2.9.3-beta01' -AssetNames (Get-PairNames 'v2.9.3-beta01'))
+            (New-FakeRelease -Tag 'v2.10.0-coworker-beta01' -AssetNames (Get-PairNames 'v2.10.0-coworker-beta01'))
+        )
+        $sorted = @(Get-CoworkerSortedReleaseCandidates -Releases $releases | ForEach-Object { $_.Tag })
+        Expect (($sorted -join ',') -ceq 'v2.10.0-coworker-beta01,v2.9.0-coworker-beta05,v2.2.3-coworker-beta01') "candidates were $($sorted -join ',')"
+    }
+    Check 'release picker: a number chooses from the newest-first list, and invalid answers get three tries with no default' {
+        $releases = @(
+            (New-FakeRelease -Tag 'v2.9.0-coworker-beta05' -AssetNames (Get-PairNames 'v2.9.0-coworker-beta05'))
+            (New-FakeRelease -Tag 'v2.10.0-coworker-beta01' -AssetNames (Get-PairNames 'v2.10.0-coworker-beta01'))
+        )
+        Set-PromptAnswers @('1')
+        $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
+        Expect ($chosen -ceq 'v2.10.0-coworker-beta01') "number 1 chose $chosen"
+        Set-PromptAnswers @('', 'x', '9')
+        $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
+        Expect ($message -match 'after 3 attempts') "invalid answers gave: $message"
+        Expect ($script:promptQuestions.Count -eq 3) "expected three picker prompts, got $($script:promptQuestions.Count)"
+        Set-PromptAnswers @('', '2')
+        $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
+        Expect ($chosen -ceq 'v2.9.0-coworker-beta05') 'an empty answer must not select a default'
+    }
+    Check 'release picker: q cancels without a download, and an empty list refuses with local-mode guidance' {
+        Set-PromptAnswers @('q')
+        $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases @((New-FakeRelease -Tag 'v2.2.3-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.3-coworker-beta01')))) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
+        Expect ($message -match 'cancelled') "cancel gave: $message"
+        $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases @()) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
+        Expect ($message -match 'No compatible coworker release is listed on GitHub') "empty list gave: $message"
+        Expect ($message -match 'choose 2') 'empty-list refusal lacks local fallback guidance'
+    }
+
+    $goodPair = New-OnlinePair -Name 'online-good' -Entries (New-OnlineEntries)
+    $goodPairFiles = @{ 'checksums.txt' = $goodPair.ChecksumPath; $onlineZipName = $goodPair.ZipPath }
+
+    # --- Network: retries, refusals and missing assets ------------------------
+    Check 'network: list failures are retried three times and then refused with local fallback guidance' {
+        $releases = @((New-FakeRelease -Tag 'v2.2.3-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.3-coworker-beta01')))
+        $script:listerState = @{ Calls = 0; Failures = 2 }
+        Set-PromptAnswers @('1')
+        $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
+        Expect ($chosen -ceq 'v2.2.3-coworker-beta01') 'the retried list did not recover'
+        Expect ($script:listerState.Calls -eq 3) "list calls were $($script:listerState.Calls), expected 3"
+        $script:listerState = @{ Calls = 0; Failures = 5 }
+        $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
+        Expect ($message -match 'after 3 attempts') "network failure gave: $message"
+        Expect ($message -match 'local mode') 'network refusal lacks local fallback guidance'
+        Expect ($script:listerState.Calls -eq 3) "list calls were $($script:listerState.Calls), expected 3"
+    }
+    Check 'network: a refusal from GitHub is not retried' {
+        $script:listerState = @{ Calls = 0; Failures = 0 }
+        $refusalCalls = @{ Calls = 0 }
+        $refusingLister = { param() $refusalCalls['Calls'] += 1; $refusal = [Exception]::new('forbidden'); $refusal.Data['CoworkerHttpStatus'] = 403; throw $refusal }.GetNewClosure()
+        $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister $refusingLister -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
+        Expect ($message -match 'HTTP 403') "refusal gave: $message"
+        Expect ($refusalCalls['Calls'] -eq 1) "refusal was retried: $($refusalCalls['Calls']) calls"
+    }
+    Check 'network: a download that times out twice succeeds on the third attempt' {
+        $pd = New-ProgramDataSim 'download-retry'
+        $script:downloadUrls.Clear()
+        $exit = Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -TransientFailures 2
+        Expect ($exit -eq 0) "exit was $exit"
+        Expect ($script:downloadUrls.Count -eq 4) "download requests were $($script:downloadUrls.Count), expected 4"
+        Expect ($script:downloadUrls[2] -ceq $script:downloadUrls[0]) 'the retry did not repeat the checksum request'
+    }
+
+    # --- Source modes and direct tags ------------------------------------------
+    Check 'source modes: explicit local files skip the mode prompt and make no network call' {
+        $pd = New-ProgramDataSim 'local-no-network'
+        $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $pd 'record.txt'
+        Set-PromptAnswers @()
+        $exit = Invoke-CheckedLauncher -Arguments @{
+            PackagePath = $goodPair.ZipPath; ChecksumPath = $goodPair.ChecksumPath; Language = 'en'; Prompt = $scriptedPrompt
+            ReleaseLister = $script:forbiddenLister; AssetDownloader = $script:forbiddenDownloader; RetryDelaySeconds = 0
+            ProgramDataRoot = $pd; SearchDirectory = $workRoot; ReplaceableRoots = @()
+        }
+        Expect ($exit -eq 0) "exit was $exit"
+        Expect ($script:promptQuestions.Count -eq 0) 'explicit local files prompted'
+        $expected = "$onlineTag|$([IO.Path]::GetFullPath($goodPair.ZipPath))|Current14"
+        Expect ((Get-Content -LiteralPath $env:COWORKER_TEST_DISPATCH_RECORD -Raw) -ceq $expected) 'local source path was not dispatched'
+        Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases'))) 'local mode saved a release'
+    }
+    Check 'source modes: an empty, invalid or unlisted mode answer stops before any network call' {
+        foreach ($answer in @('', '3', 'github')) {
+            Set-PromptAnswers @($answer)
+            $pd = New-ProgramDataSim "mode-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+            $message = Get-Refusal {
+                Invoke-CheckedLauncher -Arguments @{
+                    Language = 'en'; Prompt = $scriptedPrompt; ReleaseLister = $script:forbiddenLister
+                    AssetDownloader = $script:forbiddenDownloader; RetryDelaySeconds = 0; ProgramDataRoot = $pd
+                    SearchDirectory = $workRoot; ReplaceableRoots = @()
+                }
+            }
+            Expect ($message -match 'No source was chosen') "answer '$answer' gave: $message"
+        }
+    }
+    Check 'source modes: -ReleaseTag refuses -PackagePath or -ChecksumPath before any prompt' {
+        Set-PromptAnswers @()
+        $message = Get-Refusal { Invoke-CoworkerDeploymentLauncher -ReleaseTag $onlineTag -PackagePath 'unused.zip' -Language 'en' -Prompt $scriptedPrompt }
+        Expect ($message -match 'cannot be combined') "package combination gave: $message"
+        Expect ([regex]::IsMatch($message, '[\u0600-\u06FF]')) 'the mixed-parameter refusal has no Persian text'
+        $message = Get-Refusal { Invoke-CoworkerDeploymentLauncher -ReleaseTag $onlineTag -ChecksumPath 'unused.txt' -Language 'en' -Prompt $scriptedPrompt }
+        Expect ($message -match 'cannot be combined') "checksum combination gave: $message"
+        Expect ($script:promptQuestions.Count -eq 0) 'mixed parameters prompted'
+    }
+    Check 'release tag: an unsupported, below-floor or missing tag is refused before any list query, and a missing asset stops after one request' {
+        $pd = New-ProgramDataSim 'tag-errors'
+        $script:downloadUrls.Clear()
+        foreach ($badTag in @('v2.2.2-coworker-beta01', 'v2.2.3-coworker-beta01/../x')) {
+            $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{} -Tag $badTag }
+            Expect ($message -match 'not a supported coworker release') "tag '$badTag' gave: $message"
+        }
+        Expect ($script:downloadUrls.Count -eq 0) 'a refused tag reached the downloader'
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{} -Tag 'v2.9.0-coworker-beta01' }
+        Expect ($message -match 'not found on GitHub') "missing release gave: $message"
+        Expect ($script:downloadUrls.Count -eq 1) "missing release made $($script:downloadUrls.Count) requests"
+        Expect ($script:listerState.Calls -eq 0) 'a direct tag queried the release list'
+    }
+    Check 'direct tag: the checksum list and ZIP come from the fixed release URLs in order, with no list query' {
+        $pd = New-ProgramDataSim 'direct-urls'
+        $script:downloadUrls.Clear()
+        $exit = Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles
+        Expect ($exit -eq 0) "exit was $exit"
+        Expect ($script:downloadUrls.Count -eq 2) "unexpected request count $($script:downloadUrls.Count)"
+        Expect ($script:downloadUrls[0] -ceq "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$onlineTag/checksums.txt") "first URL was $($script:downloadUrls[0])"
+        Expect ($script:downloadUrls[1] -ceq "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$onlineTag/$onlineZipName") "second URL was $($script:downloadUrls[1])"
+        Expect ($script:listerState.Calls -eq 0) 'the direct tag queried the release list'
+        Expect ((Get-CoworkerZipEvidence -ZipPath $goodPair.ZipPath -Tag $onlineTag).Generation -eq 'Current14') 'an older beta01 without the launcher must still be Current14'
+    }
+    Check 'online parity: API and download addresses match CoworkerKeeper.Common.ps1' {
+        $commonText = [IO.File]::ReadAllText([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\CoworkerKeeper.Common.ps1')))
+        Expect ($commonText.Contains('https://github.com/SSgumS/cpa-usage-keeper/releases/download/')) 'Common download base changed'
+        Expect ($script:ReleaseDownloadBase -ceq 'https://github.com/SSgumS/cpa-usage-keeper/releases/download') "launcher download base is $($script:ReleaseDownloadBase)"
+        Expect ($script:ReleaseListUrl -ceq 'https://api.github.com/repos/SSgumS/cpa-usage-keeper/releases?per_page=100') "launcher API URL is $($script:ReleaseListUrl)"
+    }
+
+    # --- Saved pairs: verified publication, reuse, mismatch and failures ---------
+    Check 'saved pair: a verified download is saved, dispatched from the saved ZIP, and staging is removed' {
+        $pd = New-ProgramDataSim 'saved-flow'
+        $exit = Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles
+        Expect ($exit -eq 0) "exit was $exit"
+        $releaseDir = Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag
+        Expect (Test-Path -LiteralPath (Join-Path $releaseDir $onlineZipName) -PathType Leaf) 'ZIP was not saved'
+        Expect (Test-Path -LiteralPath (Join-Path $releaseDir 'checksums.txt') -PathType Leaf) 'checksums.txt was not saved'
+        $expectedZip = [IO.Path]::GetFullPath((Join-Path $releaseDir $onlineZipName))
+        $record = Get-Content -LiteralPath (Join-Path $pd 'record.txt') -Raw
+        Expect ($record -ceq "$onlineTag|$expectedZip|Current14") "dispatched record was $record"
+        $stagingRoot = Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging'
+        Expect (@(Get-ChildItem -LiteralPath $stagingRoot -Force).Count -eq 0) 'a staging folder was left behind'
+    }
+    Check 'online handoff: the dispatched package passes the real controller guard and keeps its paths' {
+        $pd = New-ProgramDataSim 'online-handoff-programdata'
+        $handoffPair = New-OnlinePair -Name 'online-handoff' -Entries (New-OnlineEntries -ManagerContent $handoffManager)
+        $handoffFiles = @{ 'checksums.txt' = $handoffPair.ChecksumPath; $onlineZipName = $handoffPair.ZipPath }
+        $guardHarnessPath = Join-Path $workRoot 'guard-harness.ps1'
+        [IO.File]::WriteAllText($guardHarnessPath, $guardHarness)
+        $env:COWORKER_TEST_GUARD_HARNESS = $guardHarnessPath
+        $env:COWORKER_TEST_MANAGER_PATH = $controllerPath
+        try {
+            $exit = Invoke-DirectRelease -ProgramDataRoot $pd -Files $handoffFiles
+        }
+        finally {
+            Remove-Item -Path Env:COWORKER_TEST_GUARD_HARNESS -ErrorAction SilentlyContinue
+            Remove-Item -Path Env:COWORKER_TEST_MANAGER_PATH -ErrorAction SilentlyContinue
+        }
+        Expect ($exit -eq 0) "exit was $exit"
+        $handoff = Get-Content -LiteralPath (Join-Path $pd 'handoff.json') -Raw | ConvertFrom-Json
+        $package = Get-Content -LiteralPath (Join-Path $pd 'package.json') -Raw | ConvertFrom-Json
+        Expect ($handoff.GuardExitCode -eq 0) "controller guard refused the handoff: $($handoff.GuardOutput)"
+        Expect ($handoff.StagingExists -and $handoff.ZipExists -and $handoff.BundleExists) 'staged ZIP, staging folder or bundle was missing while the manager ran'
+
+        $verifiedSha = (Get-FileHash -LiteralPath $handoffPair.ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Expect ($handoff.ZipSha256 -ceq $verifiedSha -and $package.Sha256 -ceq $verifiedSha) 'handed-over ZIP does not match the verified SHA-256'
+        Expect (Test-PathUnder -Child $package.ZipPath -Parent $package.StagingDirectory) "ZipPath '$($package.ZipPath)' is outside its staging directory"
+        Expect (Test-PathUnder -Child $package.Root -Parent $package.StagingDirectory) "Root '$($package.Root)' is outside its staging directory"
+        Expect (Test-PathUnder -Child $package.BundleDir -Parent $package.Root) "BundleDir '$($package.BundleDir)' is outside the package root"
+
+        $releaseDir = Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag
+        $retainedZip = [IO.Path]::GetFullPath((Join-Path $releaseDir $onlineZipName))
+        Expect ([IO.Path]::GetFullPath($package.SourcePath) -ceq $retainedZip) "SourcePath '$($package.SourcePath)' is not the retained ZIP"
+        Expect (-not (Test-PathUnder -Child $package.SourcePath -Parent $package.StagingDirectory)) 'SourcePath is inside staging'
+        Expect ((Get-FileHash -LiteralPath $retainedZip -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $verifiedSha) 'retained ZIP does not match the verified SHA-256'
+        Expect (Test-Path -LiteralPath (Join-Path $releaseDir 'checksums.txt') -PathType Leaf) 'retained checksums.txt did not survive cleanup'
+        Expect (-not (Test-Path -LiteralPath $package.StagingDirectory)) 'staging folder survived cleanup'
+    }
+    Check 'saved pair: an identical saved pair is reused without rewriting it' {
+        $pd = New-ProgramDataSim 'saved-reuse'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
+        $releaseDir = Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag
+        $savedZip = Join-Path $releaseDir $onlineZipName
+        $sentinel = [DateTime]::SpecifyKind([DateTime]::new(2000, 1, 2, 3, 4, 5), [DateTimeKind]::Utc)
+        (Get-Item -LiteralPath $savedZip).LastWriteTimeUtc = $sentinel
+        $exit = Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles
+        Expect ($exit -eq 0) "reuse exit was $exit"
+        Expect ((Get-Item -LiteralPath $savedZip).LastWriteTimeUtc -eq $sentinel) 'an identical saved ZIP was rewritten'
+    }
+    Check 'saved pair: a differing saved pair or an extra file is refused before dispatch and nothing is overwritten' {
+        $pd = New-ProgramDataSim 'saved-mismatch'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
+        $releaseDir = Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag
+        $savedZip = Join-Path $releaseDir $onlineZipName
+        [IO.File]::WriteAllText($savedZip, 'tampered saved bytes')
+        $recordPath = Join-Path $pd 'record.txt'
+        Remove-Item -LiteralPath $recordPath -ErrorAction SilentlyContinue
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
+        Expect ($message -match 'differs from the downloaded pair') "differing pair gave: $message"
+        Expect ([IO.File]::ReadAllText($savedZip) -ceq 'tampered saved bytes') 'the saved ZIP was overwritten'
+        Expect (-not (Test-Path -LiteralPath $recordPath)) 'a mismatched pair was dispatched'
+        Copy-Item -LiteralPath $goodPair.ZipPath -Destination $savedZip -Force
+        Set-Content -LiteralPath (Join-Path $releaseDir 'notes.txt') -Value 'extra'
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
+        Expect ($message -match 'differs from the downloaded pair') "extra file gave: $message"
+        Expect (Test-Path -LiteralPath (Join-Path $releaseDir 'notes.txt') -PathType Leaf) 'the extra file was removed'
+    }
+    Check 'download: a ZIP that fails its checksum row is refused, and nothing is saved, dispatched or retained' {
+        $pd = New-ProgramDataSim 'tampered-download'
+        $tamperedPath = Join-Path $workRoot 'tampered-download.zip'
+        Copy-Item -LiteralPath $goodPair.ZipPath -Destination $tamperedPath
+        $archive = [IO.Compression.ZipFile]::Open($tamperedPath, [IO.Compression.ZipArchiveMode]::Update)
+        try { $archive.CreateEntry("$onlineTop/coworker-deploy/extra.ps1") | Out-Null } finally { $archive.Dispose() }
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ 'checksums.txt' = $goodPair.ChecksumPath; $onlineZipName = $tamperedPath } }
+        Expect ($message -match 'SHA-256 mismatch') "tampered download gave: $message"
+        Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag))) 'a tampered pair was saved'
+        Expect (-not (Test-Path -LiteralPath (Join-Path $pd 'record.txt'))) 'a tampered pair was dispatched'
+        Expect (@(Get-ChildItem -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging') -Force).Count -eq 0) 'staging was retained after a tampered download'
+    }
+    Check 'download: a missing or duplicate checksum row is refused and nothing is saved' {
+        $pd = New-ProgramDataSim 'row-errors'
+        $noRow = Join-Path $workRoot 'no-row-checksums.txt'
+        Write-ChecksumFile -Path $noRow -Lines @("$('aa' * 32)  other.zip")
+        $dupRow = Join-Path $workRoot 'dup-row-checksums.txt'
+        Write-ChecksumFile -Path $dupRow -Lines @("$('aa' * 32)  $onlineZipName", "$('bb' * 32)  $onlineZipName")
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ 'checksums.txt' = $noRow; $onlineZipName = $goodPair.ZipPath } }
+        Expect ($message -match 'found 0') "missing row gave: $message"
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ 'checksums.txt' = $dupRow; $onlineZipName = $goodPair.ZipPath } }
+        Expect ($message -match 'found 2') "duplicate row gave: $message"
+        Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag))) 'a row failure saved a pair'
+    }
+    Check 'download: a legacy 13-file ZIP is refused and not retained' {
+        $pd = New-ProgramDataSim 'legacy-download'
+        $legacyPair = New-OnlinePair -Name 'legacy-online' -Entries (New-OnlineEntries -Legacy)
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ 'checksums.txt' = $legacyPair.ChecksumPath; $onlineZipName = $legacyPair.ZipPath } }
+        Expect ($message -match 'no release-only manager') "legacy ZIP gave: $message"
+        Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag))) 'a legacy ZIP was saved'
+    }
+    Check 'download: a ZIP that embeds the launcher is refused and not retained' {
+        $pd = New-ProgramDataSim 'embedded-download'
+        $embeddedPair = New-OnlinePair -Name 'embedded-online' -Entries (New-OnlineEntries -WithLauncher)
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ 'checksums.txt' = $embeddedPair.ChecksumPath; $onlineZipName = $embeddedPair.ZipPath } }
+        Expect ($message -match 'Unexpected package file.*Start-CoworkerDeployment\.ps1') "embedded launcher gave: $message"
+        Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag))) 'an embedded-launcher ZIP was saved'
+    }
+    Check 'publication: a link at the release folder is refused and nothing is written behind it' {
+        $pd = New-ProgramDataSim 'link-release'
+        $releasesDir = Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases'
+        New-Item -ItemType Directory -Path $releasesDir -Force | Out-Null
+        $linkTarget = Join-Path $workRoot 'link-release-target'
+        New-Item -ItemType Directory -Path $linkTarget | Out-Null
+        New-Item -ItemType SymbolicLink -Path (Join-Path $releasesDir $onlineTag) -Target $linkTarget | Out-Null
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
+        Expect ($message -match 'link or junction') "link gave: $message"
+        Expect (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count -eq 0) 'content was written behind the link'
+    }
+    Check 'publication on Windows: the releases folder is restricted to Administrators and SYSTEM' {
+        if (-not $IsWindows) { return }
+        $pd = New-ProgramDataSim 'acl-releases'
+        $releasesRoot = New-CoworkerProtectedReleasesRoot -ProgramDataRoot $pd
+        foreach ($path in @($releasesRoot, (Split-Path -Parent $releasesRoot))) {
+            $acl = Get-Acl -LiteralPath $path
+            Expect $acl.AreAccessRulesProtected "inheritance not disabled on $path"
+            $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object)
+            Expect (($sids -join ',') -ceq 'S-1-5-18,S-1-5-32-544') "unexpected grants on ${path}: $($sids -join ',')"
+        }
+    }
+
+    # --- Launcher file contract ------------------------------------------------
+    Check 'launcher file: UTF-8 BOM and the PowerShell 7 requirement are present' {
+        $bytes = [IO.File]::ReadAllBytes($launcherPath)
+        Expect ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) 'UTF-8 BOM is missing'
+        Expect ([IO.File]::ReadAllText($launcherPath).StartsWith('#Requires -Version 7.0')) '#Requires -Version 7.0 is missing'
     }
 
     # --- Packaged ZIP smoke (release workflow only) ----------------------------

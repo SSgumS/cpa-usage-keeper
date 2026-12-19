@@ -1,16 +1,29 @@
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Trusted startup for the guided Coworker Keeper deployment. Verifies one local
-    Windows amd64 release ZIP against an independent trusted checksum list, stages a
-    private copy in an administrator-only folder, validates the package without
-    executing any of its code, then dispatches the verified release-only manager
-    in-process.
+    Trusted startup for the guided Coworker Keeper deployment. Obtains one Windows amd64
+    release ZIP either from the official GitHub release or from local files, verifies it
+    against an independent trusted checksum list, stages a private copy in an
+    administrator-only folder, validates the package without executing any of its code,
+    then dispatches the verified release-only manager in-process.
 
 .DESCRIPTION
-    Provisioned once from an approved checkout or managed software channel and kept
-    outside the installed application, the work data and the incoming archive. Its
-    version is independent of the package it starts, and it never runs code from the
-    ZIP to verify the ZIP.
+    Published as its own asset beside the Windows amd64 ZIP, outside the ZIP. Before running
+    it, compare its SHA-256 with its row in the release checksums.txt viewed online on the
+    official release page; use Unblock-File only after that check. Run it from an elevated
+    PowerShell 7 in a folder outside the installed application and the work data.
+
+    Source modes:
+      1  downloads the ZIP and checksums.txt from the official GitHub release, after
+         listing the compatible releases and choosing one by number (newest first).
+      2  uses a local ZIP and checksum list, as before.
+    -ReleaseTag downloads that release directly without the list query. -PackagePath or
+    -ChecksumPath selects the local mode directly. -ReleaseTag cannot be combined with
+    either of them. Without parameters the launcher asks for the mode and has no default.
+
+    Saved packages: a GitHub download is saved to ProgramData\CoworkerKeeperDeployment\releases\<tag>\
+    only after it verifies. That folder is kept after the launcher exits, so the same pair
+    can be used again offline with -PackagePath and -ChecksumPath.
 
     Trust: the checksum list must come from the approved release source. A checksums.txt
     beside the ZIP is used only after the operator types YES, or when it is passed with
@@ -25,10 +38,20 @@
     The package object has properties Tag, Sha256, SourcePath, ZipPath, StagingDirectory,
     Root, BundleDir, Generation, Inventory and Language ('fa' or 'en'). ZipPath and
     StagingDirectory are valid only while the manager runs; the staging folder is deleted
-    afterwards.
+    afterwards. SourcePath is the local ZIP, or the saved ZIP for a GitHub download.
 
     Exit codes: the manager's ExitCode when dispatched; 2 when the manager throws or
     returns a malformed result; 1 when the launcher refuses or stops before dispatch.
+
+.PARAMETER PackagePath
+    Local release ZIP (cpa-usage-keeper_<tag>_windows_amd64.zip). Selects the local mode.
+
+.PARAMETER ChecksumPath
+    Trusted checksums.txt for the local ZIP. Selects the local mode.
+
+.PARAMETER ReleaseTag
+    Coworker release tag (v2.M.P-coworker-betaNN, NN 01 to 99, v2.2.3-coworker-beta01 or
+    newer). Downloads that release from GitHub directly, without listing releases.
 
 .PARAMETER Language
     'fa' (Persian) or 'en' (English). When omitted, the launcher asks at startup; Enter
@@ -38,11 +61,15 @@
     pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1
 
 .EXAMPLE
-    pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1 -PackagePath C:\Downloads\cpa-usage-keeper_v2.2.2-coworker-beta01_windows_amd64.zip -ChecksumPath C:\Downloads\checksums.txt -Language en
+    pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1 -ReleaseTag v2.2.3-coworker-beta01 -Language en
+
+.EXAMPLE
+    pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1 -PackagePath C:\Downloads\cpa-usage-keeper_v2.2.3-coworker-beta01_windows_amd64.zip -ChecksumPath C:\Downloads\checksums.txt -Language en
 #>
 param(
     [string] $PackagePath,
     [string] $ChecksumPath,
+    [string] $ReleaseTag,
     [ValidateSet('fa', 'en')] [string] $Language
 )
 
@@ -60,9 +87,33 @@ $script:RequiredDirectoryNames = @('coworker-deploy', 'data', 'docs')
 $script:ArchiveNamePattern = '^cpa-usage-keeper_(?<tag>v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)*)_windows_amd64\.zip$'
 $script:DeploymentFolderName = 'CoworkerKeeperDeployment'
 $script:StagingFolderName = 'staging'
+$script:ReleasesFolderName = 'releases'
 $script:OwnerMarkerName = 'launcher-owner.json'
+$script:ChecksumFileName = 'checksums.txt'
 $script:AdministratorsSid = 'S-1-5-32-544'
 $script:SystemSid = 'S-1-5-18'
+
+$script:ReleaseRepositoryOwner = 'SSgumS'
+$script:ReleaseRepositoryName = 'cpa-usage-keeper'
+$script:ReleaseListUrl = "https://api.github.com/repos/$($script:ReleaseRepositoryOwner)/$($script:ReleaseRepositoryName)/releases?per_page=100"
+$script:ReleaseDownloadBase = "https://github.com/$($script:ReleaseRepositoryOwner)/$($script:ReleaseRepositoryName)/releases/download"
+$script:GitHubAttempts = 3
+$script:GitHubApiHeaders = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'CoworkerDeploymentLauncher' }
+$script:GitHubDownloadHeaders = @{ 'User-Agent' = 'CoworkerDeploymentLauncher' }
+# Strict channel: v2.<minor>.<patch>-coworker-beta<NN>, NN 01 to 99. \z rejects a trailing newline.
+$script:ReleaseTagPattern = '^v2\.(?<minor>0|[1-9][0-9]{0,5})\.(?<patch>0|[1-9][0-9]{0,5})-coworker-beta(?<beta>0[1-9]|[1-9][0-9])\z'
+# Minor, patch and beta number of the oldest supported release, v2.2.3-coworker-beta01.
+$script:ReleaseFloor = @(2, 3, 1)
+
+# Default network operations. Tests replace them through the internal -ReleaseLister and -AssetDownloader parameters.
+$script:DefaultReleaseLister = {
+    Invoke-RestMethod -Uri $script:ReleaseListUrl -Headers $script:GitHubApiHeaders -TimeoutSec 30 -ErrorAction Stop
+}
+$script:DefaultAssetDownloader = {
+    param([string] $Url, [string] $Destination)
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $Url -OutFile $Destination -Headers $script:GitHubDownloadHeaders -TimeoutSec 600 -ErrorAction Stop | Out-Null
+}
 
 # Keep these strings in step with the operator guidance. Persian is the default language.
 $script:Messages = @{
@@ -74,6 +125,23 @@ $script:Messages = @{
         ChecksumSibling   = 'A checksums.txt was found beside the ZIP: {0}. A file beside the ZIP is not trusted by itself. Type YES only if you obtained this list from the approved release source; press Enter to choose another file'
         NotFound          = 'File not found. Try again, or press Ctrl+C to stop.'
         RefusedReplaceable = "'{0}' is inside an installed application or work-data folder that this deployment replaces. Copy the ZIP and checksums.txt to a folder outside those locations and try again."
+        SourcePrompt      = 'Source: 1 = download from the official GitHub release (needs network), 2 = local ZIP and checksums.txt (no network). There is no default: type 1 or 2'
+        SourceInvalid     = 'Enter 1 for the GitHub download or 2 for local files. No source was chosen, so nothing was changed.'
+        MixedParameters   = '-ReleaseTag cannot be combined with -PackagePath or -ChecksumPath. Choose one source mode.'
+        ReleasePicker     = 'Choose the release by number (newest first), or type q to cancel'
+        ReleaseInvalid    = 'That is not a number from the list. Attempt {0} of 3.'
+        ReleaseChoiceExhausted = 'No release was selected after 3 attempts. Nothing was downloaded.'
+        ReleaseCancelled  = 'Release selection was cancelled. Nothing was downloaded.'
+        ReleaseNone       = 'No compatible coworker release is listed on GitHub. A release needs a non-draft tag v2.M.P-coworker-betaNN (v2.2.3-coworker-beta01 or newer) with both the ZIP and checksums.txt. Use local mode instead: choose 2, or pass -PackagePath and -ChecksumPath with files from the approved release.'
+        NetworkFailure    = 'GitHub could not be reached after {0} attempts ({1}). Check the network and run again, or use local mode: choose 2, or pass -PackagePath and -ChecksumPath with files already downloaded from the approved release.'
+        ReleaseRefused    = 'GitHub refused the request (HTTP {0}). Wait before trying again, or use local mode with files from the approved release.'
+        ReleaseMissing    = 'Release {0}, or its ZIP or checksums.txt asset, was not found on GitHub. Check the tag, or use local mode with files from the approved release.'
+        TagMalformed      = 'the tag is not v2.M.P-coworker-betaNN with NN from 01 to 99'
+        TagBelowFloor     = 'the tag is older than v2.2.3-coworker-beta01'
+        ReleaseIncompatible = 'Tag {0} is not a supported coworker release: {1}.'
+        DownloadingAsset  = 'Downloading {0} from the official GitHub release {1}.'
+        SavedPackage      = 'Verified package saved for offline reuse in {0}. To run again without the network, pass -PackagePath and -ChecksumPath with the two files in that folder.'
+        SavedMismatch     = 'A saved package for {0} already exists in {1} and differs from the downloaded pair. Nothing was overwritten and nothing was dispatched.'
     }
     fa = @{
         Staging           = 'آماده‌سازی: یک پوشه خصوصی فقط برای مدیران زیر ProgramData ساخته و یک کپی از ZIP داخل آن گذاشته می‌شود. این مرحله جز همان پوشه چیزی روی این میزبان تغییر نمی‌دهد؛ پوشه هنگام خروج حذف می‌شود و ZIP اصلی تغییر نمی‌کند.'
@@ -83,6 +151,23 @@ $script:Messages = @{
         ChecksumSibling   = 'checksums.txt کنار ZIP پیدا شد: {0}. فایلی که کنار ZIP باشد به‌تنهایی قابل اعتماد نیست. فقط اگر این فهرست را از منبع تأییدشده انتشار گرفته‌اید YES تایپ کنید؛ برای انتخاب فایل دیگر Enter بزنید'
         NotFound          = 'فایل پیدا نشد. دوباره تلاش کنید یا Ctrl+C را بزنید.'
         RefusedReplaceable = "مسیر '{0}' داخل پوشه نصب یا داده‌ای است که این استقرار آن را جایگزین می‌کند. ZIP و checksums.txt را به پوشه‌ای خارج از این مسیرها کپی کنید و دوباره تلاش کنید."
+        SourcePrompt      = 'منبع: 1 = دانلود از انتشار رسمی GitHub (نیازمند شبکه)، 2 = ZIP و checksums.txt محلی (بدون شبکه). پیش‌فرضی وجود ندارد؛ 1 یا 2 را تایپ کنید'
+        SourceInvalid     = 'فقط 1 (دانلود از GitHub) یا 2 (فایل‌های محلی) پذیرفته می‌شود. منبعی انتخاب نشد و چیزی تغییر نکرد.'
+        MixedParameters   = '-ReleaseTag را نمی‌توان با -PackagePath یا -ChecksumPath ترکیب کرد. فقط یک حالت منبع انتخاب کنید.'
+        ReleasePicker     = 'نسخه را با شماره انتخاب کنید (جدیدترین اول) یا q را برای لغو تایپ کنید'
+        ReleaseInvalid    = 'این شماره در فهرست نیست. تلاش {0} از 3.'
+        ReleaseChoiceExhausted = 'پس از 3 تلاش نسخه‌ای انتخاب نشد. چیزی دانلود نشد.'
+        ReleaseCancelled  = 'انتخاب نسخه لغو شد. چیزی دانلود نشد.'
+        ReleaseNone       = 'هیچ نسخه سازگار کوورکر در GitHub فهرست نشده است. هر نسخه باید برچسب غیرپیش‌نویس v2.M.P-coworker-betaNN (از v2.2.3-coworker-beta01 یا جدیدتر) داشته باشد و هر دو فایل ZIP و checksums.txt را داشته باشد. به حالت محلی بروید: 2 را انتخاب کنید، یا -PackagePath و -ChecksumPath را با فایل‌های نسخه تأییدشده بدهید.'
+        NetworkFailure    = 'پس از {0} تلاش به GitHub دسترسی پیدا نشد ({1}). شبکه را بررسی کنید و دوباره اجرا کنید، یا از حالت محلی استفاده کنید: 2 را انتخاب کنید، یا -PackagePath و -ChecksumPath را با فایل‌هایی بدهید که از انتشار تأییدشده دانلود کرده‌اید.'
+        ReleaseRefused    = 'GitHub درخواست را رد کرد (HTTP {0}). کمی صبر کنید، یا از حالت محلی با فایل‌های انتشار تأییدشده استفاده کنید.'
+        ReleaseMissing    = 'نسخه {0} یا فایل ZIP یا checksums.txt آن در GitHub پیدا نشد. برچسب نسخه را بررسی کنید، یا از حالت محلی با فایل‌های انتشار تأییدشده استفاده کنید.'
+        TagMalformed      = 'برچسب به شکل v2.M.P-coworker-betaNN با NN بین 01 و 99 نیست'
+        TagBelowFloor     = 'برچسب قدیمی‌تر از v2.2.3-coworker-beta01 است'
+        ReleaseIncompatible = 'برچسب {0} یک نسخه پشتیبانی‌شده کوورکر نیست: {1}.'
+        DownloadingAsset  = 'در حال دانلود {0} از انتشار رسمی GitHub با برچسب {1}.'
+        SavedPackage      = 'بسته تأییدشده برای استفاده دوباره بدون شبکه در {0} ذخیره شد. برای اجرای دوباره بدون شبکه، -PackagePath و -ChecksumPath را به دو فایل آن پوشه بدهید.'
+        SavedMismatch     = 'بسته ذخیره‌شده‌ای برای {0} از پیش در {1} وجود دارد و با جفت دانلودشده فرق دارد. چیزی بازنویسی نشد و هیچ‌چیز اجرا نشد.'
     }
 }
 
@@ -135,6 +220,18 @@ function Assert-CoworkerAdministrator {
 function Assert-CoworkerInteractiveSession {
     if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) {
         throw 'Guided deployment needs an interactive console. Redirected input is refused.'
+    }
+}
+
+function Assert-CoworkerSourceParameters {
+    param(
+        [string] $PackagePath,
+        [string] $ChecksumPath,
+        [string] $ReleaseTag
+    )
+    # Unbound [string] parameters bind as empty strings, so an empty value counts as not supplied.
+    if ($ReleaseTag -and ($PackagePath -or $ChecksumPath)) {
+        throw "$($script:Messages.en.MixedParameters) / $($script:Messages.fa.MixedParameters)"
     }
 }
 
@@ -199,6 +296,11 @@ function Get-CoworkerTopDirectoryName {
     return "cpa-usage-keeper_${Tag}_windows_amd64"
 }
 
+function Get-CoworkerArchiveName {
+    param([Parameter(Mandatory)] [string] $Tag)
+    return "$(Get-CoworkerTopDirectoryName -Tag $Tag).zip"
+}
+
 function Resolve-CoworkerPackageSelection {
     param(
         [string] $PackagePath,
@@ -258,6 +360,193 @@ function Resolve-CoworkerPackageSelection {
     }
 }
 
+function Get-CoworkerReleaseTagStatus {
+    param([AllowNull()] [string] $Tag)
+    $unparsed = [pscustomobject]@{ Tag = $Tag; Status = 'Malformed'; Minor = 0; Patch = 0; Beta = 0 }
+    if ([string]::IsNullOrEmpty($Tag) -or $Tag -cnotmatch $script:ReleaseTagPattern) { return $unparsed }
+    $minor = [int] $Matches['minor']
+    $patch = [int] $Matches['patch']
+    $beta = [int] $Matches['beta']
+    $status = if ((Compare-CoworkerTuple -Left @($minor, $patch, $beta) -Right $script:ReleaseFloor) -lt 0) { 'BelowFloor' } else { 'Supported' }
+    return [pscustomobject]@{ Tag = $Tag; Status = $status; Minor = $minor; Patch = $patch; Beta = $beta }
+}
+
+function Compare-CoworkerTuple {
+    param(
+        [Parameter(Mandatory)] [int[]] $Left,
+        [Parameter(Mandatory)] [int[]] $Right
+    )
+    for ($index = 0; $index -lt $Left.Count; $index++) {
+        if ($Left[$index] -lt $Right[$index]) { return -1 }
+        if ($Left[$index] -gt $Right[$index]) { return 1 }
+    }
+    return 0
+}
+
+function Get-CoworkerSortedReleaseCandidates {
+    param([AllowNull()] [AllowEmptyCollection()] [object[]] $Releases)
+    # A release is a candidate only when it is not a draft, its tag is on the supported channel and
+    # it lists exactly one ZIP and exactly one checksums.txt. The launcher's own URLs are used, not
+    # the browser_download_url values the API returns.
+    $candidates = [Collections.Generic.List[object]]::new()
+    foreach ($release in @($Releases)) {
+        if ($null -eq $release -or $release.draft -eq $true) { continue }
+        $status = Get-CoworkerReleaseTagStatus -Tag ([string] $release.tag_name)
+        if ($status.Status -ne 'Supported') { continue }
+        $assetNames = @(@($release.assets) | ForEach-Object { [string] $_.name })
+        if (@($assetNames | Where-Object { $_ -ceq (Get-CoworkerArchiveName -Tag $status.Tag) }).Count -ne 1) { continue }
+        if (@($assetNames | Where-Object { $_ -ceq $script:ChecksumFileName }).Count -ne 1) { continue }
+        $candidates.Add($status)
+    }
+    # Numeric comparison, newest first: 2.10.0 sorts above 2.9.0.
+    return @($candidates | Sort-Object -Property Minor, Patch, Beta -Descending)
+}
+
+function Get-CoworkerHttpStatus {
+    param([Parameter(Mandatory)] [Exception] $Exception)
+    if ($Exception.Data.Contains('CoworkerHttpStatus')) { return [int] $Exception.Data['CoworkerHttpStatus'] }
+    $response = $Exception.Response
+    if ($null -ne $response) { return [int] $response.StatusCode }
+    return $null
+}
+
+function Invoke-CoworkerGitHubOperation {
+    param(
+        [Parameter(Mandatory)] [scriptblock] $Operation,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
+        [string] $Tag = '',
+        [Parameter(Mandatory)] [int] $DelaySeconds
+    )
+    for ($attempt = 1; $attempt -le $script:GitHubAttempts; $attempt++) {
+        try {
+            return & $Operation
+        }
+        catch {
+            $failure = $_.Exception
+            $status = Get-CoworkerHttpStatus -Exception $failure
+            if ($status -eq 404 -and $Tag) {
+                throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseMissing' -Arguments @($Tag))
+            }
+            # Client errors other than 408 are not retried: a refusal or a missing asset does not change on retry.
+            if ($null -ne $status -and $status -ne 408 -and $status -lt 500) {
+                throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseRefused' -Arguments @($status))
+            }
+            if ($attempt -lt $script:GitHubAttempts) {
+                Start-Sleep -Seconds $DelaySeconds
+                continue
+            }
+            throw (Get-CoworkerMessage -Language $Language -Key 'NetworkFailure' -Arguments @($script:GitHubAttempts, $failure.Message))
+        }
+    }
+}
+
+function Read-CoworkerReleaseChoice {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Candidates,
+        [Parameter(Mandatory)] [scriptblock] $Prompt,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language
+    )
+    for ($index = 0; $index -lt $Candidates.Count; $index++) {
+        Write-Host "  [$($index + 1)] $($Candidates[$index].Tag)"
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $answer = ([string] (& $Prompt (Get-CoworkerMessage -Language $Language -Key 'ReleasePicker'))).Trim()
+        if ($answer -ceq 'q' -or $answer -ceq 'Q') { throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseCancelled') }
+        if ($answer -cmatch '^[0-9]{1,4}\z') {
+            $number = [int] $answer
+            if ($number -ge 1 -and $number -le $Candidates.Count) { return $Candidates[$number - 1] }
+        }
+        if ($attempt -lt 3) {
+            Write-Host (Get-CoworkerMessage -Language $Language -Key 'ReleaseInvalid' -Arguments @($attempt)) -ForegroundColor Yellow
+        }
+    }
+    throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseChoiceExhausted')
+}
+
+function Resolve-CoworkerSourceMode {
+    param(
+        [string] $PackagePath,
+        [string] $ChecksumPath,
+        [string] $ReleaseTag,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
+        [Parameter(Mandatory)] [scriptblock] $Prompt
+    )
+    if ($ReleaseTag) { return 'GitHub' }
+    if ($PackagePath -or $ChecksumPath) { return 'Local' }
+    $answer = ([string] (& $Prompt (Get-CoworkerMessage -Language $Language -Key 'SourcePrompt'))).Trim()
+    switch ($answer) {
+        '1' { return 'GitHub' }
+        '2' { return 'Local' }
+        default { throw (Get-CoworkerMessage -Language $Language -Key 'SourceInvalid') }
+    }
+}
+
+function Resolve-CoworkerGitHubTag {
+    param(
+        [string] $ReleaseTag,
+        [Parameter(Mandatory)] [scriptblock] $ReleaseLister,
+        [Parameter(Mandatory)] [scriptblock] $Prompt,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
+        [Parameter(Mandatory)] [int] $RetryDelaySeconds
+    )
+    if ($ReleaseTag) {
+        $status = Get-CoworkerReleaseTagStatus -Tag $ReleaseTag
+        if ($status.Status -eq 'Malformed') {
+            throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseIncompatible' -Arguments @($ReleaseTag, (Get-CoworkerMessage -Language $Language -Key 'TagMalformed')))
+        }
+        if ($status.Status -eq 'BelowFloor') {
+            throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseIncompatible' -Arguments @($ReleaseTag, (Get-CoworkerMessage -Language $Language -Key 'TagBelowFloor')))
+        }
+        return $ReleaseTag
+    }
+    $list = { & $ReleaseLister }.GetNewClosure()
+    $releases = @(Invoke-CoworkerGitHubOperation -Operation $list -Language $Language -DelaySeconds $RetryDelaySeconds)
+    $candidates = @(Get-CoworkerSortedReleaseCandidates -Releases $releases)
+    if ($candidates.Count -eq 0) { throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseNone') }
+    $choice = Read-CoworkerReleaseChoice -Candidates $candidates -Prompt $Prompt -Language $Language
+    return $choice.Tag
+}
+
+function Get-CoworkerReleaseAssetUrl {
+    param(
+        [Parameter(Mandatory)] [string] $Tag,
+        [Parameter(Mandatory)] [string] $Name
+    )
+    # Tag and Name are validated or fixed before this point. No URL is accepted from the operator or from the API.
+    return "$($script:ReleaseDownloadBase)/$Tag/$Name"
+}
+
+function Save-CoworkerReleaseAsset {
+    param(
+        [Parameter(Mandatory)] [string] $Tag,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [string] $Destination,
+        [Parameter(Mandatory)] [scriptblock] $AssetDownloader,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
+        [Parameter(Mandatory)] [int] $RetryDelaySeconds
+    )
+    if (Test-Path -LiteralPath $Destination) { throw "Download destination '$Destination' already exists." }
+    $url = Get-CoworkerReleaseAssetUrl -Tag $Tag -Name $Name
+    Write-Host (Get-CoworkerMessage -Language $Language -Key 'DownloadingAsset' -Arguments @($Name, $Tag))
+    $download = { & $AssetDownloader -Url $url -Destination $Destination }.GetNewClosure()
+    Invoke-CoworkerGitHubOperation -Operation $download -Language $Language -Tag $Tag -DelaySeconds $RetryDelaySeconds | Out-Null
+    if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) { throw "Download of '$Name' produced no file." }
+}
+
+function Assert-CoworkerArchiveChecksum {
+    param(
+        [Parameter(Mandatory)] [string] $ArchivePath,
+        [Parameter(Mandatory)] [string] $ArchiveName,
+        [Parameter(Mandatory)] [string] $ChecksumPath
+    )
+    $row = Get-CoworkerChecksumRow -ChecksumPath $ChecksumPath -ArchiveName $ArchiveName
+    $actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $row.Sha256) {
+        throw "SHA-256 mismatch for '$ArchiveName': trusted list has $($row.Sha256), file has $actual."
+    }
+    return $actual
+}
+
 function Get-CoworkerChecksumRow {
     param(
         [Parameter(Mandatory)] [string] $ChecksumPath,
@@ -278,20 +567,6 @@ function Get-CoworkerChecksumRow {
         throw "Expected exactly one checksum row for '$ArchiveName' in '$ChecksumPath', found $($matching.Count)."
     }
     return $matching[0]
-}
-
-function Assert-CoworkerArchiveChecksum {
-    param(
-        [Parameter(Mandatory)] [string] $ArchivePath,
-        [Parameter(Mandatory)] [string] $ArchiveName,
-        [Parameter(Mandatory)] [string] $ChecksumPath
-    )
-    $row = Get-CoworkerChecksumRow -ChecksumPath $ChecksumPath -ArchiveName $ArchiveName
-    $actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -cne $row.Sha256) {
-        throw "SHA-256 mismatch for '$ArchiveName': trusted list has $($row.Sha256), file has $actual."
-    }
-    return $actual
 }
 
 function ConvertTo-CoworkerPackagePath {
@@ -527,6 +802,35 @@ function Assert-CoworkerDispatchGeneration {
     }
 }
 
+function Invoke-CoworkerVerifiedPackage {
+    # The single verification path for both source modes. Nothing is extracted until the checksum row,
+    # the ZIP layout and the pins have passed, and nothing is dispatched until the disk evidence passes.
+    param(
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [Parameter(Mandatory)] [string] $ChecksumPath,
+        [Parameter(Mandatory)] [string] $ArchiveName,
+        [Parameter(Mandatory)] [string] $Tag,
+        [Parameter(Mandatory)] [string] $ExtractionRoot
+    )
+    $sha256 = Assert-CoworkerArchiveChecksum -ArchivePath $ZipPath -ArchiveName $ArchiveName -ChecksumPath $ChecksumPath
+    $zipEvidence = Get-CoworkerZipEvidence -ZipPath $ZipPath -Tag $Tag
+    Assert-CoworkerDispatchGeneration -Generation $zipEvidence.Generation
+
+    Expand-CoworkerVerifiedArchive -ZipPath $ZipPath -Destination $ExtractionRoot | Out-Null
+    $packageRoot = Join-Path $ExtractionRoot (Get-CoworkerTopDirectoryName -Tag $Tag)
+    $evidence = Get-CoworkerPackageEvidence -PackageRoot $packageRoot -Tag $Tag
+    Assert-CoworkerDispatchGeneration -Generation $evidence.Generation
+
+    return [pscustomobject]@{
+        Tag        = $Tag
+        Sha256     = $sha256
+        Root       = $packageRoot
+        BundleDir  = Join-Path $packageRoot 'coworker-deploy'
+        Generation = $evidence.Generation
+        Inventory  = $evidence.Inventory
+    }
+}
+
 function Get-CoworkerStagingRoot {
     param([Parameter(Mandatory)] [string] $ProgramDataRoot)
     return [IO.Path]::GetFullPath((Join-Path (Join-Path $ProgramDataRoot $script:DeploymentFolderName) $script:StagingFolderName))
@@ -638,6 +942,90 @@ function New-CoworkerProtectedStagingDirectory {
     }
 }
 
+function New-CoworkerProtectedReleasesRoot {
+    # Saved GitHub pairs live here and are kept after the launcher exits. Nothing is removed from this folder.
+    param([string] $ProgramDataRoot = $env:ProgramData)
+    $anchor = [IO.Path]::GetFullPath($ProgramDataRoot)
+    if (-not (Test-Path -LiteralPath $anchor -PathType Container)) { throw "ProgramData root '$anchor' is missing." }
+    Assert-CoworkerNoReparsePoint -Path $anchor
+    $deploymentRoot = Join-Path $anchor $script:DeploymentFolderName
+    $releasesRoot = Join-Path $deploymentRoot $script:ReleasesFolderName
+    foreach ($directory in @($deploymentRoot, $releasesRoot)) {
+        if (Test-Path -LiteralPath $directory) {
+            Assert-CoworkerRestrictedDirectory -Path $directory
+        }
+        else {
+            New-CoworkerRestrictedDirectory -Path $directory
+        }
+    }
+    return [IO.Path]::GetFullPath($releasesRoot)
+}
+
+function Assert-CoworkerSavedPairMatches {
+    param(
+        [Parameter(Mandatory)] [string] $ReleaseDirectory,
+        [Parameter(Mandatory)] [string] $ArchiveName,
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [Parameter(Mandatory)] [string] $ChecksumPath,
+        [Parameter(Mandatory)] [string] $Tag,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language
+    )
+    $mismatch = Get-CoworkerMessage -Language $Language -Key 'SavedMismatch' -Arguments @($Tag, $ReleaseDirectory)
+    $entries = @(Get-ChildItem -LiteralPath $ReleaseDirectory -Force)
+    $expectedNames = @($ArchiveName, $script:ChecksumFileName) | Sort-Object
+    $actualNames = @($entries | ForEach-Object { $_.Name }) | Sort-Object
+    if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw $mismatch }
+    foreach ($entry in $entries) {
+        if ($entry.PSIsContainer) { throw $mismatch }
+        Assert-CoworkerNoReparsePoint -Path $entry.FullName
+    }
+    $savedZip = Join-Path $ReleaseDirectory $ArchiveName
+    $savedChecksum = Join-Path $ReleaseDirectory $script:ChecksumFileName
+    if ((Get-FileHash -LiteralPath $savedZip -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash) { throw $mismatch }
+    if ((Get-FileHash -LiteralPath $savedChecksum -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $ChecksumPath -Algorithm SHA256).Hash) { throw $mismatch }
+}
+
+function Publish-CoworkerReleasePair {
+    # Copies the verified pair into a fresh restricted folder, then renames that folder to releases\<tag>.
+    # Directory.Move never replaces an existing folder, so a concurrent or earlier save is never clobbered.
+    param(
+        [Parameter(Mandatory)] [string] $ReleasesRoot,
+        [Parameter(Mandatory)] [string] $Tag,
+        [Parameter(Mandatory)] [string] $ArchiveName,
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [Parameter(Mandatory)] [string] $ChecksumPath,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language
+    )
+    $releaseDirectory = Join-Path $ReleasesRoot $Tag
+    $incoming = Join-Path $ReleasesRoot ".incoming-$([guid]::NewGuid().ToString('N'))"
+    New-CoworkerRestrictedDirectory -Path $incoming
+    $createdNew = $false
+    try {
+        Copy-Item -LiteralPath $ZipPath -Destination (Join-Path $incoming $ArchiveName)
+        Copy-Item -LiteralPath $ChecksumPath -Destination (Join-Path $incoming $script:ChecksumFileName)
+        try {
+            [IO.Directory]::Move($incoming, $releaseDirectory)
+            $createdNew = $true
+        }
+        catch {
+            if (-not (Test-Path -LiteralPath $releaseDirectory)) { throw }
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $incoming) { Remove-Item -LiteralPath $incoming -Recurse -Force }
+    }
+    Assert-CoworkerRestrictedDirectory -Path $releaseDirectory
+    if (-not $createdNew) {
+        Assert-CoworkerSavedPairMatches -ReleaseDirectory $releaseDirectory -ArchiveName $ArchiveName -ZipPath $ZipPath -ChecksumPath $ChecksumPath -Tag $Tag -Language $Language
+    }
+    return [pscustomobject]@{
+        Directory   = $releaseDirectory
+        ZipPath     = Join-Path $releaseDirectory $ArchiveName
+        ChecksumPath = Join-Path $releaseDirectory $script:ChecksumFileName
+        CreatedNew  = $createdNew
+    }
+}
+
 function Remove-CoworkerOwnedStagingDirectory {
     param(
         [Parameter(Mandatory)] [string] $StagingDirectory,
@@ -686,11 +1074,17 @@ function Invoke-CoworkerDeploymentLauncher {
     param(
         [string] $PackagePath,
         [string] $ChecksumPath,
+        [string] $ReleaseTag,
         [string] $SearchDirectory = (Get-Location).Path,
         [string] $Language,
         [scriptblock] $Prompt = { param([string] $Text) Read-Host $Text },
+        [scriptblock] $ReleaseLister = $script:DefaultReleaseLister,
+        [scriptblock] $AssetDownloader = $script:DefaultAssetDownloader,
+        [int] $RetryDelaySeconds = 3,
+        [string] $ProgramDataRoot = $env:ProgramData,
         [string[]] $ReplaceableRoots = (Get-CoworkerReplaceableRoots)
     )
+    Assert-CoworkerSourceParameters -PackagePath $PackagePath -ChecksumPath $ChecksumPath -ReleaseTag $ReleaseTag
     Assert-CoworkerWindowsHost
     Assert-CoworkerAdministrator
     Assert-CoworkerInteractiveSession
@@ -698,56 +1092,97 @@ function Invoke-CoworkerDeploymentLauncher {
     $resolvedLanguage = Resolve-CoworkerLanguage -Language $Language -Prompt $Prompt
     Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'Staging')
 
-    $selection = Resolve-CoworkerPackageSelection -PackagePath $PackagePath -ChecksumPath $ChecksumPath -SearchDirectory $SearchDirectory `
-        -Language $resolvedLanguage -Prompt $Prompt -ReplaceableRoots $ReplaceableRoots
-    Write-Host "Target release: $($selection.Tag)"
-    Write-Host "Package: $($selection.SourcePath)"
-    Write-Host "Checksum list: $($selection.ChecksumPath) ($($selection.ChecksumSource))"
+    $sourceMode = Resolve-CoworkerSourceMode -PackagePath $PackagePath -ChecksumPath $ChecksumPath -ReleaseTag $ReleaseTag -Language $resolvedLanguage -Prompt $Prompt
+    if ($sourceMode -eq 'Local') {
+        $selection = Resolve-CoworkerPackageSelection -PackagePath $PackagePath -ChecksumPath $ChecksumPath -SearchDirectory $SearchDirectory `
+            -Language $resolvedLanguage -Prompt $Prompt -ReplaceableRoots $ReplaceableRoots
+        $tag = $selection.Tag
+        $archiveName = $selection.ArchiveName
+        Write-Host "Target release: $tag"
+        Write-Host "Package: $($selection.SourcePath)"
+        Write-Host "Checksum list: $($selection.ChecksumPath) ($($selection.ChecksumSource))"
+    }
+    else {
+        $tag = Resolve-CoworkerGitHubTag -ReleaseTag $ReleaseTag -ReleaseLister $ReleaseLister -Prompt $Prompt `
+            -Language $resolvedLanguage -RetryDelaySeconds $RetryDelaySeconds
+        $archiveName = Get-CoworkerArchiveName -Tag $tag
+        Write-Host "Target release: $tag"
+        Write-Host "Source: official GitHub release $tag"
+    }
 
-    $staging = New-CoworkerProtectedStagingDirectory
+    $staging = New-CoworkerProtectedStagingDirectory -ProgramDataRoot $ProgramDataRoot
     try {
-        $protectedZip = Join-Path $staging $selection.ArchiveName
-        Copy-Item -LiteralPath $selection.SourcePath -Destination $protectedZip
-        $sha256 = Assert-CoworkerArchiveChecksum -ArchivePath $protectedZip -ArchiveName $selection.ArchiveName -ChecksumPath $selection.ChecksumPath
-        $zipEvidence = Get-CoworkerZipEvidence -ZipPath $protectedZip -Tag $selection.Tag
-        Assert-CoworkerDispatchGeneration -Generation $zipEvidence.Generation
+        if ($sourceMode -eq 'Local') {
+            $protectedZip = Join-Path $staging $archiveName
+            Copy-Item -LiteralPath $selection.SourcePath -Destination $protectedZip
+            $verified = Invoke-CoworkerVerifiedPackage -ZipPath $protectedZip -ChecksumPath $selection.ChecksumPath -ArchiveName $archiveName `
+                -Tag $tag -ExtractionRoot (Join-Path $staging 'extracted')
+            $sourcePath = $selection.SourcePath
+        }
+        else {
+            $downloadRoot = Join-Path $staging 'download'
+            New-Item -ItemType Directory -Path $downloadRoot | Out-Null
+            $checksumDownload = Join-Path $downloadRoot $script:ChecksumFileName
+            $zipDownload = Join-Path $downloadRoot $archiveName
+            Save-CoworkerReleaseAsset -Tag $tag -Name $script:ChecksumFileName -Destination $checksumDownload `
+                -AssetDownloader $AssetDownloader -Language $resolvedLanguage -RetryDelaySeconds $RetryDelaySeconds
+            Save-CoworkerReleaseAsset -Tag $tag -Name $archiveName -Destination $zipDownload `
+                -AssetDownloader $AssetDownloader -Language $resolvedLanguage -RetryDelaySeconds $RetryDelaySeconds
 
-        $extractRoot = Join-Path $staging 'extracted'
-        Expand-CoworkerVerifiedArchive -ZipPath $protectedZip -Destination $extractRoot | Out-Null
-        $packageRoot = Join-Path $extractRoot (Get-CoworkerTopDirectoryName -Tag $selection.Tag)
-        $evidence = Get-CoworkerPackageEvidence -PackageRoot $packageRoot -Tag $selection.Tag
-        Assert-CoworkerDispatchGeneration -Generation $evidence.Generation
+            # One verification and one extraction. The staged ZIP stays in place for the manager run;
+            # the retained pair is a separate copy outside staging that is only digest-checked, never re-extracted.
+            $protectedZip = $zipDownload
+            $verified = Invoke-CoworkerVerifiedPackage -ZipPath $zipDownload -ChecksumPath $checksumDownload -ArchiveName $archiveName `
+                -Tag $tag -ExtractionRoot (Join-Path $staging 'extracted')
+            $releasesRoot = New-CoworkerProtectedReleasesRoot -ProgramDataRoot $ProgramDataRoot
+            $saved = Publish-CoworkerReleasePair -ReleasesRoot $releasesRoot -Tag $tag -ArchiveName $archiveName `
+                -ZipPath $zipDownload -ChecksumPath $checksumDownload -Language $resolvedLanguage
+            try {
+                Assert-CoworkerSavedPairMatches -ReleaseDirectory $saved.Directory -ArchiveName $archiveName `
+                    -ZipPath $zipDownload -ChecksumPath $checksumDownload -Tag $tag -Language $resolvedLanguage
+                $savedZipSha256 = (Get-FileHash -LiteralPath $saved.ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($savedZipSha256 -cne $verified.Sha256.ToLowerInvariant()) {
+                    throw (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedMismatch' -Arguments @($tag, $saved.Directory))
+                }
+            }
+            catch {
+                if ($saved.CreatedNew) { Remove-Item -LiteralPath $saved.Directory -Recurse -Force }
+                throw
+            }
+            Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedPackage' -Arguments @($saved.Directory))
+            $sourcePath = $saved.ZipPath
+        }
 
         $package = [pscustomobject]@{
-            Tag              = $selection.Tag
-            Sha256           = $sha256
-            SourcePath       = $selection.SourcePath
+            Tag              = $tag
+            Sha256           = $verified.Sha256
+            SourcePath       = $sourcePath
             ZipPath          = $protectedZip
             StagingDirectory = $staging
-            Root             = $packageRoot
-            BundleDir        = Join-Path $packageRoot 'coworker-deploy'
-            Generation       = $evidence.Generation
-            Inventory        = $evidence.Inventory
+            Root             = $verified.Root
+            BundleDir        = $verified.BundleDir
+            Generation       = $verified.Generation
+            Inventory        = $verified.Inventory
             Language         = $resolvedLanguage
         }
-        Write-Host "Verified: $($selection.Tag), SHA-256 $sha256, $($evidence.Inventory.Count) files, generation $($evidence.Generation)."
+        Write-Host "Verified: $tag, SHA-256 $($verified.Sha256), $($verified.Inventory.Count) files, generation $($verified.Generation)."
         Write-Host "Dispatching the verified $($script:ReleaseOnlyManagerName)."
         try {
             return Invoke-CoworkerVerifiedManager -Package $package
         }
         catch {
-            Write-Host "The verified manager failed: $($_.Exception.Message) The original ZIP at '$($selection.SourcePath)' is unchanged and remains the recovery package."
+            Write-Host "The verified manager failed: $($_.Exception.Message) The package at '$sourcePath' is unchanged and remains the recovery package."
             return 2
         }
     }
     finally {
-        Remove-CoworkerOwnedStagingDirectory -StagingDirectory $staging
+        Remove-CoworkerOwnedStagingDirectory -StagingDirectory $staging -ProgramDataRoot $ProgramDataRoot
     }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        $exitCode = Invoke-CoworkerDeploymentLauncher -PackagePath $PackagePath -ChecksumPath $ChecksumPath -Language $Language
+        $exitCode = Invoke-CoworkerDeploymentLauncher -PackagePath $PackagePath -ChecksumPath $ChecksumPath -ReleaseTag $ReleaseTag -Language $Language
         exit $exitCode
     }
     catch {

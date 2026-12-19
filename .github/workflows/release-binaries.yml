@@ -334,6 +334,35 @@ jobs:
           Write-Host $summary
           if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary }
 
+      # The launcher ships as its own release asset, outside the Windows ZIP. Copy
+      # the unchanged source file, then prove the copy is byte-identical and parses.
+      - name: Stage coworker launcher
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sourcePath = 'scripts/Start-CoworkerDeployment.ps1'
+          $launcherDir = 'dist/launcher'
+          $launcherPath = Join-Path $launcherDir 'Start-CoworkerDeployment.ps1'
+          New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
+          Copy-Item -LiteralPath $sourcePath -Destination $launcherPath
+
+          $sourceDigest = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $copyDigest = (Get-FileHash -LiteralPath $launcherPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($copyDigest -ne $sourceDigest) {
+              throw "Launcher copy SHA-256 mismatch: source $sourceDigest, copy $copyDigest."
+          }
+
+          $parseErrors = $null
+          $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $launcherPath).Path, [ref] $null, [ref] $parseErrors)
+          if (@($parseErrors).Count -gt 0) {
+              throw "Launcher does not parse as PowerShell: $($parseErrors[0].Message)"
+          }
+
+          $summary = "coworker launcher: $launcherPath, sha256=$copyDigest, outside the Windows ZIP"
+          Write-Host $summary
+          if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary }
+
       - name: Archive binary package
         shell: pwsh
         env:
@@ -367,6 +396,16 @@ jobs:
           path: dist/cpa-usage-keeper_${{ github.ref_name }}_windows_${{ matrix.asset_arch }}.zip
           if-no-files-found: error
 
+      # Named inside the cpa-usage-keeper-<tag>-* pattern that publish-release downloads,
+      # so the launcher is merged into dist/ and published beside the Windows ZIP.
+      - name: Upload coworker launcher artifact
+        if: ${{ matrix.asset_arch == 'amd64' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: cpa-usage-keeper-${{ github.ref_name }}-coworker-launcher
+          path: dist/launcher/Start-CoworkerDeployment.ps1
+          if-no-files-found: error
+
   publish-release:
     runs-on: ubuntu-24.04
     needs:
@@ -387,7 +426,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.tar.gz *.zip > checksums.txt
+          # The launcher is published beside the Windows ZIP, so a missing launcher fails the release.
+          if [ ! -f Start-CoworkerDeployment.ps1 ]; then
+            echo "::error::Start-CoworkerDeployment.ps1 is missing from the release artifacts" >&2
+            exit 1
+          fi
+          sha256sum *.tar.gz *.zip Start-CoworkerDeployment.ps1 > checksums.txt
 
       - name: Generate release version file
         id: version_file
@@ -408,6 +452,7 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/Start-CoworkerDeployment.ps1
             dist/checksums.txt
             ${{ steps.version_file.outputs.path }}
 
