@@ -10,9 +10,12 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 | --- | --- | --- |
 | `router.go` | Route registration, CoworkerProviders wiring, coworker veil middleware on admin/request-log groups | Adding routes or changing middleware order |
 | `coworker_auth.go` | Coworker login/logout, session issue, 60s revalidation middleware | Changing coworker authentication |
-| `coworker_usage.go` | Coworker overview/realtime/analysis/events endpoints with session-derived owner filter | Changing coworker usage reads |
+| `coworker_usage.go` | Session owner, status, key label and freshness | Changing coworker identity or sync status |
+| `coworker_usage_scope.go` | Owner-locked dashboard routes, event filters, sessions and cost coverage | Changing shared coworker usage reads |
+| `models_test.go` | Catalog and effective rate projection tests | Verifying read-only Models |
 | `coworker_quota.go` | Coworker personal quota and connected-accounts endpoints | Changing coworker quota reads |
-| `connected_accounts_sync.go` | Periodic connected-accounts snapshot refresh runner and cache | Changing accounts refresh cadence |
+| `connected_accounts_sync.go` | Independent inventory and quota snapshot refresh runner | Changing accounts refresh cadence |
+| `connected_inventory.go` | Inventory projection, quota join keys and configured tier shares | Changing connected-account inventory or routing shares |
 | `coworker_auth_test.go` | Coworker auth, session, revalidation tests | Verifying auth behavior |
 | `pricing.go` | Pricing read routes; coworker installs proxy writes to credit-manager | Changing pricing routes |
 | `auth.go` | Password login and session handlers | Changing admin login |

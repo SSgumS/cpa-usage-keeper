@@ -188,9 +188,9 @@ func TestCoworkerModeBootsWithMissingMainAndRecovers(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var overviewData []byte
 	for {
-		status, body, _ := resilienceJSONRequest(t, http.MethodGet, baseURL+"/api/v1/coworker/overview", cookie)
+		status, body, _ := resilienceJSONRequest(t, http.MethodGet, baseURL+"/api/v1/coworker/usage/status", cookie)
 		if status != http.StatusOK {
-			t.Fatalf("overview with missing Main: %d %s", status, body)
+			t.Fatalf("status with missing Main: %d %s", status, body)
 		}
 		overviewData = body
 		var decoded struct {
@@ -208,7 +208,7 @@ func TestCoworkerModeBootsWithMissingMainAndRecovers(t *testing.T) {
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("overview never reached awaiting_first_sync with an attempt: %s", overviewData)
+			t.Fatalf("status never reached awaiting_first_sync with an attempt: %s", overviewData)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -223,7 +223,7 @@ func TestCoworkerModeBootsWithMissingMainAndRecovers(t *testing.T) {
 
 	deadline = time.Now().Add(10 * time.Second)
 	for {
-		status, body, _ := resilienceJSONRequest(t, http.MethodGet, baseURL+"/api/v1/coworker/overview", cookie)
+		status, body, _ := resilienceJSONRequest(t, http.MethodGet, baseURL+"/api/v1/coworker/usage/status", cookie)
 		if status == http.StatusOK {
 			var decoded struct {
 				Sync    map[string]any `json:"sync"`

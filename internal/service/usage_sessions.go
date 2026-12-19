@@ -16,21 +16,21 @@ type UsageSessionsProvider interface {
 
 func (s *usageService) ListUsageSessions(ctx context.Context, filter servicedto.UsageSessionsFilter) (*servicedto.UsageSessionsPage, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.Time.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.Time)
 	if err != nil {
 		return nil, err
 	}
 	if filter.Time.StartTime == nil || filter.Time.EndTime == nil {
 		return nil, fmt.Errorf("session time bounds are required")
 	}
-	page, err := repository.ListUsageSessionsWithFilter(s.db.WithContext(ctx), repodto.UsageSessionQuery{StartTime: *filter.Time.StartTime, EndTime: *filter.Time.EndTime, EndExclusive: filter.Time.EndExclusive, APIGroupKey: apiGroupKey, UpperEventID: filter.UpperEventID, AfterTimestamp: filter.AfterTimestamp, AfterEventID: filter.AfterEventID})
+	page, err := repository.ListUsageSessionsWithFilter(s.db.WithContext(ctx), repodto.UsageSessionQuery{StartTime: *filter.Time.StartTime, EndTime: *filter.Time.EndTime, EndExclusive: filter.Time.EndExclusive, APIGroupKey: apiGroupKey, IncludeArchive: filter.Time.OwnerAPIGroupKey != nil, OwnerLocked: filter.Time.OwnerAPIGroupKey != nil, UpperEventID: filter.UpperEventID, AfterTimestamp: filter.AfterTimestamp, AfterEventID: filter.AfterEventID})
 	if err != nil {
 		return nil, err
 	}
 	result := &servicedto.UsageSessionsPage{Sessions: make([]servicedto.UsageSessionRecord, 0, len(page.Sessions)), TotalCount: page.TotalCount, UpperEventID: page.UpperEventID, HasMore: page.HasMore}
 	for _, row := range page.Sessions {
 		m := row.Metrics
-		record := servicedto.UsageSessionRecord{APIGroupKey: row.APIGroupKey, RootSessionID: row.RootSessionID, FirstActivity: row.FirstActivity, LatestActivity: row.LatestActivity, LatestEventID: row.LatestEventID, SubagentCount: row.SubagentCount, TotalCount: m.TotalCount, SuccessCount: m.TotalCount - m.FailedCount, FailedCount: m.FailedCount, InputTokens: m.InputTokens, OutputTokens: m.OutputTokens, ReasoningTokens: m.ReasoningTokens, CacheReadTokens: m.CacheReadTokens, CacheCreationTokens: m.CacheCreationTokens, TotalTokens: m.TotalTokens, KnownCostUSD: m.KnownCostUSD, UnpricedCount: m.UnpricedCount, Sources: make([]servicedto.UsageSessionSource, 0, len(row.Sources)), Models: make([]servicedto.UsageSessionModel, 0, len(row.Models)), HealthBuckets: make([]servicedto.UsageSessionHealthBucket, 0, len(row.HealthBuckets))}
+		record := servicedto.UsageSessionRecord{APIGroupKey: row.APIGroupKey, RootSessionID: row.RootSessionID, FirstActivity: row.FirstActivity, LatestActivity: row.LatestActivity, LatestEventID: row.LatestEventID, SubagentCount: row.SubagentCount, TotalCount: m.TotalCount, SuccessCount: m.TotalCount - m.FailedCount, FailedCount: m.FailedCount, InputTokens: m.InputTokens, OutputTokens: m.OutputTokens, ReasoningTokens: m.ReasoningTokens, CacheReadTokens: m.CacheReadTokens, CacheCreationTokens: m.CacheCreationTokens, TotalTokens: m.TotalTokens, KnownCostUSD: m.KnownCostUSD, UnpricedCount: m.UnpricedCount, ProvisionalCostCount: m.ProvisionalCostCount, PendingCostCount: m.PendingCostCount, Sources: make([]servicedto.UsageSessionSource, 0, len(row.Sources)), Models: make([]servicedto.UsageSessionModel, 0, len(row.Models)), HealthBuckets: make([]servicedto.UsageSessionHealthBucket, 0, len(row.HealthBuckets))}
 		for _, bucket := range row.HealthBuckets {
 			record.HealthBuckets = append(record.HealthBuckets, servicedto.UsageSessionHealthBucket{SuccessCount: bucket.SuccessCount, FailedCount: bucket.FailedCount})
 		}

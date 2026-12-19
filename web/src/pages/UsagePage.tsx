@@ -3,11 +3,15 @@ import { CredentialFirstRevealContext, useFirstRevealGate, useFirstRevealRegistr
 import { CredentialEditModal } from '@/components/usage/credentials/CredentialEditModal';
 import type { SubscriptionRenewal } from '@/components/usage/credentials/CredentialSubscriptionTimer';
 import { UsageComparisonCharts } from '@/components/usage/UsageComparisonCharts';
+import { SyncFreshnessBanner } from '@/features/coworker/shared';
+import { summarizeCostCoverage } from '@/components/usage/coworkerCostCoverage';
 import type { ModelSpeedRefreshSignal } from '@/components/usage/model-speed/modelSpeedAnimation';
 import { useState, useMemo, useCallback, useEffect, useRef, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiError, appPath, createUsageEventRequestLogDownloadURL, exportUsageEvents, fetchAnalysis, fetchAnalysisLatency, fetchAnalysisSubscriptionQuotas, fetchAuthSessions, fetchCpaApiKeyOptions, fetchCpaApiKeySettings, fetchStatus, fetchUpdateCheck, fetchUsageEventModelFilterOptions, fetchUsageEventRequestLog, fetchUsageEventSourceFilterOptions, fetchUsageIdentity, fetchVersion, isCostsBusy, isUsageRangeBoundsConflict, logout, revokeAuthSession, updateAuthSessionAlias, updateCpaApiKeyAlias, type UsageEventsExportFormat, type CpaApiKeyOptionsRequest } from '@/lib/api';
 import { useScopedAPIKeyOptions } from '@/components/usage/hooks/useScopedAPIKeyOptions';
+import { fetchCoworkerAnalysis, fetchCoworkerAnalysisLatency, fetchCoworkerCostCoverage, fetchCoworkerUsageEventModelFilterOptions, fetchCoworkerUsageEventSourceFilterOptions, type CoworkerCostCoverageResponse, type CoworkerStatusResponse } from '@/lib/coworkerUsageApi';
+import type { UsageTransport } from '@/stores/useUsageStatsStore';
 import { useRequestEventsFeed } from '@/components/usage/useRequestEventsFeed';
 import { useRequestSessions } from '@/components/usage/useRequestSessions';
 import { RequestSessionsCard } from '@/components/usage/RequestSessionsCard';
@@ -105,7 +109,22 @@ const REQUEST_EVENTS_CUSTOM_DAY_RANGE_MAX_DAYS = 90;
 // v9 将强关联字段折叠为组合列，并加入 Executor；旧版本直接重置列设置以避免错误折叠。
 const REQUEST_EVENTS_PREFERENCES_VERSION = 9;
 const ALL_REQUEST_EVENTS_FILTER = '__all__';
+// Coworker tabs are the Admin usage views the coworker can read. Models is read-only and handled separately.
+export type CoworkerUsageTab = 'overview' | 'realtime' | 'analysis' | 'events' | 'models';
+export interface CoworkerUsageMode {
+  activeTab: CoworkerUsageTab;
+  refreshNonce: number;
+  status: CoworkerStatusResponse | null;
+}
+const COWORKER_POLLED_TABS: ReadonlyArray<UsageTab> = ['overview', 'realtime', 'analysis', 'events'];
+// Coworker state never reads or writes Admin storage, so a shared browser cannot leak one role's filters into the other.
+const loadCoworkerTimeRange = (): LoadedUsageRangeState => ({
+  state: { range: DEFAULT_TIME_RANGE } as StoredUsageRangeState,
+  pendingLegacyCustomRange: null,
+});
 const OVERVIEW_AUTO_REFRESH_INTERVAL_MS = 10_000;
+// The server does not cache the models catalog or its rates, so the coworker models tab polls far less often than the overview.
+const COWORKER_MODELS_POLL_MS = 3 * 60_000;
 const CPA_MANAGEMENT_PAGE = 'management.html';
 const ABSOLUTE_HTTP_URL_PATTERN = /^https?:\/\//i;
 const EXPLICIT_URL_SCHEME_PATTERN = /^[a-z][a-z\d+.-]*:/i;
@@ -609,6 +628,19 @@ export const persistMigratedUsageRangeState = (
   return true;
 };
 
+// The legacy custom-range key belongs to Admin preferences; coworker sessions must never remove it.
+export const clearLegacyUsageRangeKey = (
+  storage: Pick<UsageRangeMigrationStorage, 'removeItem'> | undefined,
+  coworker: boolean,
+): void => {
+  if (coworker || !storage) return;
+  try {
+    storage.removeItem(LEGACY_CUSTOM_RANGE_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+};
+
 const loadTimeRange = (): LoadedUsageRangeState => loadUsageRangeState(
   typeof localStorage === 'undefined' ? undefined : localStorage,
 );
@@ -702,16 +734,17 @@ export const triggerBrowserURLDownload = (url: string) => {
   link.remove();
 };
 
-export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRequired?: () => void; rankingEnabled?: boolean }) {
+export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: { onAuthRequired?: () => void; rankingEnabled?: boolean; coworker?: CoworkerUsageMode }) {
   const { t, i18n } = useTranslation();
+  const transport: UsageTransport = coworker ? 'coworker' : 'admin';
   const isMobile = useMediaQuery('(max-width: 768px)');
   const isEmbeddedInCPAMC = isCPAMCEmbed();
   const theme = useThemeStore((state) => state.theme);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);
   const isDark = resolvedTheme === 'dark';
-  const [selectedTab, setActiveTab] = useState<UsageTab>(loadUsageTab);
-  const activeTab = selectedTab === 'ranking' && !rankingEnabled ? 'overview' : selectedTab;
+  const [selectedTab, setActiveTab] = useState<UsageTab>(coworker ? 'overview' : loadUsageTab);
+  const activeTab: UsageTab = coworker ? coworker.activeTab : selectedTab === 'ranking' && !rankingEnabled ? 'overview' : selectedTab;
   const rankingRef = useRef<RankingHandle>(null);
   useEffect(() => {
     if (selectedTab === 'ranking' && !rankingEnabled) {
@@ -719,16 +752,21 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       setActiveTab('overview');
     }
   }, [selectedTab, rankingEnabled]);
-  const modelCatalog = useModelCatalogData({ enabled: activeTab === 'models', onAuthRequired });
-  const modelPricing = useModelPricingData({ enabled: activeTab === 'models', onAuthRequired });
+  const modelCatalog = useModelCatalogData({
+    enabled: activeTab === 'models',
+    onAuthRequired,
+    transport,
+    pollIntervalMs: coworker ? COWORKER_MODELS_POLL_MS : undefined,
+  });
+  const modelPricing = useModelPricingData({ enabled: activeTab === 'models' && !coworker, onAuthRequired });
   const pricingSettingsRef = useRef<PricingSettingsHandle | null>(null);
   const modelCatalogRef = useRef<ModelCatalogHandle | null>(null);
-  const [loadedTimeRange] = useState(loadTimeRange);
+  const [loadedTimeRange] = useState(coworker ? loadCoworkerTimeRange : loadTimeRange);
   const pendingLegacyCustomRangeRef = useRef(loadedTimeRange.pendingLegacyCustomRange);
   const [timeRangeState, setTimeRangeState] = useState<StoredUsageRangeState>(loadedTimeRange.state);
   const { range: timeRange, customRange } = timeRangeState;
-  const [realtimeWindow, setRealtimeWindow] = useState<OverviewRealtimeWindow>(loadRealtimeWindow);
-  const [selectedApiKeyId, setSelectedApiKeyId] = useState(loadSelectedApiKeyId);
+  const [realtimeWindow, setRealtimeWindow] = useState<OverviewRealtimeWindow>(coworker ? DEFAULT_REALTIME_WINDOW : loadRealtimeWindow);
+  const [selectedApiKeyId, setSelectedApiKeyId] = useState(coworker ? '' : loadSelectedApiKeyId);
   const [apiKeyOptions, setApiKeyOptions] = useState<CpaApiKeyOption[]>([]);
   const discoveredApiKeys = useRef(new Map<string, CpaApiKeyOption>());
   const rememberScopedApiKeys = useCallback((options: CpaApiKeyOption[]) => {
@@ -743,17 +781,21 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     apiKeyOptionsLoaded,
     apiKeyOptionsResolved,
   );
-  const apiKeyFilterReady = apiKeyFilterRequestState.ready;
-  const requestApiKeyId = apiKeyFilterRequestState.apiKeyId;
+  // Coworker reads are always scoped to the session owner; no key picker exists, so the filter is always ready and empty.
+  const apiKeyFilterReady = coworker ? true : apiKeyFilterRequestState.ready;
+  const requestApiKeyId = coworker ? '' : apiKeyFilterRequestState.apiKeyId;
   const [status, setStatus] = useState<StatusResponse | null>(null);
+  const statusTimeZone = coworker ? coworker.status?.timezone : status?.timezone;
+  const [coworkerCostCoverage, setCoworkerCostCoverage] = useState<{ key: string; data: CoworkerCostCoverageResponse } | null>(null);
+  const coworkerCostCoverageSequenceRef = useRef(0);
   const [versionInfo, setVersionInfo] = useState<VersionResponse | null>(null);
   const apiKeyOptionsRequestControllerRef = useRef<AbortController | null>(null);
   const credentialSectionVisibility = getCredentialSectionVisibility(activeTab);
   const [rangeBoundsNowMs, setRangeBoundsNowMs] = useState(() => Date.now());
   const activeCustomRange = useMemo(() => getUsageCustomRangeForTab(activeTab, customRange, {
     nowMs: Math.max(rangeBoundsNowMs, Date.now()),
-    timeZone: status?.timezone ?? timeRangeState.timeZone,
-  }), [activeTab, customRange, rangeBoundsNowMs, status?.timezone, timeRangeState.timeZone]);
+    timeZone: statusTimeZone ?? timeRangeState.timeZone,
+  }), [activeTab, customRange, rangeBoundsNowMs, statusTimeZone, timeRangeState.timeZone]);
   const usageRangeQuery = useMemo(() => buildUsageRangeQuery({
     range: timeRange,
     customUnit: activeCustomRange?.unit,
@@ -765,7 +807,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     manualWindow: manualActivityWindow,
     setWindow: setActivityWindow,
   } = useRecentActivityWindow(usageRangeQuery);
-  const rangeRecoveryTimeZone = resolveUsageRangeRecoveryTimeZone(timeRangeState, status?.timezone);
+  const rangeRecoveryTimeZone = resolveUsageRangeRecoveryTimeZone(timeRangeState, statusTimeZone);
   const recoverRangeBoundsConflict = useCallback((error: unknown) => {
     if (!isUsageRangeBoundsConflict(error)) return false;
     const timeZone = rangeRecoveryTimeZone?.trim();
@@ -790,12 +832,13 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     return true;
   }, [activeCustomRange?.end, activeCustomRange?.start, activeCustomRange?.unit, activeTab, rangeRecoveryTimeZone, timeRangeState]);
   const apiKeyOptionsRequest = useMemo<CpaApiKeyOptionsRequest | null>(() => {
+    if (coworker) return null;
     if (activeTab === 'realtime') return { scope: 'realtime', window: realtimeWindow };
     if (!usageRangeQuery.valid) return null;
     if (activeTab === 'events') return { scope: 'request-events', range: usageRangeQuery };
     if (activeTab === 'overview' || activeTab === 'analysis') return { scope: activeTab, range: usageRangeQuery };
     return null;
-  }, [activeTab, realtimeWindow, usageRangeQuery]);
+  }, [activeTab, coworker, realtimeWindow, usageRangeQuery]);
   const scopedApiKeys = useScopedAPIKeyOptions(apiKeyOptionsRequest, rememberScopedApiKeys, onAuthRequired, recoverRangeBoundsConflict);
   const { refresh: refreshScopedApiKeys, invalidate: invalidateScopedApiKeys } = scopedApiKeys;
 
@@ -813,6 +856,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     customEnd: customRange?.end,
     enabled: activeTab === 'overview' && apiKeyFilterReady,
     apiKeyId: requestApiKeyId,
+    transport,
     onRangeBoundsConflict: recoverRangeBoundsConflict,
   });
   const {
@@ -825,6 +869,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     onRangeBoundsConflict: recoverRangeBoundsConflict,
     enabled: activeTab === 'overview' && usageRangeQuery.valid && apiKeyFilterReady,
     apiKeyId: requestApiKeyId,
+    transport,
     range: timeRange,
     customUnit: activeCustomRange?.unit,
     customStart: activeCustomRange?.start,
@@ -838,7 +883,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     requestIdentity: activityRequestIdentity,
     loadActivity,
   } = useUsageActivityData({
-    viewer: 'admin',
+    viewer: coworker ? 'coworker' : 'admin',
     request: activityRangeRequest,
     apiKeyId: requestApiKeyId,
     enabled: activeTab === 'overview' && usageRangeQuery.valid && apiKeyFilterReady,
@@ -846,21 +891,17 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
   });
   const activityWindow = manualActivityWindow ?? activity?.window ?? null;
   const activityWindowIsCurrent = manualActivityWindow !== null || activityMatchesRequest;
-  const rangeTimeZone = status?.timezone ?? usage?.timezone ?? timeRangeState.timeZone;
-  const credentialTimeZone = resolveCredentialTimeZone(status?.timezone, usage?.timezone);
+  const rangeTimeZone = statusTimeZone ?? usage?.timezone ?? timeRangeState.timeZone;
+  const credentialTimeZone = resolveCredentialTimeZone(statusTimeZone, usage?.timezone);
   const handleTimeRangeChange = useCallback((range: UsageTimeRange, nextCustomRange?: UsageCustomRange) => {
     pendingLegacyCustomRangeRef.current = null;
-    try {
-      localStorage.removeItem(LEGACY_CUSTOM_RANGE_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors.
-    }
+    clearLegacyUsageRangeKey(typeof localStorage === 'undefined' ? undefined : localStorage, Boolean(coworker));
     if (range === 'custom' && nextCustomRange) {
       setTimeRangeState({ range, customRange: nextCustomRange, timeZone: rangeTimeZone });
       return;
     }
     setTimeRangeState((current) => ({ ...current, range }));
-  }, [rangeTimeZone]);
+  }, [coworker, rangeTimeZone]);
   const {
     realtime: currentRealtime,
     loading: realtimeLoading,
@@ -870,6 +911,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     onAuthRequired,
     enabled: activeTab === 'realtime' && apiKeyFilterReady,
     apiKeyId: requestApiKeyId,
+    transport,
     realtimeWindow,
   });
   const [apiKeySettings, setApiKeySettings] = useState<CpaApiKeySettingsResponse | null>(null);
@@ -897,11 +939,12 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     request: usageRangeQuery,
     apiKeyId: requestApiKeyId,
     importVersion: eventsImportVersion,
+    transport,
     onAuthRequired,
     onRangeBoundsConflict: recoverRangeBoundsConflict,
   });
   const refreshSessions = sessionsFeed.refresh;
-  const [initialRequestEventsPreferences] = useState(loadRequestEventsPreferences);
+  const [initialRequestEventsPreferences] = useState(coworker ? buildDefaultRequestEventsPreferences : loadRequestEventsPreferences);
   const [eventsModelOptions, setEventsModelOptions] = useState<string[]>([]);
   const [eventsSourceOptions, setEventsSourceOptions] = useState<UsageSourceFilterOption[]>([]);
   const [eventsModelFilter, setEventsModelFilter] = useState(initialRequestEventsPreferences.filters.model);
@@ -910,6 +953,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
   const eventsFeed = useRequestEventsFeed({
     enabled: activeTab === 'events' && eventsView === 'details' && usageRangeQuery.valid && apiKeyFilterReady,
     request: usageRangeQuery,
+    transport,
     options: {
       pageSize: REQUEST_EVENTS_DEFAULT_PAGE_SIZE,
       cursorMode: true,
@@ -1231,8 +1275,8 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     if (!sameLatencyScope) setAnalysisLatencyData(null);
 
     await loadAnalysisSections({
-      loadCore: () => fetchAnalysis(usageRangeQuery, controller.signal, requestApiKeyId),
-      loadLatency: () => fetchAnalysisLatency(usageRangeQuery, controller.signal, requestApiKeyId),
+      loadCore: () => (transport === 'coworker' ? fetchCoworkerAnalysis(usageRangeQuery, controller.signal) : fetchAnalysis(usageRangeQuery, controller.signal, requestApiKeyId)),
+      loadLatency: () => (transport === 'coworker' ? fetchCoworkerAnalysisLatency(usageRangeQuery, controller.signal) : fetchAnalysisLatency(usageRangeQuery, controller.signal, requestApiKeyId)),
       onCoreLoaded: (response) => {
         if (analysisRequestControllerRef.current !== controller) return;
         analysisLoadedScopeRef.current = scope;
@@ -1278,10 +1322,12 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     if (analysisRequestControllerRef.current === controller) {
       analysisRequestControllerRef.current = null;
     }
-  }, [apiKeyFilterReady, onAuthRequired, recoverRangeBoundsConflict, requestApiKeyId, usageRangeQuery, markChartLoaded, markLatencyLoaded]);
+  }, [apiKeyFilterReady, onAuthRequired, recoverRangeBoundsConflict, requestApiKeyId, transport, usageRangeQuery, markChartLoaded, markLatencyLoaded]);
 
   // 订阅限额等效价值按各自周周期独立统计，不随时间范围或 API Key 筛选重拉，也不塞入 loadAnalysisSections。
   const loadSubscriptionQuotas = useCallback(async () => {
+    // Global subscription quotas are an Admin-only breakdown; coworker analysis never requests them.
+    if (transport === 'coworker') return;
     subscriptionQuotasRequestControllerRef.current?.abort();
     const controller = new AbortController();
     subscriptionQuotasRequestControllerRef.current = controller;
@@ -1310,18 +1356,18 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
         setSubscriptionQuotasLoading(false);
       }
     }
-  }, [onAuthRequired]);
+  }, [onAuthRequired, transport]);
 
   useEffect(() => {
     try {
-      if (typeof localStorage === 'undefined' || pendingLegacyCustomRangeRef.current) {
+      if (coworker || typeof localStorage === 'undefined' || pendingLegacyCustomRangeRef.current) {
         return;
       }
       localStorage.setItem(TIME_RANGE_STORAGE_KEY, serializeUsageRangeState(timeRangeState));
     } catch {
       // Ignore storage errors.
     }
-  }, [timeRangeState]);
+  }, [coworker, timeRangeState]);
 
   useEffect(() => {
     const pendingLegacyCustomRange = pendingLegacyCustomRangeRef.current;
@@ -1337,42 +1383,43 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       pendingLegacyCustomRangeRef.current = null;
     }
     setTimeRangeState(migratedState);
-  }, [rangeTimeZone]);
+  }, [coworker, rangeTimeZone]);
 
   useEffect(() => {
     try {
       if (typeof localStorage === 'undefined') {
         return;
       }
-      localStorage.setItem(OVERVIEW_REALTIME_WINDOW_STORAGE_KEY, realtimeWindow);
+      if (!coworker) localStorage.setItem(OVERVIEW_REALTIME_WINDOW_STORAGE_KEY, realtimeWindow);
     } catch {
       // Ignore storage errors.
     }
-  }, [realtimeWindow]);
+  }, [coworker, realtimeWindow]);
 
   useEffect(() => {
     try {
       if (typeof localStorage === 'undefined') {
         return;
       }
-      localStorage.setItem(USAGE_TAB_STORAGE_KEY, activeTab);
+      if (!coworker) localStorage.setItem(USAGE_TAB_STORAGE_KEY, activeTab);
     } catch {
       // Ignore storage errors.
     }
-  }, [activeTab]);
+  }, [activeTab, coworker]);
 
   useEffect(() => {
     try {
       if (typeof localStorage === 'undefined') {
         return;
       }
-      localStorage.setItem(API_KEY_FILTER_STORAGE_KEY, selectedApiKeyId);
+      if (!coworker) localStorage.setItem(API_KEY_FILTER_STORAGE_KEY, selectedApiKeyId);
     } catch {
       // Ignore storage errors.
     }
-  }, [selectedApiKeyId]);
+  }, [coworker, selectedApiKeyId]);
 
   useEffect(() => {
+    if (coworker) return;
     saveRequestEventsPreferences({
       version: REQUEST_EVENTS_PREFERENCES_VERSION,
       filters: {
@@ -1383,7 +1430,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       visibleColumnIds: eventsVisibleColumnIds,
       columnOrder: eventsColumnOrder,
     });
-  }, [eventsColumnOrder, eventsModelFilter, eventsResultFilter, eventsSourceFilter, eventsVisibleColumnIds]);
+  }, [coworker, eventsColumnOrder, eventsModelFilter, eventsResultFilter, eventsSourceFilter, eventsVisibleColumnIds]);
 
   useEffect(() => {
     // Credentials 列表、quota cache 和 task polling 都跟页面可见性绑定，隐藏页不保持刷新或轮询。
@@ -1400,6 +1447,10 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
 
   useEffect(() => {
     const requestController = new AbortController();
+    // Coworker status arrives from the shell; the Admin status endpoint is never read for a coworker.
+    if (coworker) return () => {
+      requestController.abort();
+    };
     void fetchStatus(requestController.signal)
       .then((nextStatus) => {
         if (requestController.signal.aborted) return;
@@ -1415,10 +1466,11 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     return () => {
       requestController.abort();
     };
-  }, [onAuthRequired]);
+  }, [coworker, onAuthRequired]);
 
   useEffect(() => {
     const requestController = new AbortController();
+    if (coworker) return undefined;
     void loadUsagePageVersionInfo({
       loadVersion: fetchVersion,
       signal: requestController.signal,
@@ -1428,15 +1480,16 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     return () => {
       requestController.abort();
     };
-  }, [onAuthRequired]);
+  }, [coworker, onAuthRequired]);
 
   useEffect(() => {
+    if (coworker) return undefined;
     void loadApiKeyOptions();
     return () => {
       apiKeyOptionsRequestControllerRef.current?.abort();
       apiKeyOptionsRequestControllerRef.current = null;
     };
-  }, [loadApiKeyOptions]);
+  }, [coworker, loadApiKeyOptions]);
 
   useEffect(() => {
     if (shouldResetSelectedApiKeyFilter(selectedApiKeyId, apiKeyOptions, apiKeyOptionsLoaded)) {
@@ -1465,8 +1518,8 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
 
     try {
       const [modelResponse, sourceResponse] = await Promise.all([
-        fetchUsageEventModelFilterOptions(controller.signal),
-        fetchUsageEventSourceFilterOptions(controller.signal),
+        transport === 'coworker' ? fetchCoworkerUsageEventModelFilterOptions(controller.signal) : fetchUsageEventModelFilterOptions(controller.signal),
+        transport === 'coworker' ? fetchCoworkerUsageEventSourceFilterOptions(controller.signal) : fetchUsageEventSourceFilterOptions(controller.signal),
       ]);
       if (eventsFilterOptionsRequestControllerRef.current !== controller) {
         return;
@@ -1491,7 +1544,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
         eventsFilterOptionsRequestControllerRef.current = null;
       }
     }
-  }, [onAuthRequired]);
+  }, [onAuthRequired, transport]);
 
   const loadEvents = eventsFeed.refresh;
   const loadMoreEvents = eventsFeed.loadMore;
@@ -1695,6 +1748,27 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     });
   }, [onAuthRequired, requestLogAccessEnabled, showTopNotice, t]);
 
+  // Range-matched coverage for the overview. Each request is sequenced and keyed by its range, so a late response never shows under a newer range.
+  const coworkerCostCoverageKey = JSON.stringify(usageRangeQuery);
+  const loadCoworkerCostCoverage = useCallback(async () => {
+    if (transport !== 'coworker' || !usageRangeQuery.valid) return;
+    const sequence = ++coworkerCostCoverageSequenceRef.current;
+    const key = JSON.stringify(usageRangeQuery);
+    try {
+      const data = await fetchCoworkerCostCoverage(usageRangeQuery);
+      if (sequence === coworkerCostCoverageSequenceRef.current) setCoworkerCostCoverage({ key, data });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) onAuthRequired?.();
+    }
+  }, [onAuthRequired, transport, usageRangeQuery]);
+  useEffect(() => {
+    if (coworker && activeTab === 'overview') void loadCoworkerCostCoverage();
+  }, [activeTab, coworker, loadCoworkerCostCoverage]);
+  const coworkerCostCoverageSummary = useMemo(() => {
+    if (!coworker || coworkerCostCoverage?.key !== coworkerCostCoverageKey) return null;
+    return summarizeCostCoverage(coworkerCostCoverage.data);
+  }, [coworker, coworkerCostCoverage, coworkerCostCoverageKey]);
+
   const refreshActiveTabData = useCallback(async () => {
     if (!apiKeyFilterReady && shouldShowApiKeyFilter(activeTab)) return;
     if (activeTab === 'realtime') {
@@ -1724,8 +1798,8 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       await Promise.all([loadAuthSessions(), loadApiKeySettings()]);
       return;
     }
-    await Promise.all([loadUsage(markOverviewLoaded), loadActivity(), loadComparisons({ onLoaded: markComparisonsLoaded })]);
-  }, [activeTab, apiKeyFilterReady, eventsView, refreshSessions, credentialSectionVisibility.enabled, loadActivity, loadAnalysis, loadApiKeySettings, loadAuthSessions, loadComparisons, loadEventFilterOptions, loadEvents, loadRealtime, loadSubscriptionQuotas, loadUsage, refreshCredentialDetail, refreshCredentials, markOverviewLoaded, markComparisonsLoaded]);
+    await Promise.all([loadUsage(markOverviewLoaded), loadActivity(), loadComparisons({ onLoaded: markComparisonsLoaded }), loadCoworkerCostCoverage()]);
+  }, [activeTab, apiKeyFilterReady, eventsView, refreshSessions, credentialSectionVisibility.enabled, loadActivity, loadAnalysis, loadApiKeySettings, loadAuthSessions, loadComparisons, loadEventFilterOptions, loadEvents, loadRealtime, loadSubscriptionQuotas, loadUsage, refreshCredentialDetail, refreshCredentials, loadCoworkerCostCoverage, markOverviewLoaded, markComparisonsLoaded]);
 
   const refreshActiveTab = useCallback(async () => {
     if (activeTab === 'ranking') {
@@ -1733,11 +1807,19 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       return;
     }
     if (!apiKeyFilterReady && shouldShowApiKeyFilter(activeTab)) return;
+    if (coworker) {
+      await refreshActiveTabData();
+      return;
+    }
     await Promise.all([refreshActiveTabData(), refreshScopedApiKeys()]);
-  }, [activeTab, apiKeyFilterReady, refreshActiveTabData, refreshScopedApiKeys]);
+  }, [activeTab, apiKeyFilterReady, coworker, refreshActiveTabData, refreshScopedApiKeys]);
 
   const refreshAutoRefreshTab = useCallback(async () => {
     invalidateScopedApiKeys();
+    if (coworker) {
+      await refreshActiveTabData();
+      return;
+    }
     if (!apiKeyFilterReady && shouldShowApiKeyFilter(activeTab)) return;
     if (activeTab === 'realtime') {
       await loadRealtime();
@@ -1748,7 +1830,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       return;
     }
     await Promise.all([loadUsage(), loadActivity({ skipIfInFlight: true }), loadComparisons({ skipIfInFlight: true })]);
-  }, [activeTab, apiKeyFilterReady, credentialSectionVisibility.enabled, loadActivity, loadComparisons, loadRealtime, loadUsage, refreshCredentials, invalidateScopedApiKeys]);
+  }, [activeTab, apiKeyFilterReady, coworker, credentialSectionVisibility.enabled, loadActivity, loadComparisons, loadRealtime, loadUsage, refreshActiveTabData, refreshCredentials, invalidateScopedApiKeys]);
 
   const handleAutoRefreshError = useCallback((error: unknown) => {
     if (recoverRangeBoundsConflict(error)) return;
@@ -1759,7 +1841,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     setStatusError(error instanceof Error ? error.message : 'REFRESH_FAILED');
   }, [onAuthRequired, recoverRangeBoundsConflict]);
 
-  const autoRefreshEnabled = shouldAutoRefreshUsageTab({ activeTab });
+  const autoRefreshEnabled = coworker ? COWORKER_POLLED_TABS.includes(activeTab) : shouldAutoRefreshUsageTab({ activeTab });
 
   const handleManualRefresh = useCallback(async () => {
     setManualRefreshLoading(true);
@@ -1776,6 +1858,14 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
       setManualRefreshLoading(false);
     }
   }, [onAuthRequired, recoverRangeBoundsConflict, refreshActiveTab]);
+  // A coworker manual refresh request re-reads the active view once; polling covers the rest.
+  const lastCoworkerRefreshNonceRef = useRef(coworker?.refreshNonce ?? 0);
+  useEffect(() => {
+    const nonce = coworker?.refreshNonce ?? 0;
+    if (nonce === lastCoworkerRefreshNonceRef.current) return;
+    lastCoworkerRefreshNonceRef.current = nonce;
+    void handleManualRefresh().catch(() => {});
+  }, [coworker?.refreshNonce, handleManualRefresh]);
 
   const handleRequestLogout = useCallback(() => {
     setLogoutConfirmOpen(true);
@@ -2104,15 +2194,13 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
     />
   );
 
-  return (
+  const pageChildren = (
     <>
-    <PageShell
-      page="usage"
-      mode={isEmbeddedInCPAMC ? 'embedded' : 'standalone'}
-      header={pageHeader}
-      loading={overviewDisplayLoading && activeTab === 'overview'}
-      containerClassName={`${styles.usageContainer} ${!isEmbeddedInCPAMC ? styles.usageContainerStandalone : ''}`.trim()}
-    >
+    {coworker && <SyncFreshnessBanner sync={coworker.status?.sync} />}
+    {coworker && activeTab === 'overview' && coworkerCostCoverage?.key === coworkerCostCoverageKey && (() => {
+      const summary = summarizeCostCoverage(coworkerCostCoverage.data);
+      return <p role="status">{t('usage_stats.coworker_cost_coverage', { priced: summary.priced, requests: summary.requests, unknown: summary.unknownOnly, pending: summary.pending, provisional: summary.provisional })}</p>;
+    })()}
 
             {topNotice && (
               <div
@@ -2137,7 +2225,11 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
               </div>
             )}
 
-            {isEmbeddedInCPAMC ? <div className={styles.toolbarRow}>
+            {coworker ? (
+              <div className={styles.toolbarActionsRight}>
+                {showRangeControls && <TimeRangeControl value={timeRange} customRange={activeCustomRange} timeZone={rangeTimeZone} maxCustomDayRangeDays={activeTab === 'events' ? REQUEST_EVENTS_CUSTOM_DAY_RANGE_MAX_DAYS : undefined} onChange={handleTimeRangeChange} ariaLabel={t('usage_stats.range_filter')} labelInsideTrigger />}
+              </div>
+            ) : isEmbeddedInCPAMC ? <div className={styles.toolbarRow}>
               <div
                 className={`${styles.tabBar} ${!isEmbeddedInCPAMC ? styles.tabBarConnected : ''}`.trim()}
                 role="tablist"
@@ -2261,6 +2353,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                   <StatCards
                   usage={usage}
                   loading={overviewDisplayLoading}
+                  costCoverage={coworker ? coworkerCostCoverageSummary : undefined}
                   dailyAverageUsage={dailyAverageCardUsage}
                   reserveDailyAverage={reserveDailyAverageCard}
                   enterReady={overviewEnterReady}
@@ -2287,7 +2380,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                   onWindowChange={setActivityWindow}
                 />
                 <ChartLifecycleProvider queryKey={JSON.stringify([usageRangeQuery, requestApiKeyId])} source={overviewComparisons} refreshSignal={comparisonChartRefresh}>
-                  <UsageComparisonCharts isDark={resolvedTheme === 'dark'} isMobile={isMobile} comparisons={overviewComparisons ?? undefined} loading={comparisonsLoading} enterReady={overviewEnterReady} />
+                  <UsageComparisonCharts keyViewer={Boolean(coworker)} isDark={resolvedTheme === 'dark'} isMobile={isMobile} comparisons={overviewComparisons ?? undefined} loading={comparisonsLoading} enterReady={overviewEnterReady} />
                 </ChartLifecycleProvider>
               </>
             )}
@@ -2295,7 +2388,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
             {activeTab === 'realtime' && (
               <OverviewRealtimePanel
                 realtime={visibleRealtime ?? undefined}
-                modelSpeedPreferenceScope={isEmbeddedInCPAMC ? 'admin:embed' : 'admin'}
+                modelSpeedPreferenceScope={coworker ? null : isEmbeddedInCPAMC ? 'admin:embed' : 'admin'}
                 modelSpeedQueryKey={JSON.stringify([realtimeWindow, requestApiKeyId])}
                 chartRefreshSignal={realtimeChartRefresh}
                 firstReveal={realtimeFirstReveal}
@@ -2305,7 +2398,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                 onWindowChange={setRealtimeWindow}
                 isDark={isDark}
                 isMobile={isMobile}
-                timezone={visibleRealtime?.timezone ?? status?.timezone}
+                timezone={visibleRealtime?.timezone ?? statusTimeZone}
               />
             )}
 
@@ -2314,7 +2407,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                 {analysisError && <div className={styles.errorBox}>{analysisError === 'COSTS_BUSY' ? t('usage_stats.costs_busy') : analysisError}</div>}
                 <AnalysisPanel
                   analysis={visibleAnalysis}
-                  modelSpeedPreferenceScope={isEmbeddedInCPAMC ? 'admin:embed' : 'admin'}
+                  modelSpeedPreferenceScope={coworker ? null : isEmbeddedInCPAMC ? 'admin:embed' : 'admin'}
                   modelSpeedQueryKey={analysisQueryKey}
                   modelSpeedRefreshSignal={analysisModelSpeedRefresh}
                   chartRefreshSignal={chartRefresh}
@@ -2323,10 +2416,9 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                   latencyDiagnostics={loadedLatencyScopeRef.current === JSON.stringify([usageRangeQuery, requestApiKeyId]) ? analysisLatencyData : null}
                   latencyLoading={analysisLatencyLoading}
                   latencyError={analysisLatencyError}
-                  subscriptionQuotas={subscriptionQuotasData}
-                  subscriptionQuotasLoading={subscriptionQuotasLoading}
-                  subscriptionQuotasError={
-                    subscriptionQuotasError === 'COSTS_BUSY'
+                  subscriptionQuotas={coworker ? undefined : subscriptionQuotasData}
+                  subscriptionQuotasLoading={coworker ? undefined : subscriptionQuotasLoading}
+                  subscriptionQuotasError={coworker ? undefined : subscriptionQuotasError === 'COSTS_BUSY'
                       ? t('usage_stats.costs_busy')
                       : subscriptionQuotasError === 'SUBSCRIPTION_QUOTAS_LOAD_FAILED'
                         ? t('usage_stats.analysis_subscription_quota_load_failed')
@@ -2358,7 +2450,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                 </div>
                 {/* 保留会话表格 DOM 的阅读位置；隐藏视图的请求由对应 Hook 的 enabled 暂停。 */}
                 <div hidden={eventsView !== 'sessions'}>
-                  <RequestSessionsCard active={eventsView === 'sessions'} sessions={sessionsFeed.sessions} totalCount={sessionsFeed.totalCount}
+                  <RequestSessionsCard active={eventsView === 'sessions'} coworker={Boolean(coworker)} sessions={sessionsFeed.sessions} totalCount={sessionsFeed.totalCount}
                     loading={sessionsFeed.loading || (usageRangeQuery.valid && !apiKeyFilterReady)} loadingMore={sessionsFeed.loadingMore} hasMore={sessionsFeed.hasMore}
                     error={sessionsFeed.error} loadMoreError={sessionsFeed.loadMoreError}
                     onLoadMore={() => void sessionsFeed.loadMore()} onRetry={() => void refreshSessions()} onCopyNotice={showTopNotice} />
@@ -2389,8 +2481,9 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                   onModelFilterChange={handleEventsModelFilterChange}
                   onSourceFilterChange={handleEventsSourceFilterChange}
                   onResultFilterChange={handleEventsResultFilterChange}
-                  onImportOpen={coworkerInstall ? undefined : handleEventsImportOpen}
-                  onExport={handleEventsExport}
+                  onImportOpen={coworker || coworkerInstall ? undefined : handleEventsImportOpen}
+                  onExport={coworker ? undefined : handleEventsExport}
+                  hideBulkExport={Boolean(coworker)}
                   importExportDisabled={import.meta.env.MODE === 'demo'}
                   onLoadMore={loadMoreEvents}
                   onVisibleColumnIdsChange={setEventsVisibleColumnIds}
@@ -2493,12 +2586,12 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
               </>
             )}
 
-            {activeTab === 'ranking' && <RankingSection ref={rankingRef} timezone={status?.timezone} joinDisabled={import.meta.env.MODE === 'demo'} onAuthRequired={onAuthRequired} />}
+            {activeTab === 'ranking' && <RankingSection ref={rankingRef} timezone={statusTimeZone} joinDisabled={import.meta.env.MODE === 'demo'} onAuthRequired={onAuthRequired} />}
             {activeTab === 'models' && (
               <div className={styles.settingsSections}>
-                <ModelCatalog ref={modelCatalogRef} catalog={modelCatalog} />
-                <PricingSettings ref={pricingSettingsRef} pricing={modelPricing} timezone={status?.timezone} onAuthRequired={onAuthRequired}
-                  onRecalculationSettled={() => { void credentialsData.refreshAfterRecalculation() }} />
+                <ModelCatalog ref={modelCatalogRef} catalog={modelCatalog} coworker={Boolean(coworker)} />
+                {!coworker && <PricingSettings ref={pricingSettingsRef} pricing={modelPricing} timezone={statusTimeZone} onAuthRequired={onAuthRequired}
+                  onRecalculationSettled={() => { void credentialsData.refreshAfterRecalculation() }} />}
               </div>
             )}
 
@@ -2522,7 +2615,21 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false }: { onAuthRe
                 />
               </div>
             )}
-    </PageShell>
+    </>
+  );
+  return (
+    <>
+    {coworker ? pageChildren : (
+      <PageShell
+        page="usage"
+        mode={isEmbeddedInCPAMC ? 'embedded' : 'standalone'}
+        header={pageHeader}
+        loading={overviewDisplayLoading && activeTab === 'overview'}
+        containerClassName={`${styles.usageContainer} ${!isEmbeddedInCPAMC ? styles.usageContainerStandalone : ''}`.trim()}
+      >
+        {pageChildren}
+      </PageShell>
+    )}
       {credentialEditSelection && <CredentialEditModal
         key={`${credentialEditSelection.kind}:${credentialEditSelection.row.identity.id}`}
         selection={credentialEditSelection}

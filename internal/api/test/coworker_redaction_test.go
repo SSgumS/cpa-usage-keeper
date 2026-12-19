@@ -21,10 +21,10 @@ func TestCoworkerResponsesContainNoForbiddenMaterial(t *testing.T) {
 	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
 
 	targets := []string{
-		"/api/v1/coworker/events",
-		"/api/v1/coworker/overview",
-		"/api/v1/coworker/realtime",
-		"/api/v1/coworker/analysis",
+		"/api/v1/coworker/usage/events?range=7d",
+		"/api/v1/coworker/usage/overview?range=7d",
+		"/api/v1/coworker/usage/overview/realtime?range=7d",
+		"/api/v1/coworker/usage/analysis?range=7d",
 		"/api/v1/coworker/quota",
 		"/api/v1/coworker/connected-accounts",
 	}

@@ -74,6 +74,30 @@ func registerStaticRoutes(router *gin.Engine, appGroup *gin.RouterGroup, staticF
 				return
 			}
 		}
+		if assetPath, nested := nestedStaticAssetPath(requestPath); nested {
+			if info, err := fs.Stat(staticFS, assetPath); err == nil && !info.IsDir() {
+				setStaticAssetCacheHeaders(c)
+				c.FileFromFS(assetPath, http.FS(staticFS))
+				return
+			}
+			c.Status(http.StatusNotFound)
+			return
+		}
 		serveIndex(c)
 	})
+}
+
+// nestedStaticAssetPath maps relative asset requests from deep SPA routes onto the
+// embedded assets directory. The build uses a ./assets base, so a script loaded by
+// /coworker/models requests /coworker/assets/*; the part after /assets/ is served.
+func nestedStaticAssetPath(requestPath string) (string, bool) {
+	cleaned := cleanURLPath(requestPath)
+	if strings.Contains(cleaned, "\\") {
+		return "", false
+	}
+	index := strings.Index(cleaned, "/assets/")
+	if index <= 0 {
+		return "", false
+	}
+	return "assets/" + cleaned[index+len("/assets/"):], true
 }

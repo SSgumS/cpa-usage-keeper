@@ -1,137 +1,50 @@
-// Typed client for the six coworker endpoints. Polling helpers only:
-// no EventSource and no WebSocket anywhere on the coworker surface,
-// because the access contract is poll-only.
+// Typed client for the personal coworker endpoints (quota and connected accounts).
+// Polling helpers only: no EventSource and no WebSocket anywhere on the coworker
+// surface, because the access contract is poll-only.
 // Every endpoint renders only the session owner's data; ownership is enforced
 // server-side before any read (ref: DL-008).
 import { apiFetch, apiPath, ApiError } from '../../lib/api';
 
-export interface SyncFreshnessLane {
-  source_table: string;
-  last_success_at: string | null;
-  stale: boolean;
+// Token period view mirrors upstream PersonalPeriodTokenView. tokens > 0 is a
+// hard cap; tokens == 0 carries no cap regardless of mode.
+export interface PersonalPeriodTokenView {
+  tokens: number;
+  mode: string;
+  unlimited: boolean;
+  available: boolean;
 }
 
-export type SyncFreshnessState = 'awaiting_first_sync' | 'fresh' | 'stale';
-
-export interface SyncFreshness {
-  state?: SyncFreshnessState;
-  source_available?: boolean;
-  last_attempt_at?: string | null;
-  lanes: SyncFreshnessLane[];
-  stale: boolean;
-  error?: string;
-}
-
-export type CostStatus = 'final' | 'provisional' | 'unknown' | 'pending';
-
-// CoworkerEvent mirrors coworkerEventView in internal/api/coworker_usage.go
-// exactly; fields the backend does not send are never invented here.
-export interface CoworkerEvent {
-  id: number;
-  timestamp: string;
+export interface PersonalModelTokenLimit {
   model: string;
-  model_alias?: string;
-  response_model: string;
-  provider: string;
-  endpoint: string;
-  failed: boolean;
-  status_code?: number;
-  latency_ms: number;
-  ttft_ms?: number;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cached_tokens: number;
-  cache_read_tokens: number;
-  cache_creation_tokens: number;
-  total_tokens: number;
-  cost_micro_usd?: number;
-  cost_status?: CostStatus;
-  // cost_available=false means honestly unknown — the UI must render
-  // "unavailable", never zero or an estimate.
-  cost_available: boolean;
-  service_tier: string;
-  effective_service_tier: string;
-  response_service_tier: string;
-  reasoning_effort: string;
-  client_ip?: string;
-  x_forwarded_for?: string;
-  user_agent?: string;
-  request_id: string;
-  execution_id?: string;
-  trace_id?: string;
-  event_key: string;
-  is_native_key?: boolean;
-  access_provider?: string;
-  auth_index: string;
-  session_id: string;
-  parent_session_id?: string;
-  node_kind?: string;
-  is_fork?: boolean;
-  is_compaction?: boolean;
-  stream?: boolean;
-  generate?: boolean;
-  executor_type: string;
+  total: PersonalPeriodTokenView;
+  daily: PersonalPeriodTokenView;
+  weekly: PersonalPeriodTokenView;
+  monthly: PersonalPeriodTokenView;
 }
 
-export interface PagedResponse<T> {
-  items: T[];
-  page: number;
-  page_size: number;
-  total: number;
-  sync: SyncFreshness;
-}
-
-export interface CoworkerOverview {
-  summary: {
-    requests: number;
-    input_tokens: number;
-    output_tokens: number;
-    total_tokens: number;
-    cost_micro_usd?: number;
-    // Present only when the backend exposes cost honesty for the rollup;
-    // absent or false cost data renders as '—', never $0.
-    cost_available?: boolean;
-    // Coverage counters: rows without available cost are NOT zero cost.
-    cost_covered?: number;
-    cost_unknown_count?: number;
-    cost_provisional_count?: number;
-    cost_pending_count?: number;
-    failed: number;
-  };
-  sync: SyncFreshness;
-}
-
-// PersonalUsageSummary mirrors lookupUsageSummaryView upstream: the caller
-// key's own usage totals for the active filter window.
-export interface PersonalUsageSummary {
-  request_count: number;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cached_tokens: number;
-  cache_read_tokens: number;
-  cache_creation_tokens: number;
-  total_tokens: number;
-  cost_micro_usd: number;
-}
-
+// Consumed tokens per configured pattern, matched by exact model name.
+// *_used already includes outstanding holds.
 export interface PersonalModelTokenUsage {
   model: string;
-  total: unknown;
-  daily: unknown;
-  weekly: unknown;
-  monthly: unknown;
   total_used: number;
   daily_used: number;
   weekly_used: number;
   monthly_used: number;
 }
 
+// Overview is optional upstream. Period spend includes holds.
+export interface PersonalOverview {
+  active_reservations: number;
+  daily_micro_usd: number;
+  weekly_micro_usd: number;
+  monthly_micro_usd: number;
+}
+
 // Quota caps keep the zero-versus-null contract: zero means unlimited,
 // null means unknown. remaining_micro_usd is different: null means
-// unknown/unset, and zero with a bounded quota means exhausted — the UI
-// must never render an exhausted bounded key as unlimited.
+// unknown/unset, and zero or negative with a bounded quota means exhausted;
+// the UI must never render an exhausted bounded key as unlimited.
+// Nil upstream slices arrive as null, so list fields are nullable.
 export interface PersonalQuota {
   quota_micro_usd: number | null;
   daily_quota_micro_usd: number | null;
@@ -141,19 +54,42 @@ export interface PersonalQuota {
   held_amount_micro_usd: number;
   remaining_micro_usd: number | null;
   max_concurrent_requests: number;
-  allowed_models: string[];
-  model_token_limits: unknown;
+  allowed_models: string[] | null;
+  model_token_limits: PersonalModelTokenLimit[] | null;
   unmatched_models_mode: string;
   expires_at: string | null;
-  usage_summary?: PersonalUsageSummary;
+  overview?: PersonalOverview;
   model_token_usage?: PersonalModelTokenUsage[];
   fetched_at: string;
+}
+
+// 'auth' is an OAuth or auth-file account; 'ai_provider' is an AI provider
+// credential. Missing kind renders as unclassified, never guessed.
+export type ConnectedAccountKind = 'auth' | 'ai_provider';
+
+export type RoutingAlias = 'low' | 'med' | 'high' | 'xhigh';
+
+// share is the configured primary weight (0..1), not observed traffic.
+// An empty model string means the real backend model is unresolved.
+export interface RoutingBackend {
+  provider: string;
+  model: string;
+  share: number;
+  standby?: boolean;
+}
+
+export interface RoutingTier {
+  alias: RoutingAlias;
+  backends: RoutingBackend[];
 }
 
 export interface ConnectedAccount {
   pseudonym: string;
   provider: string;
   status: string;
+  kind?: ConnectedAccountKind;
+  models?: string[];
+  disabled?: boolean;
   plan?: string;
   last_success_at?: string;
   windows: {
@@ -175,23 +111,16 @@ export interface ConnectedAccountsResponse {
   incomplete: boolean;
   stale: boolean;
   fetched_at?: string;
+  // message is an untrusted backend string and is never rendered.
   message?: string;
-}
-
-export interface CoworkerAnalysisRow {
-  model: string;
-  // day is present only when the backend groups by model AND day; the
-  // analysis page falls back to per-model rows when it is absent.
-  day?: string;
-  requests: number;
-  total_tokens: number;
-  cost_micro_usd: number;
-  // Coverage counters: rows without available cost are NOT zero cost —
-  // cost_unknown_count above zero means the cost total is partial.
-  cost_covered?: number;
-  cost_unknown_count?: number;
-  cost_provisional_count?: number;
-  cost_pending_count?: number;
+  tiers?: RoutingTier[];
+  // Credit Manager strategy; only 'cpa-native' keeps configured shares honest.
+  routing_strategy?: string;
+  routing_strategy_incomplete?: boolean;
+  // CPA strategy; only 'weighted-round-robin' makes shares weight-based.
+  cpa_strategy?: string;
+  inventory_incomplete?: boolean;
+  quotas_incomplete?: boolean;
 }
 
 async function coworkerFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -213,13 +142,6 @@ async function coworkerFetch<T>(path: string, signal?: AbortSignal): Promise<T> 
 }
 
 export const coworkerApi = {
-  events: (page: number, pageSize: number, signal?: AbortSignal) =>
-    coworkerFetch<PagedResponse<CoworkerEvent>>(`/events?page=${page}&page_size=${pageSize}`, signal),
-  overview: (signal?: AbortSignal) => coworkerFetch<CoworkerOverview>('/overview', signal),
-  realtime: (signal?: AbortSignal) =>
-    coworkerFetch<{ items: CoworkerEvent[]; served_at: string; sync: SyncFreshness }>('/realtime', signal),
-  analysis: (signal?: AbortSignal) =>
-    coworkerFetch<{ by_model: CoworkerAnalysisRow[]; sync: SyncFreshness }>('/analysis', signal),
   quota: (signal?: AbortSignal) => coworkerFetch<PersonalQuota>('/quota', signal),
   connectedAccounts: (signal?: AbortSignal) => coworkerFetch<ConnectedAccountsResponse>('/connected-accounts', signal),
 };

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/repository"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -37,6 +38,7 @@ type Scheduler struct {
 	state      *SyncStateStore
 	cost       CostCalculator
 	committer  UsageEventsCommitter
+	rollupGate RollupGate
 	startupRan bool
 
 	interval       time.Duration
@@ -103,7 +105,7 @@ func NewSchedulerWithOpener(opener SourceOpener, db *gorm.DB, cost CostCalculato
 	if options.PricingWarmupTimeout <= 0 {
 		options.PricingWarmupTimeout = 120 * time.Second
 	}
-	return &Scheduler{
+	scheduler := &Scheduler{
 		opener: opener, db: db, state: NewSyncStateStore(db),
 		cost: cost, committer: committer,
 		interval: options.Interval, readOverlap: options.ReadOverlap,
@@ -114,6 +116,11 @@ func NewSchedulerWithOpener(opener SourceOpener, db *gorm.DB, cost CostCalculato
 		mainPath: options.MainSQLitePath,
 		leases:   map[*SourceReader]int{}, retired: map[*SourceReader]bool{},
 	}
+	// The aggregation runner is the committer and also the pause gate for rollup repair.
+	if gate, ok := committer.(RollupGate); ok {
+		scheduler.rollupGate = gate
+	}
+	return scheduler
 }
 
 func (s *Scheduler) currentSource() *SourceReader {
@@ -692,15 +699,7 @@ func (s *Scheduler) replayLaneWindowWithSource(ctx context.Context, src *SourceR
 // upsertBatch writes one source batch in its own transaction, deliberately
 // without touching the lane cursor; notification is post-commit only.
 func (s *Scheduler) upsertBatch(ctx context.Context, table string, batch []SourceEvent) error {
-	var committed []entities.UsageEvent
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		inserted, err := UpsertEventsTx(tx, s.cost, table, batch)
-		if err != nil {
-			return err
-		}
-		committed = inserted
-		return nil
-	})
+	committed, err := s.commitBatch(ctx, table, batch)
 	if err != nil {
 		return err
 	}
@@ -810,15 +809,7 @@ func (s *Scheduler) backfillTable(ctx context.Context, staged *SourceReader, tab
 		if len(batch) == 0 {
 			break
 		}
-		var committed []entities.UsageEvent
-		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			inserted, err := UpsertEventsTx(tx, s.cost, table, batch)
-			if err != nil {
-				return err
-			}
-			committed = inserted
-			return nil
-		})
+		committed, err := s.commitBatch(ctx, table, batch)
 		if err != nil {
 			return err
 		}
@@ -919,7 +910,14 @@ func (s *Scheduler) replaceTablesFromStaged(ctx context.Context, staged *SourceR
 		}
 		counts[table] = count
 	}
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	// Reconcile rewrites many lanes in one transaction, so aggregation pauses for its full duration.
+	resume, err := s.pauseRollups(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer resume()
+	changed := repository.NewRollupRepairSet()
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 暂存 id 并集进连接级临时表：幻影删除必须精确命中“源已不存在”的行，
 		// 用 Go 内存承载百万级 id 会破坏事务边界与内存约束。
 		if err := tx.Exec(`CREATE TEMP TABLE reconcile_staged_ids (id INTEGER PRIMARY KEY)`).Error; err != nil {
@@ -961,6 +959,9 @@ func (s *Scheduler) replaceTablesFromStaged(ctx context.Context, staged *SourceR
 				}
 				// 全量替换复用同一个事务内 upsert：计费快照、字段映射与冲突语义
 				// 只有一份实现，reconcile 不分叉出第二份计价逻辑。
+				if err := collectRollupChanges(tx, table, batch, changed); err != nil {
+					return err
+				}
 				if _, err := UpsertEventsTx(tx, s.cost, table, batch); err != nil {
 					return err
 				}
@@ -984,9 +985,22 @@ func (s *Scheduler) replaceTablesFromStaged(ctx context.Context, staged *SourceR
 		// 的行身份仍然命中并集，永不误删；upsert 已把 source_table 列收敛到
 		// 当前 lane，幻影只剩真正从源消失的行。
 		for _, table := range tables {
+			if err := forEachPhantomPage(tx, table, func(phantoms []entities.UsageEvent) error {
+				for _, phantom := range phantoms {
+					if err := changed.AddTimestamp(phantom.Timestamp); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
 			if err := tx.Exec(`DELETE FROM usage_events WHERE source_table = ? AND source_event_id NOT IN (SELECT id FROM reconcile_staged_ids)`, table).Error; err != nil {
 				return fmt.Errorf("delete phantom rows in %s: %w", table, err)
 			}
+		}
+		if err := repository.RepairCoworkerRollupBuckets(ctx, tx, changed, time.Now()); err != nil {
+			return err
 		}
 		if err := tx.Exec(`DROP TABLE reconcile_staged_ids`).Error; err != nil {
 			return fmt.Errorf("drop reconcile id staging: %w", err)
@@ -1082,15 +1096,7 @@ func (s *Scheduler) repairTableWithSource(ctx context.Context, src *SourceReader
 		if len(batch) == 0 {
 			break
 		}
-		var committed []entities.UsageEvent
-		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			inserted, err := UpsertEventsTx(tx, s.cost, table, batch)
-			if err != nil {
-				return err
-			}
-			committed = inserted
-			return nil
-		})
+		committed, err := s.commitBatch(ctx, table, batch)
 		if err != nil {
 			return err
 		}

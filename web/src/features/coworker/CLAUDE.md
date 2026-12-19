@@ -1,17 +1,21 @@
 # CLAUDE.md
 
-## Overview
-
-Six coworker pages behind role-aware navigation with polling-only realtime.
-
 ## Files
 
-| File | Contents (WHAT) | Read When (WHEN) |
+| File | What | When |
 | --- | --- | --- |
-| `index.tsx` | CoworkerShell, route paths, role-aware navigation | Adding or renaming coworker routes |
-| `CoworkerOverviewPage.tsx` | Overview, Realtime, Analysis, Balance, Connected Accounts pages | Changing those five pages |
-| `CoworkerRequestEventsPage.tsx` | Request Events page with pagination | Changing event list UI |
-| `coworkerApi.ts` | Typed coworker API client and `startPolling` helper | Changing API calls or polling |
-| `shared.tsx` | `SyncFreshnessBanner`, status-aware `CostValue`/`formatCost`, coverage counters | Changing cost or freshness presentation |
-| `README.md` | Polling-only rule, freshness banner, cost status and quota rendering | Understanding coworker UI invariants |
-| `test/coworkerPages.test.tsx` | Page rendering and polling tests | Verifying page behavior |
+| `index.tsx` | Seven routes, toolbar, status and shared `UsagePage` integration | Changing navigation or refresh |
+| `CoworkerBalancePage.tsx` | Personal balance, limits and model usage | Changing quota presentation |
+| `CoworkerAccountsPage.tsx` | Connected accounts and configured backend doughnuts | Changing account presentation |
+| `CoworkerAccountsPage.module.scss` | Account and routing-mix styles, palette slots | Changing account or doughnut styling |
+| `accountsRouting.ts` | Pure routing-tier, strategy, and account-kind helpers | Changing how routing data is normalized |
+| `coworkerApi.ts` | Personal quota and connected-account requests | Changing personal page data |
+| `useCoworkerResource.ts` | Resource polling and cancellation | Changing refresh behavior |
+| `shared.tsx` | Shared display helpers and sync freshness | Changing status presentation |
+| `README.md` | Ownership, freshness, quotas and configured routing shares | Checking view constraints |
+
+## Subdirectories
+
+| Directory | What | When |
+| --- | --- | --- |
+| `test/` | Navigation, role and personal page tests | Verifying the coworker UI |

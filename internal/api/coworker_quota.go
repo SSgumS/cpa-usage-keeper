@@ -8,6 +8,7 @@ import (
 
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"github.com/gin-gonic/gin"
+	"github.com/sirupsen/logrus"
 )
 
 // coworkerPersonalQuota proxies lookup/data with the SESSION's user key; the
@@ -43,6 +44,12 @@ type ConnectedAccountsCache struct {
 	lastAttemptAt       time.Time
 	lastAttemptComplete bool
 	attempted           bool
+	// Inventory is tracked independently of quotas: a quota outage never
+	// discards the last complete inventory, and vice versa.
+	inventory                    *connectedInventorySnapshot
+	inventoryAttempted           bool
+	inventoryLastAttemptAt       time.Time
+	inventoryLastAttemptComplete bool
 }
 
 // NewConnectedAccountsCache 应用15分钟默认过期阈值；spec 要求阈值可配置，
@@ -79,6 +86,147 @@ func (c *ConnectedAccountsCache) recordFailedAttempt() {
 	c.lastAttemptComplete = false
 }
 
+// replaceInventoryIfComplete stores a derived inventory snapshot; the caller
+// only invokes it after a complete round, so the previous snapshot survives
+// every failed refresh.
+func (c *ConnectedAccountsCache) replaceInventoryIfComplete(snapshot connectedInventorySnapshot) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inventoryAttempted = true
+	c.inventoryLastAttemptAt = time.Now()
+	c.inventoryLastAttemptComplete = !snapshot.modelsIncomplete
+	if snapshot.modelsIncomplete && c.inventory != nil && !c.inventory.modelsIncomplete {
+		return
+	}
+	if snapshot.strategyIncomplete && c.inventory != nil && c.inventory.routingStrategy != "" && c.inventory.routingStrategy != "unknown" {
+		snapshot.routingStrategy = c.inventory.routingStrategy
+	}
+	c.inventory = &snapshot
+}
+
+func (c *ConnectedAccountsCache) recordFailedInventoryAttempt() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inventoryAttempted = true
+	c.inventoryLastAttemptAt = time.Now()
+	c.inventoryLastAttemptComplete = false
+}
+
+type connectedInventoryState struct {
+	snapshot            *connectedInventorySnapshot
+	attempted           bool
+	lastAttemptAt       time.Time
+	lastAttemptComplete bool
+	stale               bool
+}
+
+func (c *ConnectedAccountsCache) currentInventory() connectedInventoryState {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return connectedInventoryState{
+		snapshot:            c.inventory,
+		attempted:           c.inventoryAttempted,
+		lastAttemptAt:       c.inventoryLastAttemptAt,
+		lastAttemptComplete: c.inventoryLastAttemptComplete,
+		stale:               c.inventory != nil && time.Since(c.inventory.fetchedAt) > c.staleAfter,
+	}
+}
+
+// connectedAccountItem is the browser-facing row: the existing quota fields
+// plus the inventory kind, displayable models and disabled flag.
+type connectedAccountItem struct {
+	coworkerupstream.ConnectedAccount
+	Kind     string   `json:"kind"`
+	Models   []string `json:"models"`
+	Disabled bool     `json:"disabled,omitempty"`
+}
+
+// composeConnectedAccountItems joins quota rows to inventory rows by auth
+// index. Quota rows without an inventory match are kept, never dropped.
+func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, inventory *connectedInventorySnapshot) ([]connectedAccountItem, bool) {
+	if inventory == nil {
+		seen := make(map[string]bool)
+		ambiguous := false
+		items := make([]connectedAccountItem, 0, len(quotas))
+		for _, quota := range quotas {
+			if quota.JoinAuthIndex != "" {
+				if seen[quota.JoinAuthIndex] {
+					ambiguous = true
+				}
+				seen[quota.JoinAuthIndex] = true
+			}
+			quota.Provider = safeQuotaOnlyProvider(quota.Provider)
+			items = append(items, connectedAccountItem{ConnectedAccount: quota, Kind: connectedInventoryKindAuth, Models: []string{}})
+		}
+		return items, ambiguous
+	}
+	quotaCounts := make(map[string]int)
+	inventoryCounts := make(map[string]int)
+	for _, quota := range quotas {
+		if quota.JoinAuthIndex != "" {
+			quotaCounts[quota.JoinAuthIndex]++
+		}
+	}
+	for _, entry := range inventory.entries {
+		if entry.AuthIndex != "" {
+			inventoryCounts[entry.AuthIndex]++
+		}
+	}
+	ambiguous := false
+	for _, count := range quotaCounts {
+		if count > 1 {
+			ambiguous = true
+		}
+	}
+	for _, count := range inventoryCounts {
+		if count > 1 {
+			ambiguous = true
+		}
+	}
+	quotaByIndex := make(map[string]int, len(quotas))
+	for index, quota := range quotas {
+		if quota.JoinAuthIndex != "" {
+			quotaByIndex[quota.JoinAuthIndex] = index
+		}
+	}
+	used := make([]bool, len(quotas))
+	items := make([]connectedAccountItem, 0, len(inventory.entries)+len(quotas))
+	for _, entry := range inventory.entries {
+		item := connectedAccountItem{Kind: entry.Kind, Models: entry.Models, Disabled: entry.Disabled}
+		if index, matched := quotaByIndex[entry.AuthIndex]; matched && quotaCounts[entry.AuthIndex] == 1 && inventoryCounts[entry.AuthIndex] == 1 && !used[index] {
+			used[index] = true
+			item.ConnectedAccount = quotas[index]
+			item.Provider = entry.Provider
+		} else {
+			item.ConnectedAccount = coworkerupstream.ConnectedAccount{
+				Pseudonym: entry.Pseudonym, Provider: entry.Provider, Status: entry.Status,
+				Windows: []coworkerupstream.ConnectedQuotaWindow{},
+			}
+		}
+		if item.Models == nil {
+			item.Models = []string{}
+		}
+		items = append(items, item)
+	}
+	for index, quota := range quotas {
+		if used[index] {
+			continue
+		}
+		quota.Provider = safeQuotaOnlyProvider(quota.Provider)
+		items = append(items, connectedAccountItem{ConnectedAccount: quota, Kind: connectedInventoryKindAuth, Models: []string{}})
+	}
+	return items, ambiguous
+}
+
+func safeQuotaOnlyProvider(provider string) string {
+	switch provider {
+	case "claude", "anthropic", "codex", "openai", "gemini", "gemini-cli", "antigravity", "qwen", "iflow", "kimi", "kimi-ai", "kimi-code", "meta", "vertex", "vertex-ai", "openai-compatibility":
+		return provider
+	default:
+		return coworkerupstream.PseudonymFor(provider, "quota-provider")
+	}
+}
+
 type connectedAccountsState struct {
 	snapshot            *coworkerupstream.ConnectedAccountsPage
 	stale               bool
@@ -110,27 +258,57 @@ func (c *ConnectedAccountsCache) current() connectedAccountsState {
 func coworkerConnectedAccounts(cache *ConnectedAccountsCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		state := cache.current()
+		inventoryState := cache.currentInventory()
 		refresh := gin.H{"attempted": state.attempted}
 		if state.attempted {
 			refresh["last_attempt_at"] = state.lastAttemptAt
 			refresh["last_attempt_complete"] = state.lastAttemptComplete
 		}
-		if state.snapshot == nil {
+		quotasIncomplete := state.snapshot == nil || !state.lastAttemptComplete
+		inventoryIncomplete := inventoryState.snapshot == nil || !inventoryState.lastAttemptComplete || inventoryState.snapshot.modelsIncomplete
+		if state.snapshot == nil && inventoryState.snapshot == nil {
 			c.JSON(http.StatusOK, gin.H{
 				"items": []any{}, "incomplete": true, "stale": true,
 				"message": "no complete snapshot available yet",
-				"refresh": refresh,
+				"refresh": refresh, "quotas_incomplete": true, "inventory_incomplete": true,
 			})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"items":      state.snapshot.Items,
-			"total":      state.snapshot.Total,
-			"incomplete": state.snapshot.Incomplete,
-			"stale":      state.stale,
-			"fetched_at": state.snapshot.FetchedAt,
-			"refresh":    refresh,
-		})
+		var quotas []coworkerupstream.ConnectedAccount
+		if state.snapshot != nil {
+			quotas = state.snapshot.Items
+		}
+		items, ambiguous := composeConnectedAccountItems(quotas, inventoryState.snapshot)
+		response := gin.H{
+			"items":                items,
+			"total":                len(items),
+			"incomplete":           state.snapshot == nil || state.snapshot.Incomplete || ambiguous,
+			"stale":                state.snapshot == nil || state.stale || inventoryState.stale,
+			"refresh":              refresh,
+			"quotas_incomplete":    quotasIncomplete,
+			"inventory_incomplete": inventoryIncomplete,
+			"join_incomplete":      ambiguous,
+		}
+		if state.snapshot != nil {
+			response["fetched_at"] = state.snapshot.FetchedAt
+		} else {
+			response["fetched_at"] = inventoryState.snapshot.fetchedAt
+		}
+		if inventoryState.snapshot == nil {
+			response["total"] = state.snapshot.Total
+		} else {
+			response["routing_strategy_incomplete"] = inventoryState.snapshot.strategyIncomplete
+			if inventoryState.snapshot.routingStrategy != "" {
+				response["routing_strategy"] = inventoryState.snapshot.routingStrategy
+			}
+			if inventoryState.snapshot.cpaStrategy != "" {
+				response["cpa_strategy"] = inventoryState.snapshot.cpaStrategy
+			}
+			if inventoryState.snapshot.tiers != nil {
+				response["tiers"] = inventoryState.snapshot.tiers
+			}
+		}
+		c.JSON(http.StatusOK, response)
 	}
 }
 
@@ -162,5 +340,34 @@ func refreshConnectedAccountsOnce(ctx context.Context, upstream *coworkerupstrea
 		return err
 	}
 	cache.replaceIfComplete(page)
+	return nil
+}
+
+// refreshConnectedInventoryOnce rebuilds the inventory snapshot from one
+// complete CPA round. The Credit Manager routing strategy is best-effort: its
+// failure omits routing-dependent output but keeps the inventory complete.
+func refreshConnectedInventoryOnce(ctx context.Context, source ConnectedInventorySource, upstream *coworkerupstream.Client, cache *ConnectedAccountsCache) error {
+	inventory, err := source.FetchConnectedInventory(ctx)
+	if err != nil {
+		cache.recordFailedInventoryAttempt()
+		return err
+	}
+	routingStrategy := ""
+	strategyIncomplete := upstream == nil
+	if upstream != nil {
+		strategy, errStrategy := upstream.FetchRoutingStrategy(ctx)
+		if errStrategy != nil {
+			strategyIncomplete = true
+			logrus.WithError(errStrategy).Warn("connected routing strategy unavailable")
+		} else {
+			routingStrategy = strategy
+		}
+	}
+	snapshot := buildConnectedInventorySnapshot(inventory, routingStrategy)
+	snapshot.strategyIncomplete = strategyIncomplete
+	if strategyIncomplete {
+		snapshot.routingStrategy = "unknown"
+	}
+	cache.replaceInventoryIfComplete(snapshot)
 	return nil
 }

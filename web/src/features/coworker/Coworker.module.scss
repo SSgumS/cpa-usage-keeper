@@ -314,7 +314,7 @@
 // Connected accounts.
 .accountGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   gap: 16px;
 }
 
@@ -335,9 +335,13 @@
 
   li {
     display: flex;
-    flex-wrap: wrap;
-    gap: 2px 8px;
-    align-items: baseline;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    padding: 8px;
+    border: 1px solid var(--border-color);
+    border-radius: $radius-sm;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -357,21 +361,42 @@
   cursor: help;
 }
 
-.costStatus {
-  cursor: help;
-}
-
-.costBadge {
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--warning-color, $warning-color);
-  color: var(--warning-color, $warning-color);
-  font-size: 0.75em;
-  font-weight: 600;
-}
 
 .syncFreshnessState {
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.remainingMeter {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.remainingTrack {
+  height: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+}
+
+.remainingFill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #15803d, #22c55e);
+}
+
+.snapshotTime {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+@media (forced-colors: active) {
+  .remainingTrack { border-color: CanvasText; }
+  .remainingFill { background: Highlight; forced-color-adjust: none; }
 }

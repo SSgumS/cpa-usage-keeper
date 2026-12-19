@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
-	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository/dto"
 	"gorm.io/gorm"
 	"gorm.io/plugin/dbresolver"
@@ -22,7 +22,7 @@ func ListUsageSessionsWithFilter(db *gorm.DB, filter dto.UsageSessionQuery) (*dt
 	page := &dto.UsageSessionsPageRecord{Sessions: []dto.UsageSessionRecord{}}
 	err := db.Clauses(dbresolver.Read).Transaction(func(tx *gorm.DB) error {
 		if filter.UpperEventID == 0 {
-			if err := tx.Model(&entities.UsageEvent{}).Select("COALESCE(MAX(id), 0)").Scan(&filter.UpperEventID).Error; err != nil {
+			if err := usageEventSource(tx, filter.IncludeArchive).Select("COALESCE(MAX(id), 0)").Scan(&filter.UpperEventID).Error; err != nil {
 				return fmt.Errorf("load session event upper bound: %w", err)
 			}
 		}
@@ -31,7 +31,7 @@ func ListUsageSessionsWithFilter(db *gorm.DB, filter dto.UsageSessionQuery) (*dt
 		if err != nil {
 			return err
 		}
-		ordered, err := usageSessionActivity(tx, groups, filter.UpperEventID)
+		ordered, err := usageSessionActivity(tx, groups, filter.UpperEventID, filter.IncludeArchive)
 		if err != nil {
 			return err
 		}
@@ -45,7 +45,7 @@ func ListUsageSessionsWithFilter(db *gorm.DB, filter dto.UsageSessionQuery) (*dt
 				break
 			}
 			row := item.record
-			if err := aggregateUsageSession(tx, groups[item.group], filter.UpperEventID, &row); err != nil {
+			if err := aggregateUsageSession(tx, groups[item.group], filter.UpperEventID, filter.IncludeArchive, filter.OwnerLocked, &row); err != nil {
 				return err
 			}
 			page.Sessions = append(page.Sessions, row)
@@ -67,7 +67,7 @@ func sessionActivityBefore(at time.Time, id int64, other time.Time, otherID int6
 	return at.Before(other) || at.Equal(other) && id < otherID
 }
 
-func usageSessionActivity(db *gorm.DB, groups []dto.UsageSessionMembers, upper int64) ([]usageSessionOrdered, error) {
+func usageSessionActivity(db *gorm.DB, groups []dto.UsageSessionMembers, upper int64, archive bool) ([]usageSessionOrdered, error) {
 	owners := make(map[usageSessionKey]*dto.UsageSessionRecord, len(groups))
 	byAPI := make(map[string][]string)
 	result := make([]usageSessionOrdered, len(groups))
@@ -82,7 +82,7 @@ func usageSessionActivity(db *gorm.DB, groups []dto.UsageSessionMembers, upper i
 	for api, ids := range byAPI {
 		for from := 0; from < len(ids); from += usageSessionSelectBatchSize {
 			batch := ids[from:min(from+usageSessionSelectBatchSize, len(ids))]
-			if err := scanUsageSessionActivity(usageSessionMemberQuery(db, api, batch, upper), api, owners); err != nil {
+			if err := scanUsageSessionActivity(usageSessionMemberQuery(db, archive, api, batch, upper), api, owners); err != nil {
 				return nil, fmt.Errorf("load session activity: %w", err)
 			}
 		}
@@ -121,8 +121,8 @@ func scanUsageSessionActivity(query *gorm.DB, api string, owners map[usageSessio
 	return rows.Err()
 }
 
-func usageSessionMemberQuery(db *gorm.DB, api string, ids []string, upper int64) *gorm.DB {
-	return db.Model(&entities.UsageEvent{}).Where("api_group_key = ? AND session_id IN ? AND id <= ?", api, ids, upper)
+func usageSessionMemberQuery(db *gorm.DB, archive bool, api string, ids []string, upper int64) *gorm.DB {
+	return usageEventSource(db, archive).Where("api_group_key = ? AND session_id IN ? AND id <= ?", api, ids, upper)
 }
 
 type usageSessionAggregateRow struct {
@@ -132,7 +132,7 @@ type usageSessionAggregateRow struct {
 }
 
 // SQL 使用普通 SUM/CASE/GROUP BY，避免读取完整执行明细；分块合并 sum/count 后再计算均值。
-const usageSessionAggregateColumns = `auth_type, auth_index, provider, source, model, COALESCE(model_alias, '') AS model_alias,
+const usageSessionAggregateColumnTemplate = `auth_type, auth_index, provider, source, model, COALESCE(model_alias, '') AS model_alias,
  COUNT(*) AS total_count, SUM(CASE WHEN failed THEN 1 ELSE 0 END) AS failed_count,
  SUM(CASE WHEN latency_ms >= 0 AND latency_ms <= 1.7976931348623157e308 THEN latency_ms ELSE 0 END) AS latency_sum_ms,
  SUM(CASE WHEN latency_ms >= 0 AND latency_ms <= 1.7976931348623157e308 THEN 1 ELSE 0 END) AS latency_sample_count,
@@ -140,17 +140,16 @@ const usageSessionAggregateColumns = `auth_type, auth_index, provider, source, m
  SUM(CASE WHEN ttft_ms > 0 AND ttft_ms <= 1.7976931348623157e308 THEN 1 ELSE 0 END) AS ttft_sample_count,
  SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(reasoning_tokens) AS reasoning_tokens,
  SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_creation_tokens) AS cache_creation_tokens, SUM(total_tokens) AS total_tokens,
- SUM(CASE WHEN cost_available THEN cost_usd ELSE 0 END) AS known_cost_usd,
- SUM(CASE WHEN NOT cost_available THEN 1 ELSE 0 END) AS unpriced_count,
+ {{COST_COLUMNS}},
  SUM(CASE WHEN cost_usd IS NULL OR cost_available IS NULL OR cost_usd > 1.7976931348623157e308 OR cost_usd < -1.7976931348623157e308 THEN 1 ELSE 0 END) AS invalid_cost_count`
 
-func aggregateUsageSession(db *gorm.DB, g dto.UsageSessionMembers, upper int64, result *dto.UsageSessionRecord) error {
+func aggregateUsageSession(db *gorm.DB, g dto.UsageSessionMembers, upper int64, archive, locked bool, result *dto.UsageSessionRecord) error {
 	result.SubagentCount = int64(max(0, len(g.SessionIDs)-1))
 	sources := make(map[string]*dto.UsageSessionSource)
 	models := make(map[string]*dto.UsageSessionModel)
 	for from := 0; from < len(g.SessionIDs); from += usageSessionSelectBatchSize {
 		var rows []usageSessionAggregateRow
-		if err := usageSessionMemberQuery(db, g.APIGroupKey, g.SessionIDs[from:min(from+usageSessionSelectBatchSize, len(g.SessionIDs))], upper).Select(usageSessionAggregateColumns).Group("auth_type,auth_index,provider,source,model,COALESCE(model_alias, '')").Scan(&rows).Error; err != nil {
+		if err := usageSessionMemberQuery(db, archive, g.APIGroupKey, g.SessionIDs[from:min(from+usageSessionSelectBatchSize, len(g.SessionIDs))], upper).Select(usageSessionAggregateColumns(locked)).Group("auth_type,auth_index,provider,source,model,COALESCE(model_alias, '')").Scan(&rows).Error; err != nil {
 			return fmt.Errorf("aggregate session metrics: %w", err)
 		}
 		for _, row := range rows {
@@ -173,6 +172,8 @@ func aggregateUsageSession(db *gorm.DB, g dto.UsageSessionMembers, upper int64, 
 			m.TotalTokens += r.TotalTokens
 			m.KnownCostUSD += r.KnownCostUSD
 			m.UnpricedCount += r.UnpricedCount
+			m.ProvisionalCostCount += r.ProvisionalCostCount
+			m.PendingCostCount += r.PendingCostCount
 			key := row.AuthType + "\x00" + row.AuthIndex
 			if row.AuthIndex == "" {
 				key += "\x00" + row.Provider + "\x00" + row.Source
@@ -234,7 +235,7 @@ func aggregateUsageSession(db *gorm.DB, g dto.UsageSessionMembers, upper int64, 
 	var points []healthPoint
 	for from := 0; from < len(g.SessionIDs); from += usageSessionSelectBatchSize {
 		var batch []healthPoint
-		if err := usageSessionMemberQuery(db, g.APIGroupKey, g.SessionIDs[from:min(from+usageSessionSelectBatchSize, len(g.SessionIDs))], upper).Select("id,timestamp,failed").Scan(&batch).Error; err != nil {
+		if err := usageSessionMemberQuery(db, archive, g.APIGroupKey, g.SessionIDs[from:min(from+usageSessionSelectBatchSize, len(g.SessionIDs))], upper).Select("id,timestamp,failed").Scan(&batch).Error; err != nil {
 			return fmt.Errorf("load session health sequence: %w", err)
 		}
 		points = append(points, batch...)
@@ -266,7 +267,7 @@ func aggregateUsageSession(db *gorm.DB, g dto.UsageSessionMembers, upper int64, 
 		Timestamp time.Time
 		UserAgent *string
 	}
-	if err := usageSessionMemberQuery(db, g.APIGroupKey, []string{g.RootSessionID}, upper).Select("id,timestamp,user_agent").Scan(&roots).Error; err != nil {
+	if err := usageSessionMemberQuery(db, archive, g.APIGroupKey, []string{g.RootSessionID}, upper).Select("id,timestamp,user_agent").Scan(&roots).Error; err != nil {
 		return fmt.Errorf("load root user agent: %w", err)
 	}
 	var latest time.Time
@@ -278,4 +279,27 @@ func aggregateUsageSession(db *gorm.DB, g dto.UsageSessionMembers, upper int64, 
 		}
 	}
 	return nil
+}
+
+// usageSessionAdminCostColumns keeps Admin's cost_available semantics unchanged.
+const usageSessionAdminCostColumns = `SUM(CASE WHEN cost_available THEN cost_usd ELSE 0 END) AS known_cost_usd,
+ SUM(CASE WHEN NOT cost_available THEN 1 ELSE 0 END) AS unpriced_count,
+ 0 AS provisional_cost_count, 0 AS pending_cost_count`
+
+// usageSessionLockedCostColumns derives status from cost_status with the legacy
+// NULL fallback: only final and provisional amounts count as known, unknown and
+// pending rows are unpriced, and provisional and pending are counted separately.
+const usageSessionLockedCostColumns = `SUM(CASE WHEN (` + usageEventCostStatusSQL + `) IN ('final','provisional') THEN cost_usd ELSE 0 END) AS known_cost_usd,
+ SUM(CASE WHEN (` + usageEventCostStatusSQL + `) IN ('unknown','pending') THEN 1 ELSE 0 END) AS unpriced_count,
+ SUM(CASE WHEN (` + usageEventCostStatusSQL + `) = 'provisional' THEN 1 ELSE 0 END) AS provisional_cost_count,
+ SUM(CASE WHEN (` + usageEventCostStatusSQL + `) = 'pending' THEN 1 ELSE 0 END) AS pending_cost_count`
+
+const usageEventCostStatusSQL = `COALESCE(NULLIF(cost_status, ''), CASE WHEN cost_available THEN 'final' ELSE 'unknown' END)`
+
+func usageSessionAggregateColumns(locked bool) string {
+	costColumns := usageSessionAdminCostColumns
+	if locked {
+		costColumns = usageSessionLockedCostColumns
+	}
+	return strings.Replace(usageSessionAggregateColumnTemplate, "{{COST_COLUMNS}}", costColumns, 1)
 }

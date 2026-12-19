@@ -1,8 +1,9 @@
 # internal/coworkerupstream
 
-Single outbound boundary from the keeper to credit-manager (via CPA). Every
-upstream call — key revalidation, personal quota, connected-account quotas,
-effective pricing — passes through this package (ref: DL-004, DL-005, DL-007).
+Outbound boundary from the keeper to credit-manager (via CPA): key
+revalidation, personal quota, connected-account quotas, routing strategy, and
+effective pricing pass through this package. The CPA client separately reads
+connected-account inventory (ref: DL-004, DL-005, DL-007).
 
 ## Invariants
 
@@ -14,10 +15,13 @@ effective pricing — passes through this package (ref: DL-004, DL-005, DL-007).
   only the typed fields are re-exported; wrong-typed, missing required, or
   incoherent fields (status/allowed/price, negative micro-USD rates, missing
   key section) fail the call (ref: DL-007).
-- Connected-account pagination is fixed at `page_size=24` with caps of 84
-  pages / 2000 accounts and no `q` parameter; hitting a cap or any error marks
-  the result visibly incomplete, and an incomplete fetch never replaces the
-  previous complete snapshot (ref: DL-007).
+- Connected-account quota pagination uses `page_size=24`, caps of 84 pages /
+  2000 accounts, and no `q` parameter. CPA inventory is fetched separately
+  through the existing CPA client from v8 config and credentials endpoints:
+  credential pages are capped at 50 / 5000 accounts, with four model lookup
+  workers. Inventory and quotas refresh independently, join server-side by auth
+  index, and retain their last complete snapshots on incomplete fetches
+  (ref: DL-007).
 - Pseudonymization happens inside this package before data crosses the
   boundary: identifiers, indices, names, emails, paths, base_urls,
   credentials, raw errors, warmup detail, and aggregate pool usage are never

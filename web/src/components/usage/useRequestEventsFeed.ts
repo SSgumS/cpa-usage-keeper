@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, fetchUsageEvents, isCostsBusy, openUsageEventsLive, type FetchUsageEventsOptions } from '@/lib/api';
+import { fetchCoworkerUsageEvents } from '@/lib/coworkerUsageApi';
+import type { UsageTransport } from '@/stores/useUsageStatsStore';
 import type { UsageEvent, UsageEventsResponse, UsageRangeRequest } from '@/lib/types';
 import { readRequestEventsSSE, type RequestEventsSSEFrame } from './requestEventsSSE';
 
@@ -46,6 +48,7 @@ type FeedOptions = {
   enabled: boolean;
   request: UsageRangeRequest;
   options: FetchUsageEventsOptions;
+  transport?: UsageTransport;
   onAuthRequired?: () => void;
   onRangeBoundsConflict?: (error: unknown) => boolean;
 };
@@ -194,7 +197,10 @@ function handshakeCooldownMs(failures: number): number {
   return Math.min(MAX_HANDSHAKE_COOLDOWN_MS, HANDSHAKE_COOLDOWN_MS * (2 ** Math.min(Math.max(failures - 2, 0), 4)));
 }
 
-export function useRequestEventsFeed({ enabled, request, options, onAuthRequired, onRangeBoundsConflict }: FeedOptions) {
+export function useRequestEventsFeed({ enabled, request, options, transport = 'admin', onAuthRequired, onRangeBoundsConflict }: FeedOptions) {
+  // Coworker reads are poll-only: the SSE connection below is never opened for them.
+  const transportRef = useRef(transport);
+  transportRef.current = transport;
   const scope = JSON.stringify([request, options]);
   // 递增代际标识隔离快速 A -> B -> A 筛选切换，防止旧请求迟到响应写入新一轮同 scope 状态。
   const scopeGenRef = useRef(1);
@@ -395,7 +401,7 @@ export function useRequestEventsFeed({ enabled, request, options, onAuthRequired
 
     void (async () => {
       try {
-        const response = await fetchUsageEvents(request, controller.signal, {
+        const response = await (transportRef.current === 'coworker' ? fetchCoworkerUsageEvents : fetchUsageEvents)(request, controller.signal, {
           ...options,
           cursor: undefined,
           includeLive: true,
@@ -623,6 +629,7 @@ export function useRequestEventsFeed({ enabled, request, options, onAuthRequired
 
   // 第二层：增量 SSE 渐进增强（仅在已有成功 HTTP 基线且处于最新顶部时连接，liveCursor 推进不触发重连）。
   const shouldConnectLive = enabled
+    && transport !== 'coworker'
     && visible
     && state.scope === scope
     && state.hasBaseline
@@ -1134,7 +1141,7 @@ export function useRequestEventsFeed({ enabled, request, options, onAuthRequired
         : current
     ));
     try {
-      const response = await fetchUsageEvents(request, controller.signal, {
+      const response = await (transportRef.current === 'coworker' ? fetchCoworkerUsageEvents : fetchUsageEvents)(request, controller.signal, {
         ...options,
         cursor,
         includeLive: false,

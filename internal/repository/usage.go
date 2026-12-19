@@ -17,7 +17,7 @@ import (
 )
 
 // usageEventProjectionColumns 限制 usage_events 查询列，避免 Overview 和列表页把 RawJSON 等大字段读入内存。
-const usageEventProjectionColumns = "id, api_group_key, provider, auth_type, request_id, client_ip, x_forwarded_for, user_agent, model, model_alias, response_model, reasoning_effort, service_tier, effective_service_tier, response_service_tier, executor_type, endpoint, timestamp, source, auth_index, failed, status_code, stream, latency_ms, ttft_ms, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, cost_available"
+const usageEventProjectionColumns = "id, api_group_key, provider, auth_type, request_id, client_ip, x_forwarded_for, user_agent, model, model_alias, response_model, reasoning_effort, service_tier, effective_service_tier, response_service_tier, executor_type, endpoint, timestamp, source, auth_index, failed, status_code, stream, latency_ms, ttft_ms, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, cost_usd, cost_available, cost_status, cost_micro_usd"
 
 // usageEventExportProjectionColumns 仅在导出流补齐追踪字段和缓存写入分桶，列表与实时查询保持窄列投影。
 const usageEventExportProjectionColumns = usageEventProjectionColumns + ", execution_id, session_id, parent_session_id, cache_creation_short_tokens, cache_creation_long_tokens"
@@ -68,6 +68,8 @@ type usageEventProjection struct {
 	// 保留 SQL NULL，读取时拒绝未完成费用，不能把它当作零价。
 	CostUSD       *float64
 	CostAvailable *bool
+	CostStatus    *string
+	CostMicroUSD  *int64
 
 	CacheCreationShortTokens *int64
 	CacheCreationLongTokens  *int64
@@ -80,7 +82,7 @@ func ListUsageEventsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, pricing
 		return nil, fmt.Errorf("database is nil")
 	}
 
-	baseQuery := queryUsageEvents(db)
+	baseQuery := usageEventSource(db, filter.IncludeArchive)
 	baseQuery = applyUsageEventListQuery(baseQuery, filter)
 
 	// 第一步：应用列表筛选，统计分页总数；详情最新游标和 cursor 续页不消费总数，跳过无用扫描。
@@ -110,7 +112,7 @@ func ListUsageEventsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, pricing
 		offset = 0
 	}
 
-	query := applyUsageEventListQuery(db.Model(&entities.UsageEvent{}), filter)
+	query := applyUsageEventListQuery(usageEventSource(db, filter.IncludeArchive), filter)
 	if filter.CursorMode && filter.CursorTimestamp != nil {
 		cursorTimestamp := timeutil.FormatStorageTime(*filter.CursorTimestamp)
 		query = query.Where(
@@ -151,7 +153,7 @@ func StreamUsageEventsWithFilter(db *gorm.DB, filter dto.UsageQueryFilter, emit 
 	if db == nil {
 		return fmt.Errorf("database is nil")
 	}
-	query := applyUsageEventListQuery(db.Model(&entities.UsageEvent{}), filter)
+	query := applyUsageEventListQuery(usageEventSource(db, filter.IncludeArchive), filter)
 	query = query.Select(usageEventExportProjectionColumns).Order("timestamp DESC, id DESC")
 	return streamUsageEventRecordsForQuery(db, query, emit, pricingSnapshot)
 }
@@ -169,8 +171,8 @@ func ListUsageEventFilterOptionsWithFilter(db *gorm.DB, filter dto.UsageQueryFil
 }
 
 func listUsageEventModelFilterOptions(db *gorm.DB, filter dto.UsageQueryFilter) ([]string, error) {
-	// 第一步：model 候选值只来自 usage_events，并且只套用时间窗口。
-	query := applyUsageEventFilterOptionsQuery(queryUsageEvents(db), filter)
+	// 第一步：model 候选值只来自事件来源，并且只套用时间窗口。
+	query := applyUsageEventFilterOptionsQuery(usageEventSource(db, filter.IncludeArchive), filter)
 
 	// 第二步：只按 model 索引去重排序；空白值由内存兜底过滤，避免给索引扫描追加无意义条件。
 	var values []string
@@ -190,6 +192,17 @@ func listUsageEventModelFilterOptions(db *gorm.DB, filter dto.UsageQueryFilter) 
 // queryUsageEvents 统一 usage_events 的 GORM model 入口，方便后续追加通用 scope。
 func queryUsageEvents(db *gorm.DB) *gorm.DB {
 	return db.Model(&entities.UsageEvent{})
+}
+
+// usageEventsArchiveSource 合并热表与归档表；归档迁移在同一事务内移动整行并保留 ID，合并不会重复计数。
+var usageEventsArchiveSource = fmt.Sprintf("(SELECT %[1]s FROM usage_events UNION ALL SELECT %[1]s FROM usage_events_archive) AS usage_events", entities.UsageEventStorageColumns)
+
+// usageEventSource 按调用方范围选择事件来源；includeArchive 为 false 时保持 Admin 的热表语义。
+func usageEventSource(db *gorm.DB, includeArchive bool) *gorm.DB {
+	if includeArchive {
+		return db.Table(usageEventsArchiveSource)
+	}
+	return queryUsageEvents(db)
 }
 
 func FindUsageEventRequestIDByID(db *gorm.DB, id int64) (string, error) {
@@ -242,6 +255,8 @@ func streamUsageEventRecordsForQuery(db *gorm.DB, query *gorm.DB, emit func(dto.
 		}
 		record := usageEventProjectionToRecord(event)
 		record.CostUSD, record.CostAvailable = *event.CostUSD, *event.CostAvailable
+		record.CostStatus = resolveUsageEventCostStatus(event.CostStatus, *event.CostAvailable)
+		record.CostMicroUSD = event.CostMicroUSD
 		record.PricingStyle = pricingSnapshot.PricingStyleForModel(record.Model, record.ModelAlias)
 		if err := emit(record); err != nil {
 			return err
@@ -1299,7 +1314,7 @@ func loadUsageOverviewEventRangeWithProjection(db *gorm.DB, filter dto.UsageQuer
 	}
 	events := make([]entities.UsageEvent, 0)
 	for _, read := range reads {
-		query := read.query(db.Model(&entities.UsageEvent{}).Select(projection)).Order("timestamp asc")
+		query := read.query(usageEventSource(db, filter.IncludeArchive).Select(projection)).Order("timestamp asc")
 		if apiGroupKey := strings.TrimSpace(filter.APIGroupKey); apiGroupKey != "" {
 			query = query.Where("api_group_key = ?", apiGroupKey)
 		}
@@ -2131,4 +2146,18 @@ func usageOverviewBucket(timestamp time.Time, byDay bool) string {
 		return timeutil.NormalizeStorageTime(timestamp).Format("2006-01-02")
 	}
 	return timeutil.FormatStorageTime(timeutil.NormalizeStorageTime(timestamp).Truncate(time.Hour))
+}
+
+// resolveUsageEventCostStatus 归一化已存费用状态；历史 NULL 按 cost_available 推导，绝不把不可用费用当作真实零。
+func resolveUsageEventCostStatus(raw *string, costAvailable bool) string {
+	if raw != nil {
+		switch trimmed := strings.TrimSpace(*raw); trimmed {
+		case "final", "provisional", "unknown", "pending":
+			return trimmed
+		}
+	}
+	if costAvailable {
+		return "final"
+	}
+	return "unknown"
 }

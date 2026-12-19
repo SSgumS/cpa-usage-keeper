@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, fetchUsageSessions, isCostsBusy } from '@/lib/api';
+import { fetchCoworkerUsageSessions } from '@/lib/coworkerUsageApi';
+import type { UsageTransport } from '@/stores/useUsageStatsStore';
 import type { UsageRangeRequest, UsageSession } from '@/lib/types';
 
 type SessionState = {
@@ -17,10 +19,11 @@ type SessionState = {
 };
 const emptyState = (scope: string): SessionState => ({ scope, sessions: [], totalCount: 0, hasMore: false, loaded: false, loading: false, loadingMore: false, error: '', loadMoreError: '', lastUpdated: null });
 
-export function useRequestSessions({ enabled, request, apiKeyId, importVersion, onAuthRequired, onRangeBoundsConflict }: {
+export function useRequestSessions({ enabled, request, apiKeyId, importVersion, transport = 'admin', onAuthRequired, onRangeBoundsConflict }: {
   enabled: boolean;
   request: UsageRangeRequest;
   apiKeyId?: string;
+  transport?: UsageTransport;
   importVersion?: number;
   onAuthRequired?: () => void;
   onRangeBoundsConflict?: (error: unknown) => boolean;
@@ -29,8 +32,8 @@ export function useRequestSessions({ enabled, request, apiKeyId, importVersion, 
   const [state, setState] = useState(() => emptyState(scope));
   const stateRef = useRef(state);
   stateRef.current = state;
-  const contextRef = useRef({ scope, enabled, request, apiKeyId, onAuthRequired, onRangeBoundsConflict });
-  contextRef.current = { scope, enabled, request, apiKeyId, onAuthRequired, onRangeBoundsConflict };
+  const contextRef = useRef({ scope, enabled, request, apiKeyId, transport, onAuthRequired, onRangeBoundsConflict });
+  contextRef.current = { scope, enabled, request, apiKeyId, transport, onAuthRequired, onRangeBoundsConflict };
   const activeRef = useRef<{ controller: AbortController; append: boolean } | null>(null);
   const cancel = useCallback(() => { activeRef.current?.controller.abort(); activeRef.current = null; }, []);
 
@@ -46,7 +49,10 @@ export function useRequestSessions({ enabled, request, apiKeyId, importVersion, 
     setState((previous) => ({ ...(previous.scope === context.scope ? previous : emptyState(context.scope)), loading: !append, loadingMore: append, error: append ? previous.error : '', loadMoreError: '' }));
     const isCurrent = () => !controller.signal.aborted && contextRef.current.scope === context.scope && contextRef.current.enabled && activeRef.current?.controller === controller;
     try {
-      const page = await fetchUsageSessions(context.request, { apiKeyId: context.apiKeyId, cursor: append ? current.cursor : undefined, signal: controller.signal });
+      const cursor = append ? current.cursor : undefined;
+      const page = context.transport === 'coworker'
+        ? await fetchCoworkerUsageSessions(context.request, { cursor, signal: controller.signal })
+        : await fetchUsageSessions(context.request, { apiKeyId: context.apiKeyId, cursor, signal: controller.signal });
       if (!isCurrent()) return;
       setState((previous) => {
         // 续页只追加首次出现的身份，不排序旧行；失败前不推进游标。

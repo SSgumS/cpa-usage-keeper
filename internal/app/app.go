@@ -241,13 +241,18 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		backupMaintenance = NewDatabaseBackupRunner(backupStore, backupStore, cfg.BackupInterval, cfg.BackupRetentionDays)
 	}
 
+	// coworker 镜像的同步写入不追加最近事件缓存，缓存只反映启动时的库存；读取必须回退数据库。
+	usageReadRecentCache := recentUsageCache
+	if coworkerMode {
+		usageReadRecentCache = nil
+	}
 	// 所有服务统一接收同一个 DB；Query/Row 走 reader，Create/Update/Delete 和默认事务走 writer。
 	usageService := service.NewUsageServiceWithOptions(db, service.UsageServiceOptions{
-		RecentUsage:    recentUsageCache,
+		RecentUsage:    usageReadRecentCache,
 		PricingCatalog: pricingCatalog,
 	})
 	requestLogService := service.NewRequestLogService(db, cpaClient)
-	usageIdentityService := service.NewUsageIdentityServiceWithOptions(db, recentUsageCache, service.UsageIdentityServiceOptions{
+	usageIdentityService := service.NewUsageIdentityServiceWithOptions(db, usageReadRecentCache, service.UsageIdentityServiceOptions{
 		OnDisplayNameChanged: quotaService.UpdateUsageIdentityDisplayNameSnapshot,
 	})
 	cpaAPIKeyService := service.NewCPAAPIKeyService(db)
@@ -354,7 +359,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		coworkerAccountsSyncRunner = api.NewConnectedAccountsSyncRunner(
 			upstreamClient, accountsCache, cfg.SyncInterval,
 			cfg.ConnectedAccountsPageSize, cfg.ConnectedAccountsMaxPages, cfg.ConnectedAccountsMaxAccounts,
-		)
+		).WithInventory(cpaClient)
 	}
 	authConfig := appAuthConfig(cfg)
 	if cfg.OIDC.Enabled {

@@ -18,6 +18,8 @@ type UsageFilter struct {
 	StartTime    *time.Time
 	EndTime      *time.Time
 	EndExclusive bool
+	// OwnerAPIGroupKey 由服务端会话注入并锁定 API Key 范围；存在时优先于 APIKeyID，空值必须失败而不是放开为全量。
+	OwnerAPIGroupKey *string
 	// QueryNow 固定本次内部查询的服务器时刻；Activity API 会显式设置，其他调用可留空。
 	QueryNow *time.Time
 	// ActivityWindow 承载 Activity 的显式 window 请求；普通范围仍使用上面的统一时间字段。
@@ -94,6 +96,8 @@ type UsageEventRecord struct {
 	TotalTokens          int64
 	CostUSD              float64
 	CostAvailable        bool
+	CostStatus           string
+	CostMicroUSD         *int64
 	PricingStyle         string
 
 	CacheCreationShortTokens *int64
@@ -229,4 +233,10 @@ type UsageOverviewSnapshot struct {
 	Usage       *repodto.StatisticsSnapshot
 	Summary     UsageOverviewSummary
 	Series      UsageOverviewSeries
+}
+
+// UsageEventOwnerFilterOptions 是单一 Key 范围内可筛选的模型与身份候选值，不含其他 Key 或身份名称。
+type UsageEventOwnerFilterOptions struct {
+	Models      []string
+	AuthIndexes []string
 }

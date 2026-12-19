@@ -21,3 +21,8 @@ type UsageProvider interface {
 type UsageComparisonProvider interface {
 	GetUsageOverviewComparisons(context.Context, servicedto.UsageFilter) (*servicedto.UsageOverviewSnapshot, error)
 }
+
+// UsageEventOwnerFilterOptionsProvider 为服务端锁定的单一 Key 范围提供筛选候选值，Admin 不实现也不依赖它。
+type UsageEventOwnerFilterOptionsProvider interface {
+	ListUsageEventOwnerFilterOptions(context.Context, servicedto.UsageFilter) (*servicedto.UsageEventOwnerFilterOptions, error)
+}

@@ -1,29 +1,42 @@
-// CoworkerShell renders the six coworker pages behind role-aware navigation.
-// The coworker surface is additive inside the forked keeper: one binary serves
-// admin and coworker roles (ref: DL-001).
-import { useCallback, useState } from 'react';
+// CoworkerShell renders the seven coworker pages behind one role-aware toolbar.
+// The four usage views and Models are the shared Admin UsagePage in coworker
+// mode; My Balance and Connected Accounts stay personal pages (ref: DL-001).
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { appPath, logout } from '../../lib/api';
+import { ApiError, appPath, logout } from '../../lib/api';
+import { fetchCoworkerStatus, type CoworkerStatusResponse } from '../../lib/coworkerUsageApi';
 import { DashboardHeader } from '../../components/dashboard/DashboardHeader';
 import { DashboardToolbar } from '../../components/dashboard/DashboardToolbar';
 import { PageShell } from '../../components/dashboard/PageShell';
-import { CoworkerOverviewPage, CoworkerRealtimePage, CoworkerAnalysisPage, CoworkerBalancePage, CoworkerConnectedAccountsPage } from './CoworkerOverviewPage';
-import { CoworkerRequestEventsPage } from './CoworkerRequestEventsPage';
+import { UsagePage, type CoworkerUsageTab } from '../../pages/UsagePage';
+import { CoworkerBalancePage } from './CoworkerBalancePage';
+import { CoworkerConnectedAccountsPage } from './CoworkerAccountsPage';
+import { SyncFreshnessBanner } from './shared';
+import styles from './Coworker.module.scss';
 
-export const COWORKER_PATHS = ['/coworker', '/coworker/realtime', '/coworker/analysis', '/coworker/events', '/coworker/balance', '/coworker/accounts'] as const;
+export const COWORKER_PATHS = [
+  '/coworker',
+  '/coworker/realtime',
+  '/coworker/analysis',
+  '/coworker/events',
+  '/coworker/models',
+  '/coworker/balance',
+  '/coworker/accounts',
+] as const;
 export type CoworkerPath = (typeof COWORKER_PATHS)[number];
 
 export function isCoworkerPath(path: string): path is CoworkerPath {
   return (COWORKER_PATHS as readonly string[]).includes(path);
 }
 
-type CoworkerPageId = 'overview' | 'realtime' | 'analysis' | 'events' | 'balance' | 'accounts';
+type CoworkerPageId = 'overview' | 'realtime' | 'analysis' | 'events' | 'models' | 'balance' | 'accounts';
 
 const COWORKER_PAGE_PATHS: Record<CoworkerPageId, CoworkerPath> = {
   overview: '/coworker',
   realtime: '/coworker/realtime',
   analysis: '/coworker/analysis',
   events: '/coworker/events',
+  models: '/coworker/models',
   balance: '/coworker/balance',
   accounts: '/coworker/accounts',
 };
@@ -33,8 +46,20 @@ const COWORKER_PAGE_LABEL_KEYS: Record<CoworkerPageId, string> = {
   realtime: 'coworker.realtime.title',
   analysis: 'coworker.analysis.title',
   events: 'coworker.request_events.title',
+  models: 'usage_stats.tab_models',
   balance: 'coworker.balance.title',
   accounts: 'coworker.accounts.title',
+};
+
+// Status drives the key label, freshness banner and display timezone; it is re-read on every poll.
+const COWORKER_STATUS_POLL_MS = 10_000;
+
+const USAGE_TABS: Partial<Record<CoworkerPageId, CoworkerUsageTab>> = {
+  overview: 'overview',
+  realtime: 'realtime',
+  analysis: 'analysis',
+  events: 'events',
+  models: 'models',
 };
 
 const pageIdForPath = (path: CoworkerPath): CoworkerPageId => {
@@ -51,10 +76,39 @@ export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
 }) {
   const { t } = useTranslation();
   const [loggingOut, setLoggingOut] = useState(false);
-  // refreshNonce is bumped by the toolbar refresh button; each page includes
-  // it in its polling dependencies, so a manual refresh refetches immediately.
+  // refreshNonce is bumped by the toolbar refresh button; the active view re-reads once per bump.
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [coworkerStatus, setCoworkerStatus] = useState<CoworkerStatusResponse | null>(null);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
   const activePage = pageIdForPath(path);
+  const usageTab = USAGE_TABS[activePage];
+
+  useEffect(() => {
+    let controller: AbortController | null = null;
+    const load = () => {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      void fetchCoworkerStatus(signal)
+        .then((nextStatus) => {
+          if (!signal.aborted) {
+            setCoworkerStatus(nextStatus);
+            setStatusUnavailable(false);
+          }
+        })
+        .catch((error: unknown) => {
+          if (signal.aborted) return;
+          if (error instanceof ApiError && error.status === 401) onAuthRequired();
+          else setStatusUnavailable(true);
+        });
+    };
+    load();
+    const timer = window.setInterval(load, COWORKER_STATUS_POLL_MS);
+    return () => {
+      window.clearInterval(timer);
+      controller?.abort();
+    };
+  }, [refreshNonce, onAuthRequired]);
 
   const handleLogout = useCallback(async () => {
     setLoggingOut(true);
@@ -72,7 +126,7 @@ export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
     <PageShell
       page="coworker"
       mode="standalone"
-      header={<DashboardHeader identity={t('coworker.identity')} onLogout={() => void handleLogout()} loggingOut={loggingOut} />}
+      header={<DashboardHeader identity={coworkerStatus?.key_label || t('coworker.identity')} onLogout={() => void handleLogout()} loggingOut={loggingOut} />}
     >
       <DashboardToolbar
         activeId={activePage}
@@ -85,10 +139,10 @@ export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
         onRefresh={handleRefresh}
       />
 
-      {path === '/coworker' && <CoworkerOverviewPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-      {path === '/coworker/realtime' && <CoworkerRealtimePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-      {path === '/coworker/analysis' && <CoworkerAnalysisPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
-      {path === '/coworker/events' && <CoworkerRequestEventsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
+      {usageTab && <UsagePage coworker={{ activeTab: usageTab, refreshNonce, status: coworkerStatus }} onAuthRequired={onAuthRequired} />}
+      {!usageTab && (statusUnavailable
+        ? <div className={styles.bannerWarn} role="status">{t('coworker.sync_unavailable')}</div>
+        : coworkerStatus?.sync && <SyncFreshnessBanner sync={{ ...coworkerStatus.sync, error: undefined }} />)}
       {path === '/coworker/balance' && <CoworkerBalancePage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
       {path === '/coworker/accounts' && <CoworkerConnectedAccountsPage onAuthRequired={onAuthRequired} refreshNonce={refreshNonce} />}
     </PageShell>

@@ -38,25 +38,27 @@ type usageSessionHealthBucketPayload struct {
 	Failure int64 `json:"failure"`
 }
 type usageSessionPayload struct {
-	ID            string                            `json:"id"`
-	RootSessionID string                            `json:"root_session_id"`
-	FirstActivity string                            `json:"first_activity,omitempty"`
-	LastActivity  string                            `json:"last_activity"`
-	APIKey        string                            `json:"api_key"`
-	Client        *usageSessionClientPayload        `json:"client"`
-	SubagentCount int64                             `json:"subagent_count"`
-	TotalCount    int64                             `json:"total_count"`
-	SuccessCount  int64                             `json:"success_count"`
-	FailedCount   int64                             `json:"failed_count"`
-	LatencyAvgMS  *float64                          `json:"latency_avg_ms"`
-	TTFTAvgMS     *float64                          `json:"ttft_avg_ms"`
-	Tokens        usageEventTokenPayload            `json:"tokens"`
-	CacheReadRate *float64                          `json:"cache_read_rate"`
-	KnownCostUSD  float64                           `json:"known_cost_usd"`
-	UnpricedCount int64                             `json:"unpriced_count"`
-	Sources       []usageSessionSourcePayload       `json:"sources"`
-	Models        []usageSessionModelPayload        `json:"models"`
-	HealthBuckets []usageSessionHealthBucketPayload `json:"health_buckets,omitempty"`
+	ID                   string                            `json:"id"`
+	RootSessionID        string                            `json:"root_session_id"`
+	FirstActivity        string                            `json:"first_activity,omitempty"`
+	LastActivity         string                            `json:"last_activity"`
+	APIKey               string                            `json:"api_key"`
+	Client               *usageSessionClientPayload        `json:"client"`
+	SubagentCount        int64                             `json:"subagent_count"`
+	TotalCount           int64                             `json:"total_count"`
+	SuccessCount         int64                             `json:"success_count"`
+	FailedCount          int64                             `json:"failed_count"`
+	LatencyAvgMS         *float64                          `json:"latency_avg_ms"`
+	TTFTAvgMS            *float64                          `json:"ttft_avg_ms"`
+	Tokens               usageEventTokenPayload            `json:"tokens"`
+	CacheReadRate        *float64                          `json:"cache_read_rate"`
+	KnownCostUSD         float64                           `json:"known_cost_usd"`
+	UnpricedCount        int64                             `json:"unpriced_count"`
+	ProvisionalCostCount int64                             `json:"cost_provisional_count,omitempty"`
+	PendingCostCount     int64                             `json:"cost_pending_count,omitempty"`
+	Sources              []usageSessionSourcePayload       `json:"sources"`
+	Models               []usageSessionModelPayload        `json:"models"`
+	HealthBuckets        []usageSessionHealthBucketPayload `json:"health_buckets,omitempty"`
 }
 type usageSessionsResponse struct {
 	Sessions   []usageSessionPayload `json:"sessions"`
@@ -156,7 +158,7 @@ func registerUsageSessionsRoute(router gin.IRoutes, usage service.UsageProvider,
 			if !row.FirstActivity.IsZero() {
 				firstActivity = timeutil.FormatStorageTime(row.FirstActivity)
 			}
-			item := usageSessionPayload{ID: usageSessionOpaqueID(row.APIGroupKey + "\x00" + row.RootSessionID), RootSessionID: row.RootSessionID, FirstActivity: firstActivity, LastActivity: timeutil.FormatStorageTime(row.LatestActivity), APIKey: usageEventAPIKeyLabel(row.APIGroupKey, keyInfos), SubagentCount: row.SubagentCount, TotalCount: row.TotalCount, SuccessCount: row.SuccessCount, FailedCount: row.FailedCount, LatencyAvgMS: row.LatencyAvgMS, TTFTAvgMS: row.TTFTAvgMS, Tokens: usageEventTokenPayload{InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, ReasoningTokens: row.ReasoningTokens, CacheReadTokens: row.CacheReadTokens, CacheCreationTokens: row.CacheCreationTokens, TotalTokens: row.TotalTokens}, CacheReadRate: row.CacheReadRate, KnownCostUSD: row.KnownCostUSD, UnpricedCount: row.UnpricedCount, Sources: make([]usageSessionSourcePayload, 0, len(row.Sources)), Models: make([]usageSessionModelPayload, 0, len(row.Models))}
+			item := usageSessionPayload{ID: usageSessionOpaqueID(row.APIGroupKey + "\x00" + row.RootSessionID), RootSessionID: row.RootSessionID, FirstActivity: firstActivity, LastActivity: timeutil.FormatStorageTime(row.LatestActivity), APIKey: usageEventAPIKeyLabel(row.APIGroupKey, keyInfos), SubagentCount: row.SubagentCount, TotalCount: row.TotalCount, SuccessCount: row.SuccessCount, FailedCount: row.FailedCount, LatencyAvgMS: row.LatencyAvgMS, TTFTAvgMS: row.TTFTAvgMS, Tokens: usageEventTokenPayload{InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, ReasoningTokens: row.ReasoningTokens, CacheReadTokens: row.CacheReadTokens, CacheCreationTokens: row.CacheCreationTokens, TotalTokens: row.TotalTokens}, CacheReadRate: row.CacheReadRate, KnownCostUSD: row.KnownCostUSD, UnpricedCount: row.UnpricedCount, ProvisionalCostCount: row.ProvisionalCostCount, PendingCostCount: row.PendingCostCount, Sources: make([]usageSessionSourcePayload, 0, len(row.Sources)), Models: make([]usageSessionModelPayload, 0, len(row.Models))}
 			if row.ClientID != "" {
 				item.Client = &usageSessionClientPayload{ID: row.ClientID, Name: row.ClientName}
 			}

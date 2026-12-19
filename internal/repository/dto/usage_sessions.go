@@ -14,6 +14,10 @@ type UsageSessionQuery struct {
 	UpperEventID   int64
 	AfterTimestamp *time.Time
 	AfterEventID   int64
+	// IncludeArchive 只由服务端锁定的 Key 范围设置；会话关系、计数与指标同时读取归档行。
+	IncludeArchive bool
+	// OwnerLocked 只由服务端锁定范围设置；只有锁定读取按 final/provisional 聚合已知费用并计数待定价。
+	OwnerLocked bool
 }
 
 type UsageSessionMetrics struct {
@@ -31,6 +35,8 @@ type UsageSessionMetrics struct {
 	TotalTokens         int64
 	KnownCostUSD        float64
 	UnpricedCount       int64
+	ProvisionalCostCount int64
+	PendingCostCount    int64
 }
 
 type UsageSessionSource struct {

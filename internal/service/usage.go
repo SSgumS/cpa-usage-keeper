@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -51,9 +52,19 @@ func usageServiceContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func (s *usageService) resolveAPIGroupKey(ctx context.Context, apiKeyID string) (string, error) {
+// ErrOwnerScopeRequired 表示服务端锁定的 Key 范围为空；Coworker 读取必须失败闭合，不能当作全部 Key。
+var ErrOwnerScopeRequired = errors.New("owner api group key is required")
+
+func (s *usageService) resolveAPIGroupKey(ctx context.Context, filter servicedto.UsageFilter) (string, error) {
+	if filter.OwnerAPIGroupKey != nil {
+		owner := strings.TrimSpace(*filter.OwnerAPIGroupKey)
+		if owner == "" {
+			return "", ErrOwnerScopeRequired
+		}
+		return owner, nil
+	}
 	ctx = usageServiceContext(ctx)
-	apiKeyID = strings.TrimSpace(apiKeyID)
+	apiKeyID := strings.TrimSpace(filter.APIKeyID)
 	if apiKeyID == "" {
 		return "", nil
 	}
@@ -71,18 +82,19 @@ func (s *usageService) resolveAPIGroupKey(ctx context.Context, apiKeyID string) 
 // GetUsageOverview 解析请求的 Key 范围后读取完整汇总桶与窄边界事件的已存费用，不重新计价。
 func (s *usageService) GetUsageOverview(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageOverviewSnapshot, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
 	overview, err := repository.BuildUsageOverviewWithFilterAndRecentCache(s.db.WithContext(ctx), repodto.UsageQueryFilter{
-		Range:        filter.Range,
-		CustomUnit:   filter.CustomUnit,
-		StartTime:    filter.StartTime,
-		EndTime:      filter.EndTime,
-		EndExclusive: filter.EndExclusive,
-		QueryNow:     filter.QueryNow,
-		APIGroupKey:  apiGroupKey,
+		Range:          filter.Range,
+		CustomUnit:     filter.CustomUnit,
+		StartTime:      filter.StartTime,
+		EndTime:        filter.EndTime,
+		EndExclusive:   filter.EndExclusive,
+		QueryNow:       filter.QueryNow,
+		APIGroupKey:    apiGroupKey,
+		IncludeArchive: filter.OwnerAPIGroupKey != nil,
 	}, s.recentUsage)
 	if err != nil {
 		return nil, err
@@ -111,7 +123,7 @@ func (s *usageService) GetUsageOverview(ctx context.Context, filter servicedto.U
 // GetUsageOverviewComparisons 按请求 Key 范围读取已存四维费用，比较与普通总览共用时间边界。
 func (s *usageService) GetUsageOverviewComparisons(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageOverviewSnapshot, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +136,7 @@ func (s *usageService) GetUsageOverviewComparisons(ctx context.Context, filter s
 		EndExclusive:   filter.EndExclusive,
 		QueryNow:       filter.QueryNow,
 		APIGroupKey:    apiGroupKey,
+		IncludeArchive: filter.OwnerAPIGroupKey != nil,
 	}, s.recentUsage)
 	if err != nil {
 		return nil, err
@@ -134,7 +147,7 @@ func (s *usageService) GetUsageOverviewComparisons(ctx context.Context, filter s
 // GetUsageActivity 用统一时间条件选择档位；today/yesterday 额外保留本地自然日边界。
 func (s *usageService) GetUsageActivity(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageActivitySnapshot, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +281,7 @@ func usageActivityGrain(window servicedto.UsageActivityWindow) (entities.UsageAc
 // GetUsageOverviewRealtime 从近期缓存或窄窗事件读取已存费用，并保留实时请求与 Token 的原筛选口径。
 func (s *usageService) GetUsageOverviewRealtime(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageOverviewRealtime, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +289,7 @@ func (s *usageService) GetUsageOverviewRealtime(ctx context.Context, filter serv
 		RealtimeWindow:  filter.RealtimeWindow,
 		RealtimeEndTime: filter.RealtimeEndTime,
 		APIGroupKey:     apiGroupKey,
+		IncludeArchive:  filter.OwnerAPIGroupKey != nil,
 	}, s.recentUsage)
 	if err != nil {
 		return nil, err
@@ -502,7 +516,7 @@ func mapRealtimeCacheLevel(points []repodto.RealtimeCacheLevelPointRecord) []ser
 // GetAnalysis 在授权 Key 范围内读取已存小时／日费用；映射沿用原自然日、Token和身份视图。
 func (s *usageService) GetAnalysis(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.AnalysisSnapshot, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -513,6 +527,7 @@ func (s *usageService) GetAnalysis(ctx context.Context, filter servicedto.UsageF
 		EndTime:      filter.EndTime,
 		EndExclusive: filter.EndExclusive,
 		APIGroupKey:  apiGroupKey,
+		OwnerScoped:  filter.OwnerAPIGroupKey != nil,
 	})
 	if err != nil {
 		return nil, err
@@ -522,7 +537,7 @@ func (s *usageService) GetAnalysis(ctx context.Context, filter servicedto.UsageF
 
 func (s *usageService) GetAnalysisLatency(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.AnalysisLatencyDiagnostics, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -691,7 +706,7 @@ func mapAnalysisCompositionRecord(item repodto.AnalysisCompositionRecord) servic
 // 每次调用固定当前价格 Snapshot 只显示风格，不按现价重算；NULL／非法费用错误向上返回。
 func (s *usageService) ListUsageEvents(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageEventsPage, error) {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -713,6 +728,7 @@ func (s *usageService) ListUsageEvents(ctx context.Context, filter servicedto.Us
 		AuthIndex:       filter.AuthIndex,
 		AuthType:        filter.AuthType,
 		APIGroupKey:     apiGroupKey,
+		IncludeArchive:  filter.OwnerAPIGroupKey != nil,
 		Result:          filter.Result,
 	}, s.pricing.Snapshot())
 	if err != nil {
@@ -754,6 +770,8 @@ func (s *usageService) ListUsageEvents(ctx context.Context, filter servicedto.Us
 			TotalTokens:          row.TotalTokens,
 			CostUSD:              row.CostUSD,
 			CostAvailable:        row.CostAvailable,
+			CostStatus:           row.CostStatus,
+			CostMicroUSD:         row.CostMicroUSD,
 			PricingStyle:         row.PricingStyle,
 		})
 	}
@@ -764,21 +782,22 @@ func (s *usageService) ListUsageEvents(ctx context.Context, filter servicedto.Us
 // 每次导出固定当前 Snapshot 只显示风格；NULL／非法费用及 emit 错误向上返回。
 func (s *usageService) StreamUsageEvents(ctx context.Context, filter servicedto.UsageFilter, emit func(servicedto.UsageEventRecord) error) error {
 	ctx = usageServiceContext(ctx)
-	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter.APIKeyID)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
 	if err != nil {
 		return err
 	}
 	return repository.StreamUsageEventsWithFilter(s.db.WithContext(ctx), repodto.UsageQueryFilter{
-		Range:        filter.Range,
-		CustomUnit:   filter.CustomUnit,
-		StartTime:    filter.StartTime,
-		EndTime:      filter.EndTime,
-		EndExclusive: filter.EndExclusive,
-		Model:        filter.Model,
-		AuthIndex:    filter.AuthIndex,
-		AuthType:     filter.AuthType,
-		APIGroupKey:  apiGroupKey,
-		Result:       filter.Result,
+		Range:          filter.Range,
+		CustomUnit:     filter.CustomUnit,
+		StartTime:      filter.StartTime,
+		EndTime:        filter.EndTime,
+		EndExclusive:   filter.EndExclusive,
+		Model:          filter.Model,
+		AuthIndex:      filter.AuthIndex,
+		AuthType:       filter.AuthType,
+		APIGroupKey:    apiGroupKey,
+		IncludeArchive: filter.OwnerAPIGroupKey != nil,
+		Result:         filter.Result,
 	}, func(row repodto.UsageEventRecord) error {
 		return emit(servicedto.UsageEventRecord{
 			EffectiveServiceTier: row.EffectiveServiceTier,
@@ -817,6 +836,8 @@ func (s *usageService) StreamUsageEvents(ctx context.Context, filter servicedto.
 			TotalTokens:          row.TotalTokens,
 			CostUSD:              row.CostUSD,
 			CostAvailable:        row.CostAvailable,
+			CostStatus:           row.CostStatus,
+			CostMicroUSD:         row.CostMicroUSD,
 			PricingStyle:         row.PricingStyle,
 
 			CacheCreationShortTokens: row.CacheCreationShortTokens,
@@ -828,17 +849,44 @@ func (s *usageService) StreamUsageEvents(ctx context.Context, filter servicedto.
 // Request Event Log 的 model 筛选项只应用调用方传入的时间窗口；独立筛选项接口当前传空 filter。
 func (s *usageService) ListUsageEventFilterOptions(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageEventFilterOptions, error) {
 	ctx = usageServiceContext(ctx)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
 	options, err := repository.ListUsageEventFilterOptionsWithFilter(s.db.WithContext(ctx), repodto.UsageQueryFilter{
-		Range:        filter.Range,
-		CustomUnit:   filter.CustomUnit,
-		StartTime:    filter.StartTime,
-		EndTime:      filter.EndTime,
-		EndExclusive: filter.EndExclusive,
+		Range:          filter.Range,
+		CustomUnit:     filter.CustomUnit,
+		StartTime:      filter.StartTime,
+		EndTime:        filter.EndTime,
+		EndExclusive:   filter.EndExclusive,
+		APIGroupKey:    apiGroupKey,
+		IncludeArchive: filter.OwnerAPIGroupKey != nil,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &servicedto.UsageEventFilterOptions{Models: options.Models}, nil
+}
+
+// ListUsageEventOwnerFilterOptions 为锁定的单一 Key 范围返回模型与 auth_index 候选值，覆盖热表与归档。
+func (s *usageService) ListUsageEventOwnerFilterOptions(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageEventOwnerFilterOptions, error) {
+	ctx = usageServiceContext(ctx)
+	apiGroupKey, err := s.resolveAPIGroupKey(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	options, err := repository.ListUsageEventOwnerFilterOptionsWithFilter(s.db.WithContext(ctx), repodto.UsageQueryFilter{
+		Range:        filter.Range,
+		CustomUnit:   filter.CustomUnit,
+		StartTime:    filter.StartTime,
+		EndTime:      filter.EndTime,
+		EndExclusive: filter.EndExclusive,
+		APIGroupKey:  apiGroupKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &servicedto.UsageEventOwnerFilterOptions{Models: options.Models, AuthIndexes: options.AuthIndexes}, nil
 }
 
 // mapAnalysisModelSpeed 透传同次 rollup 读取的显示组及 sum/count，不触发额外查询。

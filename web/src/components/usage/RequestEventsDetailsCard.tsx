@@ -7,6 +7,7 @@ import React, {
   useState,
   type ReactNode,
 } from 'react';
+import { resolveUsageCost } from './usageCostStatus';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
@@ -339,6 +340,8 @@ export interface RequestEventsDetailsCardProps {
   onResultFilterChange: (result: string) => void;
   onImportOpen?: () => void;
   onExport?: (format: RequestEventExportFormat) => void;
+  // Coworker surfaces never offer bulk export, so the control is not rendered rather than shown disabled.
+  hideBulkExport?: boolean;
   importExportDisabled?: boolean;
   onVisibleColumnIdsChange?: (columnIds: RequestEventColumnId[]) => void;
   onColumnOrderChange?: (columnIds: RequestEventColumnId[]) => void;
@@ -743,6 +746,7 @@ export function RequestEventsDetailsCard({
   onResultFilterChange,
   onImportOpen,
   onExport,
+  hideBulkExport = false,
   importExportDisabled = false,
   onVisibleColumnIdsChange,
   onColumnOrderChange,
@@ -815,8 +819,9 @@ export function RequestEventsDetailsCard({
       const userAgent = String(event.user_agent ?? '').trim() || '-';
       const executorType = String(event.executor_type ?? '').trim() || '-';
       // 费用及可用状态来自后端持久化结果；前端只展示，不按当前价格重新计算。
-      const costAvailable = event.cost_available === true;
-      const cost = costAvailable ? Math.max(toNumber(event.cost_usd), 0) : null;
+      const costView = resolveUsageCost(event);
+      const costAvailable = costView.usd !== null;
+      const cost = costView.usd === null ? null : Math.max(costView.usd, 0);
       const pricingStyle = event.pricing_style === 'claude'
         ? t('usage_stats.credentials_detail_pricing_style_claude')
         : event.pricing_style === 'openai'
@@ -881,7 +886,12 @@ export function RequestEventsDetailsCard({
         cacheReadRate: formatCacheReadRate(cacheReadTokens, inputTokens),
         cost,
         costAvailable,
-        costLabel: costAvailable && cost !== null ? formatUsd(cost) : '-',
+        // Explicit coworker cost_status labels provisional, pending and unknown; Admin rows keep the '-' fallback.
+        costLabel: cost !== null
+          ? (costView.status === 'provisional' ? `${formatUsd(cost)} · ${t('coworker.cost.provisional')}` : formatUsd(cost))
+          : costView.status === 'pending' ? t('coworker.cost.pending')
+            : costView.status === 'unknown' && 'cost_status' in event ? t('coworker.cost.unknown')
+              : '-',
         pricingStyle,
         executorType,
       };
@@ -1318,7 +1328,7 @@ export function RequestEventsDetailsCard({
     [columnDefinitions]
   );
 
-  const requestEventsHelp = t('usage_stats.request_events_help');
+  const requestEventsHelp = t(hideBulkExport ? 'usage_stats.request_events_help_read_only' : 'usage_stats.request_events_help');
   const hasActiveFilters =
     modelFilter !== ALL_FILTER ||
     sourceFilter !== ALL_FILTER ||
@@ -1384,13 +1394,13 @@ export function RequestEventsDetailsCard({
                 <span>{t('usage_stats.import')}</span>
               </MainActionButton>
             )}
-            <RequestEventsExportMenu
+            {!hideBulkExport && <RequestEventsExportMenu
               label={t('usage_stats.export')}
               csvLabel={t('usage_stats.export_csv')}
               jsonLabel={t('usage_stats.export_json')}
               exportingFormat={exportingFormat}
               onExport={importExportDisabled ? undefined : onExport}
-            />
+            />}
           </div>
         }
       >

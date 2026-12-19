@@ -29,6 +29,10 @@ type UsageQueryFilter struct {
 	AuthIndex   string
 	AuthType    string
 	APIGroupKey string
+	// IncludeArchive 只由服务端锁定的 Key 范围设置，使事件读取同时覆盖热表与归档；Admin 保持热表范围。
+	IncludeArchive bool
+	// OwnerScoped 只由服务端锁定的 Key 范围设置；Analysis 不再要求该 Key 存在本地 CPA 记录。
+	OwnerScoped bool
 	Result      string
 }
 

@@ -242,13 +242,31 @@ func NewRouter(
 		coworkerProtected := apiV1.Group("/coworker")
 		coworkerProtected.Use(authHandler.coworkerMiddleware())
 		coworkerProtected.Use(coworkerRoleRequiredMiddleware())
-		registerCoworkerUsageRoutes(coworkerProtected, coworkerProviders.DB, coworkerProviders.SyncState, coworkerProviders.SyncStaleAfter, func() CoworkerSyncStatus {
+		registerCoworkerQuotaRoutes(coworkerProtected, coworkerProviders)
+		coworkerProtected.Use(coworkerOwnerContextMiddleware())
+		registerCoworkerScopedUsageRoutes(coworkerProtected, coworkerUsageDeps{
+			db:         coworkerProviders.DB,
+			usage:      usageProvider,
+			keys:       cpaAPIKeyProvider,
+			stateStore: coworkerProviders.SyncState,
+			staleAfter: coworkerProviders.SyncStaleAfter,
+			syncStatus: func() CoworkerSyncStatus {
+				if coworkerProviders.SyncStatus == nil {
+					return CoworkerSyncStatus{}
+				}
+				return coworkerProviders.SyncStatus()
+			},
+		})
+		coworkerUsage := apiV1.Group("/coworker/usage")
+		coworkerUsage.Use(authHandler.coworkerMiddleware())
+		coworkerUsage.Use(coworkerRoleRequiredMiddleware())
+		registerCoworkerUsageStatusRoute(coworkerUsage, coworkerProviders.SyncState, coworkerProviders.SyncStaleAfter, func() CoworkerSyncStatus {
 			if coworkerProviders.SyncStatus == nil {
 				return CoworkerSyncStatus{}
 			}
 			return coworkerProviders.SyncStatus()
-		})
-		registerCoworkerQuotaRoutes(coworkerProtected, coworkerProviders)
+		}, cpaAPIKeyProvider)
+		registerCoworkerModelsRoutes(coworkerUsage, modelsProvider, coworkerProviders.Upstream)
 	}
 
 	registerStaticRoutes(router, appGroup, staticFS, authConfig.FrameAncestorOrigins, basePath, nil)

@@ -361,6 +361,8 @@ export interface UsageSession {
   cache_read_rate: number | null
   known_cost_usd: number
   unpriced_count: number
+  cost_provisional_count?: number
+  cost_pending_count?: number
   sources: UsageSessionSource[]
   models: UsageSessionModel[]
 }
@@ -1313,4 +1315,21 @@ export interface UsageFilterWindow {
   startMs?: number
   endMs?: number
   windowMinutes?: number
+}
+
+export interface SyncFreshnessLane {
+  source_table: string;
+  last_success_at: string | null;
+  stale: boolean;
+}
+
+export type SyncFreshnessState = 'awaiting_first_sync' | 'fresh' | 'stale';
+
+export interface SyncFreshness {
+  state?: SyncFreshnessState;
+  source_available?: boolean;
+  last_attempt_at?: string | null;
+  lanes: SyncFreshnessLane[];
+  stale: boolean;
+  error?: string;
 }

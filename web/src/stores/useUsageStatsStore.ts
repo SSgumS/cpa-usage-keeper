@@ -1,8 +1,12 @@
 import { create } from 'zustand';
 import { ApiError, fetchUsageOverview, fetchUsageOverviewRealtime } from '@/lib/api';
+import { fetchCoworkerUsageOverview, fetchCoworkerUsageOverviewRealtime } from '@/lib/coworkerUsageApi';
 import type { OverviewRealtimeBlock, OverviewRealtimeWindow, UsageCustomRangeUnit, UsageOverviewResponse, UsageRangeRequest, UsageTimeRange } from '@/lib/types';
 
 export const USAGE_STATS_STALE_TIME_MS = 60_000;
+
+// coworker snapshots never share cache keys with Admin/key-viewer reads of the same range.
+export type UsageTransport = 'admin' | 'coworker';
 
 interface LoadUsageStatsOptions {
   onLoaded?: (response: UsageOverviewResponse) => void;
@@ -13,6 +17,7 @@ interface LoadUsageStatsOptions {
   start?: string;
   end?: string;
   apiKeyId?: string;
+  transport?: UsageTransport;
 }
 
 interface LoadUsageStatsRealtimeOptions {
@@ -20,6 +25,7 @@ interface LoadUsageStatsRealtimeOptions {
   staleTimeMs?: number;
   apiKeyId?: string;
   realtimeWindow?: OverviewRealtimeWindow;
+  transport?: UsageTransport;
   onLoaded?: (response: OverviewRealtimeBlock) => void;
 }
 
@@ -47,11 +53,13 @@ let activeRealtimeRequest: Promise<void> | null = null;
 let activeRealtimeRequestKey: string | null = null;
 let activeRealtimeRequestController: AbortController | null = null;
 
-export const buildUsageStatsQueryKey = (request: UsageRangeRequest, apiKeyId?: string): string =>
-  `${request.range}:${request.unit ?? ''}:${request.start ?? ''}:${request.end ?? ''}:${apiKeyId ?? ''}`;
+const transportKeyPrefix = (transport: UsageTransport): string => (transport === 'coworker' ? 'coworker|' : '');
 
-const buildRealtimeQueryKey = (apiKeyId?: string, realtimeWindow?: OverviewRealtimeWindow): string =>
-  `${apiKeyId ?? ''}:${realtimeWindow ?? ''}`;
+export const buildUsageStatsQueryKey = (request: UsageRangeRequest, apiKeyId?: string, transport: UsageTransport = 'admin'): string =>
+  `${transportKeyPrefix(transport)}${request.range}:${request.unit ?? ''}:${request.start ?? ''}:${request.end ?? ''}:${apiKeyId ?? ''}`;
+
+const buildRealtimeQueryKey = (apiKeyId?: string, realtimeWindow?: OverviewRealtimeWindow, transport: UsageTransport = 'admin'): string =>
+  `${transportKeyPrefix(transport)}${apiKeyId ?? ''}:${realtimeWindow ?? ''}`;
 
 export const useUsageStatsStore = create<UsageStatsState>((set, get) => ({
   usage: null,
@@ -75,11 +83,12 @@ export const useUsageStatsStore = create<UsageStatsState>((set, get) => ({
       start,
       end,
       apiKeyId,
+      transport = 'admin',
     } = options;
     const { lastRefreshedAt, loading, usage, lastQueryKey } = get();
     const now = Date.now();
     const request: UsageRangeRequest = { range, unit, start, end };
-    const queryKey = buildUsageStatsQueryKey(request, apiKeyId);
+    const queryKey = buildUsageStatsQueryKey(request, apiKeyId, transport);
     const overviewFresh = Boolean(!force && usage && lastRefreshedAt && lastQueryKey === queryKey && now - lastRefreshedAt < staleTimeMs);
 
     if (overviewFresh) {
@@ -104,7 +113,9 @@ export const useUsageStatsStore = create<UsageStatsState>((set, get) => ({
 
     activeOverviewRequest = (async () => {
       try {
-        const overview = await fetchUsageOverview(request, controller.signal, apiKeyId);
+        const overview = transport === 'coworker'
+          ? await fetchCoworkerUsageOverview(request, controller.signal)
+          : await fetchUsageOverview(request, controller.signal, apiKeyId);
         if (activeOverviewRequestController !== controller) return;
         set({
           usage: overview,
@@ -147,11 +158,12 @@ export const useUsageStatsStore = create<UsageStatsState>((set, get) => ({
       staleTimeMs = USAGE_STATS_STALE_TIME_MS,
       apiKeyId,
       realtimeWindow,
+      transport = 'admin',
       onLoaded,
     } = options;
     const { lastRealtimeRefreshedAt, realtimeLoading, realtime, lastRealtimeQueryKey, realtimeError, lastRealtimeErrorQueryKey } = get();
     const now = Date.now();
-    const realtimeQueryKey = buildRealtimeQueryKey(apiKeyId, realtimeWindow);
+    const realtimeQueryKey = buildRealtimeQueryKey(apiKeyId, realtimeWindow, transport);
     const realtimeFresh = Boolean(!force && realtime && lastRealtimeRefreshedAt && lastRealtimeQueryKey === realtimeQueryKey && now - lastRealtimeRefreshedAt < staleTimeMs);
 
     if (realtimeFresh) {
@@ -180,11 +192,13 @@ export const useUsageStatsStore = create<UsageStatsState>((set, get) => ({
 
     activeRealtimeRequest = (async () => {
       try {
-        const nextRealtime = await fetchUsageOverviewRealtime({
-          signal: controller.signal,
-          apiKeyId,
-          window: realtimeWindow,
-        });
+        const nextRealtime = transport === 'coworker'
+          ? await fetchCoworkerUsageOverviewRealtime({ signal: controller.signal, window: realtimeWindow })
+          : await fetchUsageOverviewRealtime({
+            signal: controller.signal,
+            apiKeyId,
+            window: realtimeWindow,
+          });
         if (activeRealtimeRequestController !== controller) return;
         set({
           realtime: nextRealtime,

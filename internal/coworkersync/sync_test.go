@@ -10,10 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"cpa-usage-keeper/internal/config"
 	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/repository"
 	"cpa-usage-keeper/internal/timeutil"
 	_ "github.com/mattn/go-sqlite3"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -119,30 +120,22 @@ func insertSourceIdentity(t *testing.T, db *sql.DB, id int64, name string) {
 	}
 }
 
+// openTestCoworkerDB opens the production schema, including the aggregation checkpoints and
+// rollup tables that rollup repair reads and writes during sync.
 func openTestCoworkerDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "coworker.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	db, err := repository.OpenDatabase(config.Config{SQLitePath: path})
 	if err != nil {
 		t.Fatalf("open coworker db: %v", err)
 	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatalf("load coworker sql db: %v", err)
-	}
 	t.Cleanup(func() {
-		if err := sqlDB.Close(); err != nil {
-			t.Errorf("close coworker db: %v", err)
+		if sqlDB, err := db.DB(); err == nil {
+			if err := sqlDB.Close(); err != nil {
+				t.Errorf("close coworker db: %v", err)
+			}
 		}
 	})
-	if err := db.AutoMigrate(
-		&entities.UsageEvent{},
-		&entities.CoworkerSyncState{},
-		&entities.CoworkerUsageIdentity{},
-		&entities.CoworkerPricingSnapshot{},
-	); err != nil {
-		t.Fatalf("automigrate coworker schema: %v", err)
-	}
 	return db
 }
 

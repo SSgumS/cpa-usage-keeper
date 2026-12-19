@@ -55,6 +55,8 @@ type UsageEventRecord struct {
 	TotalTokens          int64
 	CostUSD              float64
 	CostAvailable        bool
+	CostStatus           string
+	CostMicroUSD         *int64
 	PricingStyle         string
 
 	CacheCreationShortTokens *int64

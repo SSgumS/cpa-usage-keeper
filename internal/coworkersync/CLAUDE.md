@@ -17,6 +17,9 @@ Read-only sync from incumbent Main SQLite into Coworker SQLite: the only compone
 | `diskspace_unix.go` | Statfs free-space probe for staging checks | Changing staging space checks on Unix |
 | `diskspace_windows.go` | GetDiskFreeSpaceEx free-space probe for staging checks | Changing staging space checks on Windows |
 | `upsert.go` | Idempotent source_event_id upsert preserving immutable cost columns | Changing event insert or conflict handling |
+| `rollup_repair.go` | Aggregation coordination for corrected event buckets | Changing replay or reconciliation |
+| `coworker_read_test.go`, `replay_drift_test.go` | Dashboard reads and replay corrections | Verifying owner totals after sync |
+| `coworker_rollup_owner_test.go`, `coworker_realtime_freshness_test.go` | Rollup totals after owner moves and deletions; realtime freshness without a recent cache | Verifying rollup repair or read freshness changes |
 | `README.md` | Isolation invariants, overlap evidence, failure posture | Understanding why sync behaves this way |
 | `sync_test.go` | Sync round, upsert, and cursor tests | Verifying sync behavior changes |
 | `source_outage_test.go` | Lazy source open, outage recovery, same-file guard, bounded warmup tests | Verifying source independence behavior |

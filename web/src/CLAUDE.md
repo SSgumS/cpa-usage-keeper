@@ -18,7 +18,7 @@ React application shell: routing, startup gate, and global styles.
 
 | Directory | Contents (WHAT) | Read When (WHEN) |
 | --- | --- | --- |
-| `features/coworker/` | Six coworker pages, shell, and API client | Changing coworker UI |
+| `features/coworker/` | Seven coworker routes, shared dashboard integration, balance and connected accounts | Changing coworker UI |
 | `features/key-viewer/` | API-key viewer pages | Changing key-viewer UI |
 | `lib/` | API client, types, shared helpers | Changing shared client code |
 | `pages/` | Admin pages (usage, login, startup) | Changing admin UI |

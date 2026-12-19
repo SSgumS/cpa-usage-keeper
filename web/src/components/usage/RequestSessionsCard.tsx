@@ -16,8 +16,31 @@ import { calculateHealthActivityLevel } from '@/utils/usage/health';
 import { RequestEventsTokenMetric, RequestEventsReasoningMetric, RequestEventsCacheMetric, formatSessionActivityRange } from './RequestEventMetrics';
 import { SessionClientIcon, type SessionTooltipActions } from './SessionClientIcon';
 import { SessionComposition } from './SessionComposition';
+import { sessionCostPresentation } from './sessionCostPresentation';
 import shared from './RequestEvents.module.scss';
 import styles from './RequestSessionsCard.module.scss';
+
+function SessionCostCell({ session, coworker }: { session: UsageSession; coworker: boolean }) {
+  const { t } = useTranslation();
+  if (!coworker) {
+    return (
+      <>
+        <span className={shared.requestEventsStackedPrimary}>{session.unpriced_count === session.total_count ? '-' : formatUsd(session.known_cost_usd)}</span>
+        {session.unpriced_count > 0 && <span className={shared.requestEventsStackedSecondary}>{t('usage_stats.request_sessions_unpriced', { count: session.unpriced_count })}</span>}
+      </>
+    );
+  }
+  const presentation = sessionCostPresentation(session);
+  return (
+    <>
+      <span className={shared.requestEventsStackedPrimary}>{presentation.amount ? formatUsd(session.known_cost_usd) : '-'}</span>
+      {session.unpriced_count > 0 && <span className={shared.requestEventsStackedSecondary}>{t('usage_stats.request_sessions_unpriced', { count: session.unpriced_count })}</span>}
+      {presentation.pending && <span className={shared.requestEventsStackedSecondary}>{t('usage_stats.request_sessions_cost_pending', { count: session.cost_pending_count ?? 0 })}</span>}
+      {presentation.partial && <span className={shared.requestEventsStackedSecondary}>{t('usage_stats.request_sessions_cost_partial')}</span>}
+      {presentation.provisional && <span className={shared.requestEventsStackedSecondary}>{t('usage_stats.request_sessions_cost_provisional')}</span>}
+    </>
+  );
+}
 
 function SessionID({ value, onNotify }: { value: string; onNotify?: (kind: 'success' | 'error', message: string) => void }) {
   const { t } = useTranslation();
@@ -215,6 +238,8 @@ function SessionRequestHealthCell({
 
 export interface RequestSessionsCardProps {
   active?: boolean;
+  // Coworker totals are scoped to the owner and include archived requests, so the Admin exclusion copy is not shown.
+  coworker?: boolean;
   sessions: UsageSession[];
   totalCount: number;
   loading: boolean;
@@ -227,7 +252,7 @@ export interface RequestSessionsCardProps {
   onCopyNotice?: (kind: 'success' | 'error', message: string) => void;
 }
 
-export function RequestSessionsCard({ active = true, sessions, totalCount, loading, loadingMore, hasMore, error, loadMoreError, onLoadMore, onRetry, onCopyNotice }: RequestSessionsCardProps) {
+export function RequestSessionsCard({ active = true, coworker = false, sessions, totalCount, loading, loadingMore, hasMore, error, loadMoreError, onLoadMore, onRetry, onCopyNotice }: RequestSessionsCardProps) {
   const { t } = useTranslation();
   const viewport = useRef<HTMLDivElement>(null);
   const {
@@ -260,7 +285,7 @@ export function RequestSessionsCard({ active = true, sessions, totalCount, loadi
   const metric = (value: number, label: string) => ({ value: formatCompactTokenValue(value), fullValue: value.toLocaleString(), label: t(`usage_stats.${label}`) });
   const errorText = error === 'COSTS_BUSY' ? t('usage_stats.costs_busy') : error;
   const loadMoreErrorText = loadMoreError === 'COSTS_BUSY' ? t('usage_stats.costs_busy') : loadMoreError;
-  const requestSessionsHelp = t('usage_stats.request_sessions_help');
+  const requestSessionsHelp = t(coworker ? 'usage_stats.request_sessions_help_coworker' : 'usage_stats.request_sessions_help');
 
   return <Card className={shared.requestEventsCard} variant="flush" data-request-sessions-card title={t('usage_stats.request_sessions_title')}
     titleMeta={
@@ -324,8 +349,7 @@ export function RequestSessionsCard({ active = true, sessions, totalCount, loadi
                 <div className={shared.requestEventsCacheMetrics}><RequestEventsCacheMetric operation="read" {...metric(session.tokens.cache_read_tokens, 'cache_read_tokens')} /><RequestEventsCacheMetric operation="write" {...metric(session.tokens.cache_creation_tokens, 'cache_creation_tokens')} /></div>
               </td>
               <td className={stacked}>
-                <span className={shared.requestEventsStackedPrimary}>{session.unpriced_count === session.total_count ? '-' : formatUsd(session.known_cost_usd)}</span>
-                {session.unpriced_count > 0 && <span className={shared.requestEventsStackedSecondary}>{t('usage_stats.request_sessions_unpriced', { count: session.unpriced_count })}</span>}
+                <SessionCostCell session={session} coworker={Boolean(coworker)} />
               </td>
             </tr>;
           })}</tbody>

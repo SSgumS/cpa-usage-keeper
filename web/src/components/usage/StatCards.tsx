@@ -19,6 +19,8 @@ import {
 import { sparklineOptions } from '@/utils/usage/chartConfig';
 import type { UsageOverviewPayload, UsagePayload } from './hooks/useUsageData';
 import type { SparklineBundle } from './hooks/useSparklines';
+import type { CostCoverageSummary } from './coworkerCostCoverage';
+import { overviewCostPresentation } from './coworkerCostPresentation';
 import { CountUpText } from './FirstRevealMotion';
 import { buildDailyAverageMetrics, DailyAverageCard } from './DailyAverageCard';
 import styles from './OverviewActivity.module.scss';
@@ -38,6 +40,8 @@ interface StatCardData {
 export interface StatCardsProps {
   usage: UsageOverviewPayload | null;
   loading: boolean;
+  // undefined: Admin, where cost is shown as reported. null: coworker coverage still loading.
+  costCoverage?: CostCoverageSummary | null;
   dailyAverageUsage: UsageOverviewPayload | null;
   reserveDailyAverage: boolean;
   enterReady?: boolean;
@@ -112,10 +116,14 @@ export function buildStatCardMetrics({ usage }: { usage: UsageOverviewPayload | 
       cacheReadTokens,
       inputTokens,
     },
-    totalCost: usage.summary.total_cost ?? 0,
+    totalCost: overviewTotalCostUSD(usage.summary),
     costAvailable: usage.summary.cost_available === true,
   };
 }
+
+// Coworker overview summaries carry micro-USD; Admin summaries carry the USD total_cost.
+const overviewTotalCostUSD = (summary: { total_cost?: number; cost_micro_usd?: number }): number =>
+  typeof summary.cost_micro_usd === 'number' ? summary.cost_micro_usd / 1_000_000 : summary.total_cost ?? 0
 
 const formatLocaleInteger = (value: number): string => Math.round(value).toLocaleString();
 const formatPercentValue = (value: number): string => `${formatFixedTwoDecimals(value)}%`;
@@ -123,6 +131,7 @@ const formatPercentValue = (value: number): string => `${formatFixedTwoDecimals(
 export function StatCards({
   usage,
   loading,
+  costCoverage,
   dailyAverageUsage,
   reserveDailyAverage,
   enterReady = true,
@@ -137,6 +146,19 @@ export function StatCards({
     () => buildStatCardMetrics({ usage }),
     [usage]
   );
+  const coverageAwareCost = costCoverage !== undefined;
+  const costPresentation = overviewCostPresentation({
+    costAvailable,
+    coverage: costCoverage ?? null,
+    coverageRequired: coverageAwareCost,
+  });
+  const costNoticeKeys = !coverageAwareCost || costCoverage === null
+    ? []
+    : [
+        ...(costPresentation.amount ? [] : ['usage_stats.cost_unpriced_only']),
+        ...(costPresentation.partial ? ['usage_stats.cost_partial'] : []),
+        ...(costPresentation.provisional ? ['usage_stats.cost_provisional'] : []),
+      ];
 
   useEffect(() => {
     // 等浏览器完成当前布局后再切换展开态，让首次出现和范围切换都能触发卡片布局动画。
@@ -282,7 +304,7 @@ export function StatCards({
       accent: '#f59e0b',
       accentSoft: 'rgba(245, 158, 11, 0.18)',
       accentBorder: 'rgba(245, 158, 11, 0.32)',
-      value: loading ? '-' : (
+      value: loading ? '-' : coverageAwareCost && !costPresentation.amount ? '—' : (
         <CountUpText active={firstReveal} value={totalCost} format={formatUsd} />
       ),
       meta: (
@@ -291,7 +313,12 @@ export function StatCards({
             {t('usage_stats.total_tokens')}:{' '}
             {loading ? '-' : formatCompactNumber(usageSnapshot?.total_tokens ?? 0)}
           </span>
-          {!costAvailable && (
+          {coverageAwareCost && costNoticeKeys.map((noticeKey) => (
+            <span key={noticeKey} className={`${styles.statMetaItem} ${styles.statSubtle}`}>
+              {t(noticeKey)}
+            </span>
+          ))}
+          {!coverageAwareCost && !costAvailable && (
             <span className={`${styles.statMetaItem} ${styles.statSubtle}`}>
               {t('usage_stats.cost_need_price')}
             </span>

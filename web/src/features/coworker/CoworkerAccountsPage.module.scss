@@ -1,0 +1,332 @@
+@use '../../styles/variables' as *;
+@use '../../styles/mixins' as *;
+
+// Categorical slots are the validated dataviz palette (light surface #f0eee8,
+// white #ffffff, dark surface #1d1b18). Slots are assigned by backend identity and
+// never cycled; the neutral "Other" slice is not a categorical slot.
+.routingSection {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.routingHint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.flagList {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--warning-color, $warning-color);
+}
+
+.routingGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+
+.routingPanel {
+  --routing-slot-1: #257de0;
+  --routing-slot-2: #f47230;
+  --routing-slot-3: #00b894;
+  --routing-slot-4: #f2a600;
+  --routing-slot-5: #ee7fac;
+  --routing-slot-6: #008a17;
+  --routing-slot-7: #6a4ce2;
+  --routing-other: var(--text-secondary);
+
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--keeper-subcard-radius);
+  background: var(--bg-primary);
+}
+
+:global([data-theme='dark']) .routingPanel {
+  --routing-slot-1: #338ced;
+  --routing-slot-2: #e76624;
+  --routing-slot-3: #00a888;
+  --routing-slot-4: #d28e05;
+  --routing-slot-5: #e24d8b;
+  --routing-slot-6: #0aac23;
+  --routing-slot-7: #9887ef;
+}
+
+.routingPanelTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.routingBody {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  min-width: 0;
+}
+
+.routingChart {
+  align-self: center;
+  flex: 0 0 auto;
+  width: 132px;
+  height: 132px;
+  overflow: visible;
+}
+
+@media (max-width: 560px) {
+  .routingBody { flex-direction: row; align-items: center; }
+  .routingChart { width: 88px; height: 88px; }
+  .chartCaption { display: none; }
+  .routingChart .chartValue { font-size: 20px; }
+}
+
+.ringTrack {
+  stroke: var(--border-color);
+}
+
+.chartValue {
+  font-size: 16px;
+  font-weight: 700;
+  fill: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.chartCaption {
+  font-size: 8px;
+  fill: var(--text-secondary);
+}
+
+.routingEmptyText {
+  margin: 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.routingNote {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warning-color, $warning-color);
+}
+
+.legend {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.legendItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: $radius-sm;
+  font-size: 12px;
+  cursor: default;
+
+  &[data-active='true'] {
+    background: var(--bg-hover);
+    box-shadow: inset 2px 0 0 currentColor;
+  }
+
+  &:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+}
+
+.swatch {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--routing-other);
+}
+
+.legendName {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.legendPercent {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 6px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.otherGroup {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.otherSummary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+
+  &:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+}
+
+.otherList {
+  margin: 4px 0 0 18px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.otherItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.standby {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+}
+
+.standbyTitle {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.routingSection,
+.accountGroup {
+  min-width: 0;
+}
+
+.accountCard {
+  min-width: 0;
+  overflow-wrap: anywhere;
+
+  :global(.card-header),
+  :global(.keeper-card-heading),
+  :global(.keeper-card-title-track),
+  :global(.keeper-card-title) {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+}
+
+.groupCount {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.badgeRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.badge {
+  padding: 2px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: $radius-full;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+
+  &[data-status='stale'],
+  &[data-status='unavailable'] {
+    color: var(--warning-color, $warning-color);
+    border-color: var(--warning-color, $warning-color);
+  }
+
+  &[data-status='error'] {
+    color: var(--error-color);
+    border-color: var(--error-color);
+  }
+}
+
+.badgeDisabled {
+  color: var(--error-color);
+  border-color: var(--error-color);
+}
+
+.modelBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.modelList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.modelChip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 2px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: $radius-sm;
+  background: var(--bg-secondary);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.modelToggle {
+  @include button-reset;
+  align-self: flex-start;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+}

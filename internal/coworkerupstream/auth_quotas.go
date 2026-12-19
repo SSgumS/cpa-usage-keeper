@@ -22,6 +22,9 @@ type ConnectedAccount struct {
 	Plan          string                 `json:"plan,omitempty"`
 	Windows       []ConnectedQuotaWindow `json:"windows"`
 	LastSuccessAt *time.Time             `json:"last_success_at,omitempty"`
+	// JoinAuthIndex is the server-side join key against the CPA inventory. It is
+	// never serialized, so it cannot reach the browser.
+	JoinAuthIndex string `json:"-"`
 }
 
 type ConnectedQuotaWindow struct {
@@ -52,25 +55,25 @@ type ConnectedAccountsPage struct {
 // pool-local usage detail and predictions are never copied out of the adapter —
 // only the viewer-safe subset crosses.
 type authQuotasWindow struct {
-	ID                         string     `json:"id"`
-	Label                      string     `json:"label"`
-	Scope                      string     `json:"scope"`
-	ScopeID                    string     `json:"scope_id,omitempty"`
-	Mode                       string     `json:"mode"`
-	Unit                       string     `json:"unit"`
-	Currency                   string     `json:"currency,omitempty"`
-	Used                       *float64   `json:"used,omitempty"`
-	Remaining                  *float64   `json:"remaining,omitempty"`
-	Limit                      *float64   `json:"limit,omitempty"`
-	UsedRatio                  *float64   `json:"used_ratio,omitempty"`
-	RemainingRatio             *float64   `json:"remaining_ratio,omitempty"`
-	ResetsAt                   *time.Time `json:"resets_at,omitempty"`
-	DurationSeconds            *int64     `json:"duration_seconds,omitempty"`
-	CycleStartAt               *time.Time `json:"cycle_start_at,omitempty"`
-	CycleStartSource           string     `json:"cycle_start_source,omitempty"`
-	Partial                    bool       `json:"partial,omitempty"`
-	LocalAttributionStatus     string     `json:"local_attribution_status"`
-	LocalUsage                 *struct {
+	ID                     string     `json:"id"`
+	Label                  string     `json:"label"`
+	Scope                  string     `json:"scope"`
+	ScopeID                string     `json:"scope_id,omitempty"`
+	Mode                   string     `json:"mode"`
+	Unit                   string     `json:"unit"`
+	Currency               string     `json:"currency,omitempty"`
+	Used                   *float64   `json:"used,omitempty"`
+	Remaining              *float64   `json:"remaining,omitempty"`
+	Limit                  *float64   `json:"limit,omitempty"`
+	UsedRatio              *float64   `json:"used_ratio,omitempty"`
+	RemainingRatio         *float64   `json:"remaining_ratio,omitempty"`
+	ResetsAt               *time.Time `json:"resets_at,omitempty"`
+	DurationSeconds        *int64     `json:"duration_seconds,omitempty"`
+	CycleStartAt           *time.Time `json:"cycle_start_at,omitempty"`
+	CycleStartSource       string     `json:"cycle_start_source,omitempty"`
+	Partial                bool       `json:"partial,omitempty"`
+	LocalAttributionStatus string     `json:"local_attribution_status"`
+	LocalUsage             *struct {
 		RequestCount          int64 `json:"request_count"`
 		InputTokens           int64 `json:"input_tokens"`
 		OutputTokens          int64 `json:"output_tokens"`
@@ -224,18 +227,25 @@ func validateAuthQuotasEnvelope(decoded authQuotasResponse, requestedPage, reque
 	return nil
 }
 
+// PseudonymFor derives the stable, non-reversible browser-facing account id
+// from an upstream identity pair; neither input is recoverable from the output.
+func PseudonymFor(authID, authIndex string) string {
+	sum := sha256.Sum256([]byte(authID + "|" + authIndex))
+	return "acct-" + hex.EncodeToString(sum[:])[:10]
+}
+
 // pseudonymize derives a stable pseudonym from the upstream identity without
 // exposing any part of it; the hash is not reversible and carries no index,
 // name, email, or path information.
 func pseudonymize(item authQuotasItem) ConnectedAccount {
-	sum := sha256.Sum256([]byte(item.AuthID + "|" + item.AuthIndex))
 	out := ConnectedAccount{
-		Pseudonym:     "acct-" + hex.EncodeToString(sum[:])[:10],
+		Pseudonym:     PseudonymFor(item.AuthID, item.AuthIndex),
 		Provider:      item.Provider,
 		Status:        item.Status,
 		Plan:          item.Plan,
 		LastSuccessAt: item.LastSuccessAt,
 		Windows:       make([]ConnectedQuotaWindow, 0, len(item.Windows)),
+		JoinAuthIndex: item.AuthIndex,
 	}
 	for _, window := range item.Windows {
 		out.Windows = append(out.Windows, ConnectedQuotaWindow{

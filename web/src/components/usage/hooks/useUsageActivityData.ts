@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, fetchKeyActivity, fetchUsageActivity } from '@/lib/api';
+import { fetchCoworkerUsageActivity } from '@/lib/coworkerUsageApi';
 import type { UsageActivityRequest, UsageActivityResponse, UsageTimeRange } from '@/lib/types';
 
 export interface UseUsageActivityDataOptions {
-  viewer: 'admin' | 'key';
+  viewer: 'admin' | 'key' | 'coworker';
   request: UsageActivityRequest;
   apiKeyId?: string;
   enabled?: boolean;
@@ -85,7 +86,9 @@ export function useUsageActivityData({
       try {
         const next = viewer === 'key'
           ? await fetchKeyActivity({ request: normalizedRequest, signal: controller.signal })
-          : await fetchUsageActivity({ request: normalizedRequest, apiKeyId: normalizedAPIKeyID, signal: controller.signal });
+          : viewer === 'coworker'
+            ? await fetchCoworkerUsageActivity({ request: normalizedRequest, signal: controller.signal })
+            : await fetchUsageActivity({ request: normalizedRequest, apiKeyId: normalizedAPIKeyID, signal: controller.signal });
         if (activeRequestRef.current !== activeRequest) return;
         setResponse(next);
         setResponseQueryKey(queryKey);

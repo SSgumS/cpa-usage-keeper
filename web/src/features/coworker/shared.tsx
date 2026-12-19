@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../components/ui/Button';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
-import type { CostStatus, CoworkerEvent, SyncFreshness } from './coworkerApi';
+import type { SyncFreshness } from '../../lib/types';
 import type { CoworkerResource } from './useCoworkerResource';
 import styles from './Coworker.module.scss';
 
@@ -42,54 +42,27 @@ export function SyncFreshnessBanner({ sync }: { sync?: SyncFreshness }) {
   );
 }
 
-export function eventCostStatus(event: Pick<CoworkerEvent, 'cost_status' | 'cost_available'>): CostStatus {
-  return event.cost_status ?? (event.cost_available ? 'final' : 'unknown');
-}
-
-export function formatCost(event: CoworkerEvent): string {
-  const status = eventCostStatus(event);
-  if ((status === 'unknown' || status === 'pending') || event.cost_micro_usd == null) return '—';
-  if (status === 'final' && !event.cost_available) return '—';
-  return `$${(event.cost_micro_usd / 1_000_000).toFixed(6)}`;
-}
-
-export function CostValue({ event }: { event: CoworkerEvent }) {
+export function RemainingMeter({ remaining, limit, showLabel = true, showPercent = true }: { remaining: number | null | undefined; limit: number | null | undefined; showLabel?: boolean; showPercent?: boolean }) {
   const { t } = useTranslation();
-  const status = eventCostStatus(event);
-  if (status === 'provisional') {
-    return (
-      <span className={styles.costStatus} title={t('coworker.cost.provisional_hint')}>
-        {formatCost(event)}
-        <span className={styles.costBadge}>{t('coworker.cost.provisional')}</span>
-      </span>
-    );
-  }
-  if (status === 'pending') {
-    return (
-      <span className={styles.costStatus} title={t('coworker.cost.pending_hint')}>
-        {t('coworker.cost.pending')}
-      </span>
-    );
-  }
-  if (status === 'unknown') {
-    return (
-      <span className={styles.costStatus} title={t('coworker.cost.unknown_hint')}>
-        {t('coworker.cost.unknown')}
-      </span>
-    );
-  }
-  return <span>{formatCost(event)}</span>;
+  if (remaining == null || limit == null || !Number.isFinite(remaining) || !Number.isFinite(limit) || limit <= 0) return null;
+  const rawPercent = remaining / limit * 100;
+  if (!Number.isFinite(rawPercent)) return null;
+  const percent = Math.max(0, Math.min(100, rawPercent));
+  let text = `${Number(percent.toFixed(2))}%`;
+  if (percent > 0 && percent < 0.01) text = '<0.01%';
+  if (percent < 100 && percent > 99.99) text = '>99.99%';
+  return (
+    <div className={styles.remainingMeter}>
+      {showPercent && <span>{showLabel ? `${t('coworker.remaining_percent')}: ${text}` : `${text} ${t('coworker.left')}`}</span>}
+      <div className={styles.remainingTrack} aria-hidden="true"><div className={styles.remainingFill} style={{ width: `${percent}%` }} /></div>
+    </div>
+  );
 }
 
-export function costCounters(counters: {
-  cost_provisional_count?: number;
-  cost_pending_count?: number;
-  cost_unknown_count?: number;
-}) {
-  const provisional = counters.cost_provisional_count ?? 0;
-  const pending = counters.cost_pending_count ?? 0;
-  const unknown = Math.max(0, (counters.cost_unknown_count ?? 0) - pending);
-  return { provisional, pending, unknown };
+export function SnapshotTime({ value, page }: { value?: string | null; page: 'balance' | 'accounts' }) {
+  const { t, i18n } = useTranslation();
+  if (!value || !Number.isFinite(Date.parse(value))) return null;
+  return <p className={styles.snapshotTime}>{t(`coworker.${page}.updated_at`)}: {new Date(value).toLocaleString(i18n?.resolvedLanguage || i18n?.language)}</p>;
 }
 
 export function formatMicroUsd(microUsd: number, digits = 4): string {

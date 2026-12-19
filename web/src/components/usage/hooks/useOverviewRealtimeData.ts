@@ -1,7 +1,7 @@
 import { useCallback, useEffect } from 'react';
 import { ApiError } from '@/lib/api';
 import type { OverviewRealtimeBlock, OverviewRealtimeWindow } from '@/lib/types';
-import { USAGE_STATS_STALE_TIME_MS, useUsageStatsStore } from '@/stores';
+import { USAGE_STATS_STALE_TIME_MS, useUsageStatsStore, type UsageTransport } from '@/stores/useUsageStatsStore';
 
 export interface UseOverviewRealtimeDataReturn {
   realtime: OverviewRealtimeBlock | null;
@@ -15,6 +15,7 @@ export interface UseOverviewRealtimeDataOptions {
   enabled?: boolean;
   apiKeyId?: string;
   realtimeWindow?: OverviewRealtimeWindow;
+  transport?: UsageTransport;
 }
 
 interface ResolveDisplayRealtimeOptions {
@@ -45,14 +46,14 @@ export function resolveDisplayRealtime({
 }
 
 export function useOverviewRealtimeData(options: UseOverviewRealtimeDataOptions = {}): UseOverviewRealtimeDataReturn {
-  const { onAuthRequired, enabled = true, apiKeyId, realtimeWindow } = options;
+  const { onAuthRequired, enabled = true, apiKeyId, realtimeWindow, transport = 'admin' } = options;
   const realtime = useUsageStatsStore((state) => state.realtime);
   const loading = useUsageStatsStore((state) => state.realtimeLoading);
   const storeError = useUsageStatsStore((state) => state.realtimeError);
   const lastRealtimeQueryKey = useUsageStatsStore((state) => state.lastRealtimeQueryKey);
   const lastRealtimeErrorQueryKey = useUsageStatsStore((state) => state.lastRealtimeErrorQueryKey);
   const loadUsageStatsRealtime = useUsageStatsStore((state) => state.loadUsageStatsRealtime);
-  const realtimeQueryKey = `${apiKeyId ?? ''}:${realtimeWindow ?? ''}`;
+  const realtimeQueryKey = `${transport === 'coworker' ? 'coworker|' : ''}${apiKeyId ?? ''}:${realtimeWindow ?? ''}`;
   const currentRealtime = resolveDisplayRealtime({
     realtime,
     lastRealtimeQueryKey,
@@ -67,6 +68,7 @@ export function useOverviewRealtimeData(options: UseOverviewRealtimeDataOptions 
         staleTimeMs: USAGE_STATS_STALE_TIME_MS,
         apiKeyId,
         realtimeWindow,
+        transport,
         onLoaded,
       });
     } catch (error) {
@@ -75,7 +77,7 @@ export function useOverviewRealtimeData(options: UseOverviewRealtimeDataOptions 
       }
       throw error;
     }
-  }, [apiKeyId, loadUsageStatsRealtime, onAuthRequired, realtimeWindow]);
+  }, [apiKeyId, loadUsageStatsRealtime, onAuthRequired, realtimeWindow, transport]);
 
   useEffect(() => {
     if (!enabled) {
@@ -87,12 +89,13 @@ export function useOverviewRealtimeData(options: UseOverviewRealtimeDataOptions 
       staleTimeMs: USAGE_STATS_STALE_TIME_MS,
       apiKeyId,
       realtimeWindow,
+      transport,
     }).catch((error) => {
       if (error instanceof ApiError && error.status === 401) {
         onAuthRequired?.();
       }
     });
-  }, [apiKeyId, enabled, loadUsageStatsRealtime, onAuthRequired, realtimeWindow]);
+  }, [apiKeyId, enabled, loadUsageStatsRealtime, onAuthRequired, realtimeWindow, transport]);
 
   return {
     realtime: currentRealtime,

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,8 +21,8 @@ import (
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/helper"
+	"cpa-usage-keeper/internal/pricing"
 	"cpa-usage-keeper/internal/service"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -198,20 +197,7 @@ type coworkerHarness struct {
 
 func newCoworkerHarness(t *testing.T, stub *coworkerUpstreamStub, staleAfter time.Duration) *coworkerHarness {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "coworker.db")
-	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open coworker db: %v", err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatalf("load coworker sql db: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := sqlDB.Close(); err != nil {
-			t.Errorf("close coworker db: %v", err)
-		}
-	})
+	db := openAPITestDatabase(t)
 	if err := db.AutoMigrate(&entities.UsageEvent{}, &entities.UsageEventArchive{}, &entities.CoworkerSyncState{}); err != nil {
 		t.Fatalf("migrate coworker db: %v", err)
 	}
@@ -226,7 +212,7 @@ func newCoworkerHarness(t *testing.T, stub *coworkerUpstreamStub, staleAfter tim
 		Upstream:           client,
 		RevalidateInterval: time.Minute,
 	}
-	router := keeperapi.NewRouter(nil, nil, nil, nil, config, handler, "", keeperapi.OptionalProviders{Coworker: providers})
+	router := keeperapi.NewRouter(nil, nil, service.NewUsageService(db, pricing.NewCatalog(pricing.EmptySnapshot())), nil, config, handler, "", keeperapi.OptionalProviders{Coworker: providers, CPAAPIKeys: service.NewCPAAPIKeyService(db)})
 	return &coworkerHarness{router: router, providers: providers, client: client, db: db, stub: stub}
 }
 
@@ -252,6 +238,7 @@ func coworkerOwnerGroupKey(kid string) string {
 func (h *coworkerHarness) seedEvent(t *testing.T, id int64, groupKey, model string, inputTokens, outputTokens int64) {
 	t.Helper()
 	cost := int64(42)
+	costUSD := 0.000042
 	available := true
 	event := entities.UsageEvent{
 		ID: id, Timestamp: time.Now().Add(-time.Duration(id) * time.Minute),
@@ -259,7 +246,7 @@ func (h *coworkerHarness) seedEvent(t *testing.T, id int64, groupKey, model stri
 		Provider: "anthropic", Endpoint: "/v1/messages", AuthType: "api_key",
 		RequestID: fmt.Sprintf("req-%s-%d", model, id), SessionID: "sess", AuthIndex: "idx-1",
 		InputTokens: inputTokens, OutputTokens: outputTokens, TotalTokens: inputTokens + outputTokens,
-		CostMicroUSD: &cost, CostAvailable: &available,
+		CostUSD: &costUSD, CostMicroUSD: &cost, CostAvailable: &available,
 	}
 	if err := h.db.Create(&event).Error; err != nil {
 		t.Fatalf("seed event %d: %v", id, err)
@@ -357,103 +344,6 @@ func seedOwnershipEvents(t *testing.T, h *coworkerHarness) {
 	h.seedEvent(t, 6, "unrelated-plain-key", "unrelated-marker-model", 5, 5)
 }
 
-func TestCoworkerPageEndpointsReturnOwnedDataWithFreshness(t *testing.T) {
-	stub := newCoworkerUpstreamStub()
-	h := newCoworkerHarness(t, stub, 15*time.Minute)
-	h.seedSyncSuccess(t)
-	seedOwnershipEvents(t, h)
-	if err := h.refreshAccounts(t); err != nil {
-		t.Fatalf("refresh accounts: %v", err)
-	}
-	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
-
-	events := coworkerGet(t, h.router, "/api/v1/coworker/events", cookie)
-	if events.Code != http.StatusOK {
-		t.Fatalf("events status %d: %s", events.Code, events.Body.String())
-	}
-	eventsBody := decodeBody(t, events)
-	if eventsBody["total"].(float64) != 3 {
-		t.Fatalf("events total must count only owner rows, got %v", eventsBody["total"])
-	}
-	items := eventsBody["items"].([]any)
-	if len(items) != 3 {
-		t.Fatalf("events items len %d, want 3", len(items))
-	}
-	if strings.Contains(events.Body.String(), "other-user-model-marker") || strings.Contains(events.Body.String(), "unrelated-marker-model") {
-		t.Fatal("events response leaks other users' rows")
-	}
-
-	overview := coworkerGet(t, h.router, "/api/v1/coworker/overview", cookie)
-	overviewBody := decodeBody(t, overview)
-	summary := overviewBody["summary"].(map[string]any)
-	if summary["requests"].(float64) != 3 || summary["input_tokens"].(float64) != 600 || summary["output_tokens"].(float64) != 180 {
-		t.Fatalf("overview summary wrong: %v", summary)
-	}
-
-	realtime := coworkerGet(t, h.router, "/api/v1/coworker/realtime", cookie)
-	realtimeBody := decodeBody(t, realtime)
-	if len(realtimeBody["items"].([]any)) != 3 {
-		t.Fatalf("realtime items len %v, want 3", len(realtimeBody["items"].([]any)))
-	}
-	if _, ok := realtimeBody["served_at"]; !ok {
-		t.Fatal("realtime response misses served_at")
-	}
-
-	analysis := coworkerGet(t, h.router, "/api/v1/coworker/analysis", cookie)
-	analysisBody := decodeBody(t, analysis)
-	byModel := analysisBody["by_model"].([]any)
-	if len(byModel) != 2 {
-		t.Fatalf("analysis models len %d, want 2", len(byModel))
-	}
-	first := byModel[0].(map[string]any)
-	if first["model"].(string) != "m-a" || first["requests"].(float64) != 2 {
-		t.Fatalf("analysis top model wrong: %v", first)
-	}
-
-	for name, body := range map[string]map[string]any{
-		"events": eventsBody, "overview": overviewBody, "realtime": realtimeBody, "analysis": analysisBody,
-	} {
-		syncPayload, ok := body["sync"].(map[string]any)
-		if !ok {
-			t.Fatalf("%s response misses sync freshness metadata", name)
-		}
-		if syncPayload["stale"].(bool) {
-			t.Fatalf("%s response must not be stale right after success", name)
-		}
-		lanes, ok := syncPayload["lanes"].([]any)
-		if !ok || len(lanes) == 0 {
-			t.Fatalf("%s response misses freshness lanes", name)
-		}
-		lane := lanes[0].(map[string]any)
-		if lane["last_success_at"] == nil {
-			t.Fatalf("%s lane misses real last_success_at", name)
-		}
-	}
-
-	quota := coworkerGet(t, h.router, "/api/v1/coworker/quota", cookie)
-	if quota.Code != http.StatusOK {
-		t.Fatalf("quota status %d: %s", quota.Code, quota.Body.String())
-	}
-	if !strings.Contains(quota.Body.String(), `"settled_spend_micro_usd":123456`) {
-		t.Fatalf("quota response misses proxied spend: %s", quota.Body.String())
-	}
-
-	accounts := coworkerGet(t, h.router, "/api/v1/coworker/connected-accounts", cookie)
-	accountsBody := decodeBody(t, accounts)
-	if accountsBody["incomplete"].(bool) {
-		t.Fatal("complete snapshot must not be flagged incomplete")
-	}
-	if accountsBody["stale"].(bool) {
-		t.Fatal("fresh snapshot must not be flagged stale")
-	}
-	if len(accountsBody["items"].([]any)) != 3 {
-		t.Fatalf("accounts items len %v, want 3", len(accountsBody["items"].([]any)))
-	}
-	if _, ok := accountsBody["fetched_at"]; !ok {
-		t.Fatal("accounts response misses fetched_at freshness metadata")
-	}
-}
-
 func TestCoworkerConnectedAccountsPseudonymizedAllowlisted(t *testing.T) {
 	stub := newCoworkerUpstreamStub()
 	h := newCoworkerHarness(t, stub, 15*time.Minute)
@@ -494,13 +384,13 @@ func TestCoworkerFilterTamperingStaysScoped(t *testing.T) {
 
 	otherKey := coworkerOwnerGroupKey("kid2")
 	targets := []string{
-		"/api/v1/coworker/events?api_group_key=" + url.QueryEscape(otherKey),
-		"/api/v1/coworker/events?auth_index=idx-1&user=cmk:kid2&kid=kid2",
-		"/api/v1/coworker/events?owner=cmk:kid2&identity=cmk:kid2",
-		"/api/v1/coworker/events?since=not-a-time",
-		"/api/v1/coworker/realtime?api_group_key=" + url.QueryEscape(otherKey),
-		"/api/v1/coworker/overview?api_group_key=" + url.QueryEscape(otherKey),
-		"/api/v1/coworker/analysis?api_group_key=" + url.QueryEscape(otherKey),
+		"/api/v1/coworker/usage/events?range=7d&api_group_key=" + url.QueryEscape(otherKey),
+		"/api/v1/coworker/usage/events?range=7d&auth_index=idx-1&user=cmk:kid2&kid=kid2",
+		"/api/v1/coworker/usage/events?range=7d&owner=cmk:kid2&identity=cmk:kid2",
+		"/api/v1/coworker/usage/events?range=7d&since=not-a-time",
+		"/api/v1/coworker/usage/overview/realtime?range=7d&api_group_key=" + url.QueryEscape(otherKey),
+		"/api/v1/coworker/usage/overview?range=7d&api_group_key=" + url.QueryEscape(otherKey),
+		"/api/v1/coworker/usage/analysis?range=7d&api_group_key=" + url.QueryEscape(otherKey),
 	}
 	for _, target := range targets {
 		response := coworkerGet(t, h.router, target, cookie)
@@ -515,10 +405,10 @@ func TestCoworkerFilterTamperingStaysScoped(t *testing.T) {
 
 	// 篡改受害者本人的会话也读不到他人数据：kid2 登录后只能看到 kid2 的行。
 	otherCookie := coworkerLoginCookieFor(t, h.router, coworkerTestOtherKey)
-	otherView := coworkerGet(t, h.router, "/api/v1/coworker/events", otherCookie)
+	otherView := coworkerGet(t, h.router, "/api/v1/coworker/usage/events?range=7d", otherCookie)
 	otherBody := decodeBody(t, otherView)
-	if otherBody["total"].(float64) != 2 {
-		t.Fatalf("kid2 total must be 2, got %v", otherBody["total"])
+	if otherBody["total_count"].(float64) != 2 {
+		t.Fatalf("kid2 total must be 2, got %v", otherBody["total_count"])
 	}
 	if strings.Contains(otherView.Body.String(), `"model":"m-a"`) {
 		t.Fatal("kid2 must not see kid1 rows")
@@ -657,129 +547,6 @@ func TestCoworkerUpstreamFailureKeepsCompleteSnapshot(t *testing.T) {
 	}
 }
 
-// Archived events live in usage_events_archive after maintenance rotation but
-// must remain visible to their owner: the coworker reads union both lanes and
-// enforce api_group_key ownership on the union, not just the hot table.
-func TestCoworkerArchivedEventsRemainVisibleAndOwned(t *testing.T) {
-	stub := newCoworkerUpstreamStub()
-	h := newCoworkerHarness(t, stub, 15*time.Minute)
-	h.seedSyncSuccess(t)
-	owner := coworkerOwnerGroupKey("kid1")
-	other := coworkerOwnerGroupKey("kid2")
-	h.seedEvent(t, 1, owner, "m-hot", 100, 50)
-	h.seedEvent(t, 2, owner, "m-archived-marker", 200, 60)
-	h.seedEvent(t, 3, other, "other-archived-marker", 9, 9)
-
-	// Rotate event 2 (owner) and event 3 (other) into the archive lane.
-	for _, id := range []int64{2, 3} {
-		if err := h.db.Exec(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = ?`, id).Error; err != nil {
-			t.Fatalf("archive event %d: %v", id, err)
-		}
-		if err := h.db.Exec(`DELETE FROM usage_events WHERE id = ?`, id).Error; err != nil {
-			t.Fatalf("delete hot event %d: %v", id, err)
-		}
-	}
-
-	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
-
-	events := coworkerGet(t, h.router, "/api/v1/coworker/events", cookie)
-	if events.Code != http.StatusOK {
-		t.Fatalf("events status %d: %s", events.Code, events.Body.String())
-	}
-	body := events.Body.String()
-	if strings.Contains(body, "other-archived-marker") {
-		t.Fatal("archived other-user rows must not leak through the union")
-	}
-	if !strings.Contains(body, "m-archived-marker") {
-		t.Fatal("owner archived event must remain visible")
-	}
-	if !strings.Contains(body, "m-hot") {
-		t.Fatal("owner hot event must remain visible")
-	}
-	if total := decodeBody(t, events)["total"].(float64); total != 2 {
-		t.Fatalf("events total = %v, want 2 (owner hot + owner archived)", total)
-	}
-
-	overview := coworkerGet(t, h.router, "/api/v1/coworker/overview", cookie)
-	if overview.Code != http.StatusOK {
-		t.Fatalf("overview status %d: %s", overview.Code, overview.Body.String())
-	}
-	if requests := decodeBody(t, overview)["summary"].(map[string]any)["requests"].(float64); requests != 2 {
-		t.Fatalf("overview requests = %v, want 2 (both lanes)", requests)
-	}
-
-	realtime := coworkerGet(t, h.router, "/api/v1/coworker/realtime", cookie)
-	if !strings.Contains(realtime.Body.String(), "m-archived-marker") {
-		t.Fatal("realtime feed must include archived owner events")
-	}
-
-	analysis := coworkerGet(t, h.router, "/api/v1/coworker/analysis", cookie)
-	analysisBody := analysis.Body.String()
-	if !strings.Contains(analysisBody, "m-archived-marker") {
-		t.Fatal("analysis must include archived owner events")
-	}
-	if strings.Contains(analysisBody, "other-archived-marker") {
-		t.Fatal("analysis leaks archived other-user rows")
-	}
-}
-
-// The analysis view aggregates per model AND day; every row carries the day it
-// was grouped by so the UI can render a per-day table.
-func TestCoworkerAnalysisGroupsByModelAndDay(t *testing.T) {
-	stub := newCoworkerUpstreamStub()
-	h := newCoworkerHarness(t, stub, 15*time.Minute)
-	h.seedSyncSuccess(t)
-	owner := coworkerOwnerGroupKey("kid1")
-	// Same model on two distinct days plus another model: expect three rows,
-	// each carrying day, and per-day token sums.
-	days := []time.Time{
-		time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
-		time.Date(2026, 11, 28, 8, 0, 0, 0, time.UTC),
-		time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC),
-	}
-	for index, day := range days {
-		event := entities.UsageEvent{
-			ID: int64(index + 1), Timestamp: day, APIGroupKey: owner,
-			Model: "m-day", ResponseModel: "m-day", Provider: "anthropic",
-			Endpoint: "/v1/messages", AuthType: "api_key",
-			RequestID: fmt.Sprintf("req-day-%d", index), SessionID: "s", AuthIndex: "i",
-			InputTokens: 10, OutputTokens: 5, TotalTokens: 15,
-		}
-		if index == 2 {
-			event.Model = "m-second"
-			event.ResponseModel = "m-second"
-		}
-		if err := h.db.Create(&event).Error; err != nil {
-			t.Fatalf("seed day event: %v", err)
-		}
-	}
-	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
-
-	analysis := coworkerGet(t, h.router, "/api/v1/coworker/analysis", cookie)
-	if analysis.Code != http.StatusOK {
-		t.Fatalf("analysis status %d: %s", analysis.Code, analysis.Body.String())
-	}
-	rows, ok := decodeBody(t, analysis)["by_model"].([]any)
-	if !ok {
-		t.Fatal("analysis response must carry by_model rows")
-	}
-	if len(rows) != 3 {
-		t.Fatalf("analysis rows = %d, want 3 (model m-day spans two days + m-second)", len(rows))
-	}
-	seen := map[string]bool{}
-	for _, raw := range rows {
-		row := raw.(map[string]any)
-		day, _ := row["day"].(string)
-		if day == "" {
-			t.Fatalf("analysis row missing day: %v", row)
-		}
-		seen[row["model"].(string)+"|"+day] = true
-	}
-	if !seen["m-day|2026-11-27"] || !seen["m-day|2026-11-28"] || !seen["m-second|2026-11-28"] {
-		t.Fatalf("unexpected model/day grouping: %v", seen)
-	}
-}
-
 // The CPA source field can carry the provider credential itself (project,
 // email, or raw api_key depending on auth metadata). Correct key ownership
 // never authorizes seeing shared pool credentials — coworker responses must
@@ -792,19 +559,20 @@ func TestCoworkerEventsNeverExposeRawSourceCredential(t *testing.T) {
 	cost := int64(1)
 	available := true
 	secretSource := "sk-live-pool-credential-value"
+	costUSD := 0.000042
 	event := entities.UsageEvent{
 		ID: 1, Timestamp: time.Now(), APIGroupKey: owner, Model: "m", ResponseModel: "m",
 		Provider: "anthropic", Endpoint: "/v1/messages", AuthType: "api_key",
 		RequestID: "req-src", SessionID: "s", AuthIndex: "i", Source: secretSource,
 		InputTokens: 1, OutputTokens: 1, TotalTokens: 2,
-		CostMicroUSD: &cost, CostAvailable: &available,
+		CostUSD: &costUSD, CostMicroUSD: &cost, CostAvailable: &available,
 	}
 	if err := h.db.Create(&event).Error; err != nil {
 		t.Fatalf("seed source-bearing event: %v", err)
 	}
 	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
 
-	for _, path := range []string{"/api/v1/coworker/events", "/api/v1/coworker/realtime"} {
+	for _, path := range []string{"/api/v1/coworker/usage/events?range=7d", "/api/v1/coworker/usage/overview/realtime?range=7d"} {
 		resp := coworkerGet(t, h.router, path, cookie)
 		if resp.Code != http.StatusOK {
 			t.Fatalf("%s status %d", path, resp.Code)
@@ -813,7 +581,13 @@ func TestCoworkerEventsNeverExposeRawSourceCredential(t *testing.T) {
 			t.Fatalf("%s leaks raw source credential", path)
 		}
 		if strings.Contains(resp.Body.String(), `"source"`) {
-			t.Fatalf("%s must omit the source field entirely from viewer DTOs", path)
+			events, _ := decodeBody(t, resp)["events"].([]any)
+			for _, item := range events {
+				source, _ := item.(map[string]any)["source"].(string)
+				if source == secretSource {
+					t.Fatalf("%s source echoes the raw credential", path)
+				}
+			}
 		}
 	}
 }

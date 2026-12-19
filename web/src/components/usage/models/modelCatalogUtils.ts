@@ -1,9 +1,30 @@
 import { providerBrandIconKey, type ProviderBrandIconKey } from '@/components/ProviderBrandIcon'
 import type { AvailableModel } from '@/lib/api'
+import type { CoworkerModelPrice, CoworkerModelsResponse } from '@/lib/coworkerUsageApi'
 
 export const MODEL_CATALOG_PREFERENCES_KEY = 'cpa-usage-keeper-models-preferences-v1'
 export interface ModelProvider { key: string; label: string; icon?: ProviderBrandIconKey }
 export interface CatalogModel extends AvailableModel { provider: ModelProvider }
+
+// Rates are matched by catalog model id only; the price block's own provider string is never used for display.
+export interface ModelPriceCatalog {
+  state: CoworkerModelsResponse['prices']['state']
+  items: ReadonlyMap<string, CoworkerModelPrice>
+}
+
+export function buildModelPriceCatalog(prices: CoworkerModelsResponse['prices']): ModelPriceCatalog {
+  return { state: prices.state, items: new Map(prices.items.map((item) => [item.model, item])) }
+}
+
+// Catalog prices are micro-USD per one million tokens.
+export function formatMicroUSDPerMillion(microUSD: number): string {
+  return `$${(microUSD / 1_000_000).toFixed(2)}`
+}
+
+// Per-image prices are micro-USD for a single image, so they need finer precision than per-million rates.
+export function formatMicroUSDPerImage(microUSD: number): string {
+  return `$${(microUSD / 1_000_000).toFixed(4)}`
+}
 
 const aliases: Record<string, string> = { anthropic: 'claude', google: 'gemini', 'google-ai': 'gemini', 'x-ai': 'xai', 'x.ai': 'xai' }
 const labels: Readonly<Record<string, string>> = {

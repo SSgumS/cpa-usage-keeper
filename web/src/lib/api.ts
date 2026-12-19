@@ -62,7 +62,7 @@ function realtimeBucketSecondsForWindow(window: OverviewRealtimeWindow): number 
   return 30
 }
 
-function normalizeOverviewRealtimeBlock(
+export function normalizeOverviewRealtimeBlock(
   block: Partial<OverviewRealtimeBlock> & {
     current_usage?: Partial<OverviewRealtimeBlock['current_usage']>;
   },
@@ -128,7 +128,7 @@ export function apiPath(path: string): string {
   return `${normalizeBasePath(window.__APP_BASE_PATH__)}/api/v1${normalizedPath}`
 }
 
-async function parseApiError(response: Response, fallback: string): Promise<never> {
+export async function parseApiError(response: Response, fallback: string): Promise<never> {
   let message = fallback
   let code: string | undefined
   let fields: PricingFieldError[] | undefined
@@ -371,7 +371,7 @@ export async function updateAuthSessionAlias(id: string, alias: string): Promise
   return response.json()
 }
 
-const buildUsageRangeParams = (request: UsageRangeRequest): URLSearchParams => {
+export const buildUsageRangeParams = (request: UsageRangeRequest): URLSearchParams => {
   const params = new URLSearchParams()
   params.set('range', resolveUsageRequestRange(request.range))
   if (request.unit) {
@@ -419,7 +419,7 @@ export interface FetchUsageActivityOptions {
   signal?: AbortSignal
 }
 
-const buildUsageActivityParams = (request: UsageActivityRequest): URLSearchParams => {
+export const buildUsageActivityParams = (request: UsageActivityRequest): URLSearchParams => {
   // 显式 Activity window 使用 window 参数；其余选择复用 Overview 的 range 参数。
   if ('window' in request) {
     const params = new URLSearchParams()
@@ -557,7 +557,7 @@ interface UsageEventRequestLogDownloadURLResponse {
   download_url?: string
 }
 
-function buildUsageEventsParams(request: UsageRangeRequest | undefined, options?: FetchUsageEventsOptions, includePagination = true): URLSearchParams {
+export function buildUsageEventsParams(request: UsageRangeRequest | undefined, options?: FetchUsageEventsOptions, includePagination = true): URLSearchParams {
   const params = request ? buildUsageRangeParams(request) : new URLSearchParams()
   if (includePagination && typeof options?.page === 'number' && Number.isFinite(options.page) && options.page > 0) {
     params.set('page', String(Math.floor(options.page)))

@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, fetchUsageOverviewComparisons, isCostsBusy, isUsageRangeBoundsConflict } from '@/lib/api'
+import { fetchCoworkerUsageOverviewComparisons } from '@/lib/coworkerUsageApi'
 import type { UsageCustomRangeUnit, UsageOverviewComparisons, UsageTimeRange } from '@/lib/types'
 import { buildUsageRangeQuery } from '@/utils/usage/rangeQuery'
-import { buildUsageStatsQueryKey } from '@/stores'
+import { buildUsageStatsQueryKey, type UsageTransport } from '@/stores/useUsageStatsStore'
 
 export interface UseUsageComparisonsDataOptions {
   onAuthRequired?: () => void
   onRangeBoundsConflict?: (error: unknown) => boolean
   enabled?: boolean
   keyViewer?: boolean
+  transport?: UsageTransport
   viewerIdentity?: object
   apiKeyId?: string
   range?: UsageTimeRange
@@ -23,7 +25,7 @@ interface LoadComparisonsOptions {
 }
 
 export function useUsageComparisonsData(options: UseUsageComparisonsDataOptions = {}) {
-  const { onAuthRequired, onRangeBoundsConflict, enabled = true, keyViewer = false, viewerIdentity, apiKeyId, range = 'today', customUnit, customStart, customEnd } = options
+  const { onAuthRequired, onRangeBoundsConflict, enabled = true, keyViewer = false, transport = 'admin', viewerIdentity, apiKeyId, range = 'today', customUnit, customStart, customEnd } = options
   const [comparisons, setComparisons] = useState<UsageOverviewComparisons | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -31,7 +33,7 @@ export function useUsageComparisonsData(options: UseUsageComparisonsDataOptions 
   const activeController = useRef<AbortController | null>(null)
   const loadedScope = useRef<{ queryKey: string; viewerIdentity?: object } | null>(null)
   const rangeQuery = useMemo(() => buildUsageRangeQuery({ range, customUnit, customStart, customEnd }), [customEnd, customStart, customUnit, range])
-  const queryKey = rangeQuery.valid ? buildUsageStatsQueryKey(rangeQuery, apiKeyId) : null
+  const queryKey = rangeQuery.valid ? buildUsageStatsQueryKey(rangeQuery, apiKeyId, transport) : null
 
   const loadComparisons = useCallback(async (options: LoadComparisonsOptions = {}) => {
     if (!rangeQuery.valid) return
@@ -43,7 +45,9 @@ export function useUsageComparisonsData(options: UseUsageComparisonsDataOptions 
     setLoading(true)
     setError('')
     try {
-      const nextComparisons = await fetchUsageOverviewComparisons(rangeQuery, { apiKeyId, keyViewer, signal: controller.signal })
+      const nextComparisons = transport === 'coworker'
+        ? await fetchCoworkerUsageOverviewComparisons(rangeQuery, { signal: controller.signal })
+        : await fetchUsageOverviewComparisons(rangeQuery, { apiKeyId, keyViewer, signal: controller.signal })
       if (sequence === requestSequence.current) {
         loadedScope.current = { queryKey: queryKey!, viewerIdentity }
         setComparisons(nextComparisons)
@@ -53,12 +57,12 @@ export function useUsageComparisonsData(options: UseUsageComparisonsDataOptions 
       if (controller.signal.aborted || sequence !== requestSequence.current) return
       if (isUsageRangeBoundsConflict(nextError) && onRangeBoundsConflict?.(nextError)) return
       if (nextError instanceof ApiError && nextError.status === 401) onAuthRequired?.()
-      setError(keyViewer && isCostsBusy(nextError) ? 'COSTS_BUSY' : nextError instanceof Error ? nextError.message : 'USAGE_COMPARISONS_LOAD_FAILED')
+      setError((keyViewer || transport === 'coworker') && isCostsBusy(nextError) ? 'COSTS_BUSY' : nextError instanceof Error ? nextError.message : 'USAGE_COMPARISONS_LOAD_FAILED')
     } finally {
       if (sequence === requestSequence.current) setLoading(false)
       if (sequence === requestSequence.current) activeController.current = null
     }
-  }, [apiKeyId, keyViewer, onAuthRequired, onRangeBoundsConflict, queryKey, rangeQuery, viewerIdentity])
+  }, [apiKeyId, keyViewer, onAuthRequired, onRangeBoundsConflict, queryKey, rangeQuery, transport, viewerIdentity])
 
   useEffect(() => {
     if (!enabled || !rangeQuery.valid) return

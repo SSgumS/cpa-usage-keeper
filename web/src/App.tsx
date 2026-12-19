@@ -287,7 +287,7 @@ function App() {
     <div className="app-frame" data-embed={isEmbeddedInCPAMC ? 'cpamc' : undefined} data-page={authState === 'unauthenticated' ? 'login' : undefined}>
       {authState === 'unauthenticated' && <LoginBackdrop />}
       <main className="app-main">{page}</main>
-      <AppFooter loadVersion={authState === 'authenticated'} />
+      <AppFooter loadVersion={authState === 'authenticated' && authRole !== 'coworker'} />
     </div>
   );
 }

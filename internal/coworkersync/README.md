@@ -29,7 +29,10 @@ Main SQLite; web request paths read only Coworker SQLite (ref: DL-002).
   both lanes (ref: DL-003).
 - After every committed batch the scheduler calls
   `NotifyUsageEventsCommitted`; raw insertion alone does not wake rollups or
-  quota aggregation (ref: DL-009).
+  quota aggregation (ref: DL-009). When replay changes an existing event's
+  aggregated projection, or reconciliation deletes missing events, affected
+  rollup buckets are repaired in the event transaction with aggregation paused.
+  Repair includes old and new timestamps and is bounded to affected buckets.
 - Event cost history is immutable: replayed conflicts update only
   source-mutable columns and never rewrite `cost_micro_usd`, the legacy
   aggregation-compatible `cost_usd` projection, `cost_available`, or

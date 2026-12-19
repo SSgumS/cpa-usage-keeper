@@ -6,7 +6,6 @@ import (
 	"sort"
 	"time"
 
-	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository/dto"
 	"cpa-usage-keeper/internal/timeutil"
 	"gorm.io/gorm"
@@ -28,7 +27,7 @@ func ResolveUsageSessionMembership(db *gorm.DB, filter dto.UsageSessionQuery) ([
 	}
 	candidates := make(map[usageSessionKey]bool)
 	for _, read := range usageEventTimeReads(filter.StartTime, filter.EndTime, !filter.EndExclusive) {
-		q := read.query(db.Model(&entities.UsageEvent{})).Where("id <= ? AND session_id <> '' AND parent_session_id IS NULL", filter.UpperEventID)
+		q := read.query(usageEventSource(db, filter.IncludeArchive)).Where("id <= ? AND session_id <> '' AND parent_session_id IS NULL", filter.UpperEventID)
 		if filter.APIGroupKey != "" {
 			q = q.Where("api_group_key = ?", filter.APIGroupKey)
 		}
@@ -42,7 +41,7 @@ func ResolveUsageSessionMembership(db *gorm.DB, filter dto.UsageSessionQuery) ([
 	}
 	// 根在窗口内有无父记录还不够：同一身份任一保留记录有父关系就不能作为根。
 	for api, ids := range byAPI {
-		edges, err := usageSessionParents(db, api, ids, filter.UpperEventID)
+		edges, err := usageSessionParents(db, api, ids, filter.UpperEventID, filter.IncludeArchive)
 		if err != nil {
 			return nil, err
 		}
@@ -74,7 +73,7 @@ func ResolveUsageSessionMembership(db *gorm.DB, filter dto.UsageSessionQuery) ([
 			for from := 0; from < len(parents); from += usageSessionSelectBatchSize {
 				to := min(from+usageSessionSelectBatchSize, len(parents))
 				var edges []usageSessionEdge
-				if err := db.Model(&entities.UsageEvent{}).Select("DISTINCT session_id, parent_session_id").Where("api_group_key = ? AND parent_session_id IN ? AND session_id <> '' AND id <= ?", api, parents[from:to], filter.UpperEventID).Scan(&edges).Error; err != nil {
+				if err := usageEventSource(db, filter.IncludeArchive).Select("DISTINCT session_id, parent_session_id").Where("api_group_key = ? AND parent_session_id IN ? AND session_id <> '' AND id <= ?", api, parents[from:to], filter.UpperEventID).Scan(&edges).Error; err != nil {
 					return nil, fmt.Errorf("load session descendants: %w", err)
 				}
 				newParents := make(map[string]string)
@@ -97,7 +96,7 @@ func ResolveUsageSessionMembership(db *gorm.DB, filter dto.UsageSessionQuery) ([
 				for id := range newParents {
 					ids = append(ids, id)
 				}
-				allParents, err := usageSessionParents(db, api, ids, filter.UpperEventID)
+				allParents, err := usageSessionParents(db, api, ids, filter.UpperEventID, filter.IncludeArchive)
 				if err != nil {
 					return nil, err
 				}
@@ -170,11 +169,11 @@ func scanUsageSessionRoots(query *gorm.DB, read usageEventTimeRead, candidates m
 	return rows.Err()
 }
 
-func usageSessionParents(db *gorm.DB, api string, ids []string, upperID int64) ([]usageSessionEdge, error) {
+func usageSessionParents(db *gorm.DB, api string, ids []string, upperID int64, archive bool) ([]usageSessionEdge, error) {
 	var result []usageSessionEdge
 	for from := 0; from < len(ids); from += usageSessionSelectBatchSize {
 		var rows []usageSessionEdge
-		if err := db.Model(&entities.UsageEvent{}).Select("DISTINCT session_id, parent_session_id").Where("api_group_key = ? AND session_id IN ? AND parent_session_id IS NOT NULL AND id <= ?", api, ids[from:min(from+usageSessionSelectBatchSize, len(ids))], upperID).Scan(&rows).Error; err != nil {
+		if err := usageEventSource(db, archive).Select("DISTINCT session_id, parent_session_id").Where("api_group_key = ? AND session_id IN ? AND parent_session_id IS NOT NULL AND id <= ?", api, ids[from:min(from+usageSessionSelectBatchSize, len(ids))], upperID).Scan(&rows).Error; err != nil {
 			return nil, fmt.Errorf("load session parents: %w", err)
 		}
 		result = append(result, rows...)

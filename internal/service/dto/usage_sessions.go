@@ -35,6 +35,8 @@ type UsageSessionRecord struct {
 	CacheReadRate                                                                                 *float64
 	KnownCostUSD                                                                                  float64
 	UnpricedCount                                                                                 int64
+	ProvisionalCostCount                                                                          int64
+	PendingCostCount                                                                              int64
 	Sources                                                                                       []UsageSessionSource
 	Models                                                                                        []UsageSessionModel
 	HealthBuckets                                                                                 []UsageSessionHealthBucket
