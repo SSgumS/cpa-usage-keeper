@@ -221,7 +221,8 @@ function New-PluginFixture {
     $app = Join-Path $root 'app'
     $targetDir = Join-Path $root 'plugins\windows\amd64'
     $staging = Join-Path $root 'staging'
-    New-Item -ItemType Directory -Force -Path $app, $targetDir, $staging | Out-Null
+    New-Item -ItemType Directory -Force -Path $targetDir, $staging | Out-Null
+    New-CoworkerProtectedDirectory -Path $app | Out-Null
     $script:CoworkerAppRoot = $app
     Reset-PluginMocks
     $script:m.StagingRoot = $staging
