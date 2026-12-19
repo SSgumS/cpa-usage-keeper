@@ -224,7 +224,6 @@ Check 'subnet check: inside connected Private subnet passes; Public, outside or 
 
 Check 'protected scope file: save, read back canonical; malformed, non-canonical, Any refused' {
     $dir = Join-Path $tempRoot 'protected-scope'
-    New-Item -ItemType Directory -Path $dir | Out-Null
     $path = Join-Path $dir 'network-scope.json'
     Save-CoworkerProtectedNetworkScope -Scope (ConvertTo-CoworkerNetworkScope -Text '192.168.10.0/24') -Path $path
     Expect ((Read-CoworkerProtectedNetworkScope -Path $path).Canonical -ceq '192.168.10.0/24') 'round trip failed'
@@ -238,9 +237,7 @@ Check 'protected scope file: save, read back canonical; malformed, non-canonical
 }
 
 Check 'ownership receipt: round trip; foreign owner refused' {
-    $dir = Join-Path $tempRoot 'receipt'
-    New-Item -ItemType Directory -Path $dir | Out-Null
-    $path = Join-Path $dir 'install-receipt.json'
+    $path = Join-Path $tempRoot 'receipt' 'install-receipt.json'
     Write-CoworkerOwnershipReceipt -Receipt @{ State = 'intent'; ServiceName = 'CPAUsageKeeperCoworker' } -Path $path
     $receipt = Read-CoworkerOwnershipReceipt -Path $path
     Expect ($receipt.State -ceq 'intent' -and $receipt.Owner -ceq 'Manage-CoworkerKeeper') 'round trip failed'
@@ -358,14 +355,16 @@ Check 'Main database: SQLite header, own database, and backup copy checks' {
     Expect-Throw { Assert-CoworkerBackupCopy -BackupPath $empty -SourcePath $good -Label 'backup' } 'SQLite header|empty'
     $copy = New-SqliteFixture -Path (Join-Path $root 'copy/app-copy.db')
     Expect ((Assert-CoworkerBackupCopy -BackupPath $copy -SourcePath $good -Label 'backup') -ceq (ConvertTo-CoworkerManagerPath -Path $copy)) 'valid copy refused'
-    Expect-Throw { Assert-CoworkerAbsoluteWindowsPath -Path 'relative.db' -Label 'path' } 'absolute'
+    $pathError = if ($IsWindows) { 'fully qualified path with a drive letter or UNC prefix' } else { 'absolute path' }
+    Expect-Throw { Assert-CoworkerAbsoluteWindowsPath -Path 'relative.db' -Label 'path' } $pathError
 }
 
 Check 'default Main database path comes from incumbent WORK_DIR, not a hardcoded user folder' {
     $entries = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
-    $entries['WORK_DIR'] = '/srv/work/'
+    $workDir = Join-Path $tempRoot 'incumbent-work'
+    $entries['WORK_DIR'] = $workDir + [IO.Path]::DirectorySeparatorChar
     $default = Get-CoworkerDefaultMainDatabasePath -Entries $entries
-    Expect ($default -ceq (Join-Path '/srv/work' 'app.db')) "default was '$default'"
+    Expect ($default -ceq (Join-Path $workDir 'app.db')) "default was '$default'"
     Expect ((Get-CoworkerDefaultMainDatabasePath -Entries ([System.Collections.Generic.Dictionary[string, string]]::new())) -eq '') 'no WORK_DIR should yield empty'
 }
 
