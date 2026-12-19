@@ -877,6 +877,16 @@ param([pscustomobject] $VerifiedPackage)
         $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
         Expect ($chosen -ceq 'v2.9.0-coworker-beta05') 'an empty answer must not select a default'
     }
+    Check 'release picker: a release list delivered as one nested array is flattened, as Invoke-RestMethod delivers it' {
+        $releases = @(
+            (New-FakeRelease -Tag 'v2.2.3-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.3-coworker-beta01'))
+            (New-FakeRelease -Tag 'v2.2.2-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.2-coworker-beta01'))
+        )
+        $nestedLister = { , $releases }.GetNewClosure()
+        Set-PromptAnswers @('1')
+        $chosen = Resolve-CoworkerGitHubTag -ReleaseLister $nestedLister -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
+        Expect ($chosen -ceq 'v2.2.3-coworker-beta01') "nested list chose '$chosen'"
+    }
     Check 'release picker: q cancels without a download, and an empty list refuses with local-mode guidance' {
         Set-PromptAnswers @('q')
         $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases @((New-FakeRelease -Tag 'v2.2.3-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.3-coworker-beta01')))) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
@@ -936,8 +946,16 @@ param([pscustomobject] $VerifiedPackage)
         Expect ((Get-Content -LiteralPath $env:COWORKER_TEST_DISPATCH_RECORD -Raw) -ceq $expected) 'local source path was not dispatched'
         Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases'))) 'local mode saved a release'
     }
-    Check 'source modes: an empty, invalid or unlisted mode answer stops before any network call' {
-        foreach ($answer in @('', '3', 'github')) {
+    Check 'source modes: an empty answer selects the GitHub download, 1 and 2 stay explicit' {
+        Set-PromptAnswers @('', '1', '2')
+        Expect ((Resolve-CoworkerSourceMode -Language 'en' -Prompt $scriptedPrompt) -ceq 'GitHub') 'Enter did not select GitHub'
+        Expect ((Resolve-CoworkerSourceMode -Language 'en' -Prompt $scriptedPrompt) -ceq 'GitHub') '1 did not select GitHub'
+        Expect ((Resolve-CoworkerSourceMode -Language 'en' -Prompt $scriptedPrompt) -ceq 'Local') '2 did not select Local'
+        Expect ((Get-CoworkerMessage -Language 'en' -Key 'SourcePrompt') -match 'Enter = 1') 'the English prompt does not name the default'
+        Expect ((Get-CoworkerMessage -Language 'fa' -Key 'SourcePrompt') -match 'Enter = 1') 'the Persian prompt does not name the default'
+    }
+    Check 'source modes: an invalid or unlisted mode answer stops before any network call' {
+        foreach ($answer in @('3', 'github')) {
             Set-PromptAnswers @($answer)
             $pd = New-ProgramDataSim "mode-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
             $message = Get-Refusal {

@@ -34,8 +34,8 @@ recovery set and current installs remain upgradeable.
   folder outside the installed application and work data, then run
   `pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1` from an elevated
   PowerShell 7.
-  - **Source modes.** After the language prompt the launcher asks for the source,
-    with no default: `1` downloads from the official GitHub release, `2` uses
+  - **Source modes.** After the language prompt the launcher asks for the source;
+    Enter selects `1`, which downloads from the official GitHub release, `2` uses
     local files. `-ReleaseTag <tag>` downloads that release directly, without a
     list query. `-PackagePath` or `-ChecksumPath` selects local files directly.
     `-ReleaseTag` cannot be combined with either local parameter. The launcher

@@ -19,7 +19,7 @@
       2  uses a local ZIP and checksum list, as before.
     -ReleaseTag downloads that release directly without the list query. -PackagePath or
     -ChecksumPath selects the local mode directly. -ReleaseTag cannot be combined with
-    either of them. Without parameters the launcher asks for the mode and has no default.
+    either of them. Without parameters the launcher asks for the mode; Enter selects 1, the GitHub download.
 
     Saved packages: a GitHub download is saved to ProgramData\CoworkerKeeperDeployment\releases\<tag>\
     only after it verifies. That folder is kept after the launcher exits, so the same pair
@@ -125,7 +125,7 @@ $script:Messages = @{
         ChecksumSibling   = 'A checksums.txt was found beside the ZIP: {0}. A file beside the ZIP is not trusted by itself. Type YES only if you obtained this list from the approved release source; press Enter to choose another file'
         NotFound          = 'File not found. Try again, or press Ctrl+C to stop.'
         RefusedReplaceable = "'{0}' is inside an installed application or work-data folder that this deployment replaces. Copy the ZIP and checksums.txt to a folder outside those locations and try again."
-        SourcePrompt      = 'Source: 1 = download from the official GitHub release (needs network), 2 = local ZIP and checksums.txt (no network). There is no default: type 1 or 2'
+        SourcePrompt      = 'Source: 1 = download from the official GitHub release (needs network), 2 = local ZIP and checksums.txt (no network). Enter = 1'
         SourceInvalid     = 'Enter 1 for the GitHub download or 2 for local files. No source was chosen, so nothing was changed.'
         MixedParameters   = '-ReleaseTag cannot be combined with -PackagePath or -ChecksumPath. Choose one source mode.'
         ReleasePicker     = 'Choose the release by number (newest first), or type q to cancel'
@@ -151,7 +151,7 @@ $script:Messages = @{
         ChecksumSibling   = 'checksums.txt کنار ZIP پیدا شد: {0}. فایلی که کنار ZIP باشد به‌تنهایی قابل اعتماد نیست. فقط اگر این فهرست را از منبع تأییدشده انتشار گرفته‌اید YES تایپ کنید؛ برای انتخاب فایل دیگر Enter بزنید'
         NotFound          = 'فایل پیدا نشد. دوباره تلاش کنید یا Ctrl+C را بزنید.'
         RefusedReplaceable = "مسیر '{0}' داخل پوشه نصب یا داده‌ای است که این استقرار آن را جایگزین می‌کند. ZIP و checksums.txt را به پوشه‌ای خارج از این مسیرها کپی کنید و دوباره تلاش کنید."
-        SourcePrompt      = 'منبع: 1 = دانلود از انتشار رسمی GitHub (نیازمند شبکه)، 2 = ZIP و checksums.txt محلی (بدون شبکه). پیش‌فرضی وجود ندارد؛ 1 یا 2 را تایپ کنید'
+        SourcePrompt      = 'منبع: 1 = دانلود از انتشار رسمی GitHub (نیازمند شبکه)، 2 = ZIP و checksums.txt محلی (بدون شبکه). Enter = 1'
         SourceInvalid     = 'فقط 1 (دانلود از GitHub) یا 2 (فایل‌های محلی) پذیرفته می‌شود. منبعی انتخاب نشد و چیزی تغییر نکرد.'
         MixedParameters   = '-ReleaseTag را نمی‌توان با -PackagePath یا -ChecksumPath ترکیب کرد. فقط یک حالت منبع انتخاب کنید.'
         ReleasePicker     = 'نسخه را با شماره انتخاب کنید (جدیدترین اول) یا q را برای لغو تایپ کنید'
@@ -475,7 +475,7 @@ function Resolve-CoworkerSourceMode {
     if ($PackagePath -or $ChecksumPath) { return 'Local' }
     $answer = ([string] (& $Prompt (Get-CoworkerMessage -Language $Language -Key 'SourcePrompt'))).Trim()
     switch ($answer) {
-        '1' { return 'GitHub' }
+        { $_ -ceq '' -or $_ -ceq '1' } { return 'GitHub' }
         '2' { return 'Local' }
         default { throw (Get-CoworkerMessage -Language $Language -Key 'SourceInvalid') }
     }
@@ -500,7 +500,10 @@ function Resolve-CoworkerGitHubTag {
         return $ReleaseTag
     }
     $list = { & $ReleaseLister }.GetNewClosure()
-    $releases = @(Invoke-CoworkerGitHubOperation -Operation $list -Language $Language -DelaySeconds $RetryDelaySeconds)
+    $received = @(Invoke-CoworkerGitHubOperation -Operation $list -Language $Language -DelaySeconds $RetryDelaySeconds)
+    # Invoke-RestMethod hands a JSON array back as one object, so the list can arrive nested one level deep.
+    # Flatten it, or the whole list reads as a single release with a joined tag.
+    $releases = @(foreach ($item in $received) { foreach ($release in @($item)) { $release } })
     $candidates = @(Get-CoworkerSortedReleaseCandidates -Releases $releases)
     if ($candidates.Count -eq 0) { throw (Get-CoworkerMessage -Language $Language -Key 'ReleaseNone') }
     $choice = Read-CoworkerReleaseChoice -Candidates $candidates -Prompt $Prompt -Language $Language
