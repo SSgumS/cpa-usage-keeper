@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -26,13 +27,22 @@ func seedSourceEvents(t *testing.T, db *sql.DB, events []seededEvent) {
 	}
 }
 
-// replaceSourceFile builds a complete replacement database beside sourcePath and
-// renames it over the original, so the running handle sees a different inode.
-func replaceSourceFile(t *testing.T, sourcePath string, withArchive bool, events []seededEvent) {
+func replaceSourceFile(t *testing.T, scheduler *Scheduler, sourcePath string, sourceDB *sql.DB, withArchive bool, events []seededEvent) {
 	t.Helper()
 	staging := filepath.Join(filepath.Dir(sourcePath), "replacement.db")
 	_, db := createSourceDBAt(t, staging, withArchive)
 	seedSourceEvents(t, db, events)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close replacement database: %v", err)
+	}
+	if err := sourceDB.Close(); err != nil {
+		t.Fatalf("close original database: %v", err)
+	}
+	// Windows blocks replacement while SQLite holds the file open. Elsewhere
+	// keep the reader alive to exercise detection of a changed file identity.
+	if runtime.GOOS == "windows" {
+		scheduler.dropSource()
+	}
 	if err := os.Rename(staging, sourcePath); err != nil {
 		t.Fatalf("replace source file: %v", err)
 	}
@@ -96,7 +106,7 @@ func TestRegressedReplacementFailsClosedAndPreservesLocalRows(t *testing.T) {
 		t.Fatalf("initial round: %v", err)
 	}
 
-	replaceSourceFile(t, sourcePath, false, []seededEvent{
+	replaceSourceFile(t, scheduler, sourcePath, sourceDB, false, []seededEvent{
 		{table: "usage_events", id: 1, requestID: "req-1"},
 		{table: "usage_events", id: 2, requestID: "req-2"},
 	})
@@ -130,7 +140,7 @@ func TestReusedIdentityAtCursorAnchorFailsClosed(t *testing.T) {
 		t.Fatalf("initial round: %v", err)
 	}
 
-	replaceSourceFile(t, sourcePath, false, []seededEvent{
+	replaceSourceFile(t, scheduler, sourcePath, sourceDB, false, []seededEvent{
 		{table: "usage_events", id: 1, requestID: "req-1"},
 		{table: "usage_events", id: 2, requestID: "req-2"},
 		{table: "usage_events", id: 3, requestID: "req-reused"},
@@ -159,7 +169,7 @@ func TestIdenticalRestoreAndArchiveMoveRemainContinuous(t *testing.T) {
 	}
 
 	// Hot-to-archive move keeps id 3; a new row arrives after the restore.
-	replaceSourceFile(t, sourcePath, true, []seededEvent{
+	replaceSourceFile(t, scheduler, sourcePath, sourceDB, true, []seededEvent{
 		{table: "usage_events", id: 1, requestID: "req-1"},
 		{table: "usage_events", id: 2, requestID: "req-2"},
 		{table: "usage_events_archive", id: 3, requestID: "req-3"},
