@@ -21,7 +21,8 @@ type seededEvent struct {
 
 func seedSourceEvents(t *testing.T, db *sql.DB, events []seededEvent) {
 	t.Helper()
-	base := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	// A restored cursor anchor must retain its timestamp even across slow sync rounds.
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, event := range events {
 		insertSourceEvent(t, db, event.table, event.id, base.Add(time.Duration(event.id)*time.Minute), "model-x", event.requestID)
 	}
