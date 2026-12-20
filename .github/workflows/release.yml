@@ -18,8 +18,10 @@ jobs:
     with:
       full: true
 
+  # Coworker beta prereleases ship binaries only; no image is built or pushed for them.
   docker:
     needs: ci
+    if: ${{ !contains(github.ref_name, '-beta') }}
     permissions:
       contents: read
       packages: write

@@ -22,6 +22,7 @@ type workflowStep struct {
 type releaseWorkflow struct {
 	On   map[string]yaml.Node `yaml:"on"`
 	Jobs map[string]struct {
+		If    string         `yaml:"if"`
 		Uses  string         `yaml:"uses"`
 		Needs yaml.Node      `yaml:"needs"`
 		With  map[string]any `yaml:"with"`
@@ -303,6 +304,17 @@ func TestCIHasNoBranchPushTrigger(t *testing.T) {
 		if _, ok := workflow.On[event]; !ok {
 			t.Errorf("CI is missing %s", event)
 		}
+	}
+}
+
+func TestBetaReleasesSkipDockerImage(t *testing.T) {
+	workflow := readReleaseWorkflow(t, "release.yml")
+	docker := workflow.Jobs["docker"]
+	if docker.If != "${{ !contains(github.ref_name, '-beta') }}" {
+		t.Errorf("docker job must be skipped for beta tags, got if=%q", docker.If)
+	}
+	if binaries := workflow.Jobs["binaries"]; binaries.If != "" {
+		t.Errorf("binaries must still run for beta tags, got if=%q", binaries.If)
 	}
 }
 
