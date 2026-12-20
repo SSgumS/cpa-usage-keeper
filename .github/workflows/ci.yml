@@ -192,22 +192,29 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      # Every check after the install runs even when an earlier one failed, so one CI cycle reports all frontend failures.
       - name: Install frontend dependencies
+        id: install
         run: npm --prefix ./web ci
 
       - name: Run frontend tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm --prefix ./web run test
 
       - name: Run frontend lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm --prefix ./web run lint
 
       - name: Run frontend typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm --prefix ./web run typecheck
 
       - name: Build frontend
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm --prefix ./web run build
 
       - name: Check static demo
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           python3 -m unittest discover -s scripts/demo/test -p '*_test.py'
           for zone in Asia/Shanghai America/Los_Angeles; do
