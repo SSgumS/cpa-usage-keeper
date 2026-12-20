@@ -215,7 +215,9 @@ func TestPublishChecksumStepRequiresLauncher(t *testing.T) {
 			if len(rows) != tc.wantRows {
 				t.Fatalf("checksum rows = %d, want %d: %q", len(rows), tc.wantRows, checksums)
 			}
-			if !strings.HasSuffix(rows[len(rows)-1], "  Start-CoworkerDeployment.ps1") {
+			// sha256sum from Git for Windows marks rows binary with " *" instead of two spaces.
+			last := rows[len(rows)-1]
+			if !strings.HasSuffix(last, "  Start-CoworkerDeployment.ps1") && !strings.HasSuffix(last, " *Start-CoworkerDeployment.ps1") {
 				t.Errorf("launcher row missing or misplaced: %q", rows)
 			}
 		})
