@@ -1531,11 +1531,21 @@ param([pscustomobject] $VerifiedPackage)
     # The parameter is not named $Tag: New-OnlineEntries reads the script's $tag by dynamic scope, so a local $Tag would shadow it.
     function New-LocalReleasePair {
         param([Parameter(Mandatory)] [string] $Folder, [Parameter(Mandatory)] [string] $VersionTag)
-        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        # A folder under <ProgramData>\CoworkerKeeperDeployment\releases is built the way the launcher saves it: restricted ACLs on every
+        # level, because the saved-release trust check rejects inherited rights and runner temp folders inherit broad ones.
+        $releasesParent = Split-Path -Parent $Folder
+        if ((Split-Path -Leaf $releasesParent) -ceq 'releases' -and (Split-Path -Leaf (Split-Path -Parent $releasesParent)) -ceq 'CoworkerKeeperDeployment') {
+            New-CoworkerProtectedReleasesRoot -ProgramDataRoot (Split-Path -Parent (Split-Path -Parent $releasesParent)) | Out-Null
+            New-CoworkerRestrictedDirectory -Path $Folder
+        }
+        else {
+            New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        }
         $zipName = "cpa-usage-keeper_${VersionTag}_windows_amd64.zip"
         $built = New-SyntheticZipFile -Name "build-$([guid]::NewGuid().ToString('N')).zip" -Entries (New-OnlineEntries -Version $VersionTag)
         $zipPath = Join-Path $Folder $zipName
-        Move-Item -LiteralPath $built -Destination $zipPath
+        Copy-Item -LiteralPath $built -Destination $zipPath
+        Remove-Item -LiteralPath $built
         $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $checksumPath = Join-Path $Folder 'checksums.txt'
         Write-ChecksumFile -Path $checksumPath -Lines @("$sha256  $zipName")
