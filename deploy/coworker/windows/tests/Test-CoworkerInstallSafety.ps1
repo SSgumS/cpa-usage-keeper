@@ -589,6 +589,9 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         $script:CoworkerAppRoot = Join-Path $locationsFixtureRoot 'app'
         $script:CoworkerProtectedStateRoot = Join-Path $locationsFixtureRoot 'state'
         $script:CoworkerDeploymentLocationsPath = Join-Path $script:CoworkerProtectedStateRoot 'deployment-locations.json'
+        # The real ProfileList never lists a temp folder, so Windows would refuse every record written with the fixture's ConfigRoot.
+        $fixtureProfileEntry = Join-Path $locationsFixtureRoot 'profile'
+        ${function:Get-CoworkerProfileListPaths} = { , @($fixtureProfileEntry) }.GetNewClosure()
         try { & $Body }
         finally {
             $script:CoworkerAppRoot = $originalLocationsState.AppRoot
@@ -798,7 +801,9 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             try { Assert-CoworkerLocationPath -Path $path -Label 'test path' | Out-Null } catch { $refusal = $_.Exception.Message }
             Expect ($refusal -match '8\.3') "8.3 path '$path' not refused with a short-name reason: $refusal"
         }
-        Expect ((Assert-CoworkerLocationPath -Path '/srv/long-name/app.db' -Label 'test path') -ceq '/srv/long-name/app.db') 'long-name path refused'
+        # Windows requires a drive letter, so the accepted long path must be platform-shaped.
+        $longPath = if ($IsWindows) { 'C:\srv\long-name\app.db' } else { '/srv/long-name/app.db' }
+        Expect ((Assert-CoworkerLocationPath -Path $longPath -Label 'test path') -ceq $longPath) 'long-name path refused'
     }
     Check 'locations record: UNC and 8.3 values are refused on read and on write' {
         Use-LocationsFixture {
