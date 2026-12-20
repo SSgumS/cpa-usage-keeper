@@ -154,20 +154,26 @@ jobs:
         shell: msys2 {0}
         run: go test ./cmd/... ./internal/...
 
+      # Runs even when the Go tests failed, so one CI cycle reports every failing suite instead of only the first.
       - name: Run coworker PowerShell offline suites
-        if: ${{ runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $suites = @(Get-ChildItem -LiteralPath 'deploy/coworker/windows/tests' -Filter 'Test-*.ps1' -File | Sort-Object Name)
           if ($suites.Count -eq 0) { throw 'No coworker PowerShell suites found under deploy/coworker/windows/tests.' }
+          $failedSuites = @()
           foreach ($suite in $suites) {
             Write-Host "::group::$($suite.Name)"
             pwsh -NoProfile -File $suite.FullName
             $suiteExitCode = $LASTEXITCODE
             Write-Host '::endgroup::'
-            if ($suiteExitCode -ne 0) { throw "$($suite.Name) failed with exit code $suiteExitCode." }
+            if ($suiteExitCode -ne 0) {
+              Write-Host "::error::$($suite.Name) failed with exit code $suiteExitCode."
+              $failedSuites += $suite.Name
+            }
           }
+          if ($failedSuites.Count -gt 0) { throw "Failed suites: $($failedSuites -join ', ')." }
 
   frontend:
     needs: changes
