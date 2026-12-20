@@ -1445,7 +1445,7 @@ function Assert-CoworkerInstallDestination {
         [Parameter(Mandatory)] [string] $IncumbentWorkDir,
         [Parameter(Mandatory)] [string] $IncumbentAppPort
     )
-    $profileList = Get-CoworkerProfileListPaths
+    $profileList = @(Get-CoworkerProfileListPaths)
     $profileParent = Split-Path -Path $Layout.ConfigRoot -Parent
     $profileParentExists = ($profileParent -and (Test-Path -LiteralPath $profileParent -PathType Container))
     $mainBytes = [long](Get-Item -LiteralPath $MainDatabasePath -Force).Length

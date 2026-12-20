@@ -380,7 +380,7 @@ Check 'layout: Import then Get-CoworkerDefaultLayout reflects a newly written re
         $configRoot = Join-Path (Join-Path $recordRoot 'profile') '.cpa-usage-keeper-coworker'
         # The real ProfileList never lists a temp folder, so writing and importing the record would both be refused without this stand-in.
         $profileParent = Split-Path -Parent $configRoot
-        ${function:Get-CoworkerProfileListPaths} = { , @($profileParent) }.GetNewClosure()
+        ${function:Get-CoworkerProfileListPaths} = { @($profileParent) }.GetNewClosure()
         Write-CoworkerDeploymentLocations -Locations @{
             AppRoot          = $script:CoworkerAppRoot
             IncumbentAppRoot = $incumbent
@@ -515,7 +515,7 @@ function Get-CoworkerForeignExposure {
     return [pscustomobject]@{ Exposed = [bool]$script:mock.Exposed; Hits = @() }
 }
 function Get-CoworkerAvailableFreeBytes { param([string] $Path) return [long]$script:mock.FreeBytes }
-function Get-CoworkerProfileListPaths { return , @($script:mock.ProfileParent) }
+function Get-CoworkerProfileListPaths { return @($script:mock.ProfileParent) }
 function Test-CoworkerPortListener { param([int] $Port) return [bool]$script:mock.PortInUse }
 function Read-DotenvEntries {
     param([string] $EnvFilePath, [string] $ParserPath)

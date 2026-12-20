@@ -3325,7 +3325,7 @@ function Assert-CoworkerLocationPath {
     return Assert-CoworkerAbsoluteWindowsPath -Path $Path -Label $Label
 }
 
-# Lists the user-profile folders registered under the Windows ProfileList key. Empty off Windows.
+# Lists the user-profile folders registered under the Windows ProfileList key. Empty off Windows. Callers wrap the call in @().
 function Get-CoworkerProfileListPaths {
     $paths = @()
     $root = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
@@ -3335,7 +3335,8 @@ function Get-CoworkerProfileListPaths {
                 if ($item -and $item.ProfileImagePath) { [string]$item.ProfileImagePath }
             })
     }
-    return , $paths
+    # Emitted one per item, not wrapped in a one-element array: a wrapped array reaches a pipeline as a single space-joined string.
+    return $paths
 }
 
 # ---------------------------------------------------------------------------

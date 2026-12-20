@@ -591,7 +591,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         $script:CoworkerDeploymentLocationsPath = Join-Path $script:CoworkerProtectedStateRoot 'deployment-locations.json'
         # The real ProfileList never lists a temp folder, so Windows would refuse every record written with the fixture's ConfigRoot.
         $fixtureProfileEntry = Join-Path $locationsFixtureRoot 'profile'
-        ${function:Get-CoworkerProfileListPaths} = { , @($fixtureProfileEntry) }.GetNewClosure()
+        ${function:Get-CoworkerProfileListPaths} = { @($fixtureProfileEntry) }.GetNewClosure()
         try { & $Body }
         finally {
             $script:CoworkerAppRoot = $originalLocationsState.AppRoot
@@ -890,7 +890,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             $profileEntry = Split-Path -Parent (New-LocationsValues).ConfigRoot
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'       = { $true }
-                'Get-CoworkerProfileListPaths' = { , @('C:\Users\SomeoneElse') }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse') }
             } -Body {
                 $message = & $thrownText { Assert-CoworkerConfigRootProfileEntry -ConfigRoot (Join-Path $profileEntry '.cpa-usage-keeper-coworker') -Source 'test record' }
                 Expect ($message.Contains($deleteRule)) "ProfileList refusal lacks recovery wording: $message"
@@ -904,19 +904,26 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             $profileEntry = Split-Path -Parent $values.ConfigRoot
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'      = { $false }
-                'Get-CoworkerProfileListPaths' = { , @() }
+                'Get-CoworkerProfileListPaths' = { @() }
             } -Body {
                 Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
             }
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'      = { $true }
-                'Get-CoworkerProfileListPaths' = { , @($profileEntry) }
+                'Get-CoworkerProfileListPaths' = { @($profileEntry) }
+            } -Body {
+                Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
+            }
+            # A real machine lists many profiles; the entry must be found among several, not only when it is alone.
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'      = { $true }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse', $profileEntry, 'C:\WINDOWS\ServiceProfiles\LocalService') }
             } -Body {
                 Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
             }
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'      = { $true }
-                'Get-CoworkerProfileListPaths' = { , @('C:\Users\SomeoneElse') }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse') }
             } -Body {
                 $message = $null
                 try { Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record' } catch { $message = $_.Exception.Message }
