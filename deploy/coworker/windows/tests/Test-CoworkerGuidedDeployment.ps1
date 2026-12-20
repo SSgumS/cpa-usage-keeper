@@ -385,6 +385,9 @@ Check 'layout: Import then Get-CoworkerDefaultLayout reflects a newly written re
             MainSqlitePath   = Join-Path $workDir 'app.db'
             ConfigRoot       = $configRoot
         }
+        # The real ProfileList never lists a temp folder, so a runner without this stand-in refuses the record.
+        $profileParent = Split-Path -Parent $configRoot
+        ${function:Get-CoworkerProfileListPaths} = { , @($profileParent) }.GetNewClosure()
         Import-CoworkerDeploymentLocations
         $layout = Get-CoworkerDefaultLayout
         Expect ($layout.ConfigRoot -ceq $configRoot) "ConfigRoot was '$($layout.ConfigRoot)'"
