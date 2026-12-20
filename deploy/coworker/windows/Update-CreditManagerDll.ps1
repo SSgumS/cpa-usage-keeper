@@ -755,7 +755,7 @@ function Resolve-CreditTargetPath {
         }
     }
     # Source 3: standard install layout.
-    & $addCandidate 'C:\Program Files\CLIProxyAPI\config.yaml' 'C:\Program Files\CLIProxyAPI' $null
+    & $addCandidate (Join-Path $script:CpaInstallRoot 'config.yaml') $script:CpaInstallRoot $null
 
     $hits = [System.Collections.Generic.List[string]]::new()
     $seen = @{}

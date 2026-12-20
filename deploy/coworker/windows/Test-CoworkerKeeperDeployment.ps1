@@ -39,6 +39,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CoworkerKeeper.Common.ps1')
 
 Assert-Pwsh7
+Assert-CoworkerLocationsResolved
 
 if (-not $ExpectedVersion) {
     $ExpectedVersion = $script:KeeperVersion

@@ -574,6 +574,435 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($preflight -match 'Get-CoworkerRequiredStagingBytes') 'preflight does not use the shared rule'
         Expect ($preflight -notmatch '-shm') 'preflight still counts the SHM sidecar'
     }
+
+    # --- Deployment locations record ----------------------------------------
+    $originalLocationsState = @{
+        AppRoot            = $script:CoworkerAppRoot
+        ProtectedStateRoot = $script:CoworkerProtectedStateRoot
+        RecordPath         = $script:CoworkerDeploymentLocationsPath
+    }
+    $locationsFixtureRoot = Join-Path $tempRoot 'locations'
+    New-Item -ItemType Directory -Path $locationsFixtureRoot | Out-Null
+    $locationsAbsentPath = Join-Path $locationsFixtureRoot 'absent-record.json'
+    function Use-LocationsFixture {
+        param([Parameter(Mandatory)] [scriptblock] $Body)
+        $script:CoworkerAppRoot = Join-Path $locationsFixtureRoot 'app'
+        $script:CoworkerProtectedStateRoot = Join-Path $locationsFixtureRoot 'state'
+        $script:CoworkerDeploymentLocationsPath = Join-Path $script:CoworkerProtectedStateRoot 'deployment-locations.json'
+        try { & $Body }
+        finally {
+            $script:CoworkerAppRoot = $originalLocationsState.AppRoot
+            $script:CoworkerProtectedStateRoot = $originalLocationsState.ProtectedStateRoot
+            $script:CoworkerDeploymentLocationsPath = $originalLocationsState.RecordPath
+            Import-CoworkerDeploymentLocations -Path $locationsAbsentPath
+        }
+    }
+    function New-LocationsValues {
+        $incumbent = Join-Path $locationsFixtureRoot 'incumbent'
+        $work = Join-Path $incumbent 'work'
+        return @{
+            AppRoot          = $script:CoworkerAppRoot
+            IncumbentAppRoot = $incumbent
+            IncumbentWorkDir = $work
+            MainSqlitePath   = Join-Path $work 'app.db'
+            ConfigRoot       = Join-Path (Join-Path $locationsFixtureRoot 'profile') '.cpa-usage-keeper-coworker'
+        }
+    }
+    function New-LocationsDocument {
+        param([hashtable] $Overrides = @{})
+        $values = New-LocationsValues
+        $document = [ordered]@{ Schema = 1; Owner = $script:CoworkerOwnerName }
+        foreach ($name in @('AppRoot', 'IncumbentAppRoot', 'IncumbentWorkDir', 'MainSqlitePath', 'ConfigRoot')) {
+            $document[$name] = $values[$name]
+        }
+        foreach ($key in $Overrides.Keys) { $document[$key] = $Overrides[$key] }
+        return $document
+    }
+    function Expect-Refused {
+        param([scriptblock] $Body, [string] $Label)
+        $refused = $false
+        try { & $Body | Out-Null } catch { $refused = $true }
+        Expect $refused "$Label was accepted"
+    }
+
+    Check 'locations: default ConfigRoot comes from the user profile with the fixed leaf' {
+        Use-LocationsFixture {
+            Import-CoworkerDeploymentLocations -Path $locationsAbsentPath
+            $expected = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cpa-usage-keeper-coworker'
+            Expect ($script:CoworkerConfigRoot -ceq $expected) "ConfigRoot was '$($script:CoworkerConfigRoot)'"
+            Expect ((Split-Path -Leaf $script:CoworkerConfigRoot) -ceq '.cpa-usage-keeper-coworker') 'ConfigRoot leaf is not the fixed name'
+        }
+    }
+    Check 'locations: machine-wide incumbent default derives from the CPA install root' {
+        Use-LocationsFixture {
+            Import-CoworkerDeploymentLocations -Path $locationsAbsentPath
+            Expect ($script:IncumbentAppRoot -ceq 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper') "IncumbentAppRoot was '$($script:IncumbentAppRoot)'"
+            Expect ($originalLocationsState.AppRoot -ceq 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker') 'CoworkerAppRoot is not built from the CPA install root'
+        }
+    }
+    Check 'locations record: write then read round-trips canonical values' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            Write-CoworkerDeploymentLocations -Locations $values
+            $read = Read-CoworkerDeploymentLocations
+            foreach ($name in $values.Keys) {
+                Expect ($read[$name] -ceq $values[$name]) "$name did not round-trip"
+            }
+        }
+    }
+    Check 'locations record: absent file reads as null' {
+        Use-LocationsFixture {
+            $neverWritten = Join-Path (Join-Path $locationsFixtureRoot 'never-written') 'deployment-locations.json'
+            Expect ($null -eq (Read-CoworkerDeploymentLocations -Path $neverWritten)) 'absent record did not read as null'
+        }
+    }
+    Check 'locations record: a directory or a link on the record path is refused' {
+        Use-LocationsFixture {
+            $directoryRecord = Join-Path $locationsFixtureRoot 'record-directory'
+            New-Item -ItemType Directory -Path $directoryRecord | Out-Null
+            Expect-Refused { Read-CoworkerDeploymentLocations -Path $directoryRecord } 'directory as record'
+
+            $realFolder = Join-Path $locationsFixtureRoot 'record-target'
+            New-Item -ItemType Directory -Path $realFolder | Out-Null
+            Write-CoworkerDeploymentLocations -Locations (New-LocationsValues) -Path (Join-Path $realFolder 'deployment-locations.json')
+            $linkFolder = Join-Path $locationsFixtureRoot 'record-link'
+            New-Item -ItemType SymbolicLink -Path $linkFolder -Target $realFolder | Out-Null
+            Expect-Refused { Read-CoworkerDeploymentLocations -Path (Join-Path $linkFolder 'deployment-locations.json') } 'record behind a link'
+        }
+    }
+    Check 'locations record: each malformed case throws' {
+        Use-LocationsFixture {
+            $cases = @(
+                @{ Name = 'bad JSON'; Raw = '{ not json' }
+                @{ Name = 'wrong schema'; Overrides = @{ Schema = 2 } }
+                @{ Name = 'wrong owner'; Overrides = @{ Owner = 'Someone Else' } }
+                @{ Name = 'relative path'; Overrides = @{ IncumbentAppRoot = 'relative\incumbent' } }
+                @{ Name = 'device prefix'; Overrides = @{ ConfigRoot = '\\?\' + (Join-Path (Join-Path $locationsFixtureRoot 'profile') '.cpa-usage-keeper-coworker') } }
+                @{ Name = 'non-canonical path'; Overrides = @{ IncumbentAppRoot = (Join-Path $locationsFixtureRoot 'incumbent') + [IO.Path]::DirectorySeparatorChar } }
+                @{ Name = 'AppRoot mismatch'; Overrides = @{ AppRoot = Join-Path $locationsFixtureRoot 'other-app' } }
+                @{ Name = 'wrong ConfigRoot leaf'; Overrides = @{ ConfigRoot = Join-Path (Join-Path $locationsFixtureRoot 'profile') 'Documents' } }
+                @{ Name = 'ConfigRoot inside AppRoot'; Overrides = @{ ConfigRoot = Join-Path (Join-Path $script:CoworkerAppRoot 'nested') '.cpa-usage-keeper-coworker' } }
+                @{ Name = 'IncumbentAppRoot inside the protected state root'; Overrides = @{ IncumbentAppRoot = Join-Path $script:CoworkerProtectedStateRoot 'incumbent' } }
+            )
+            $accepted = [System.Collections.Generic.List[string]]::new()
+            $index = 0
+            foreach ($case in $cases) {
+                $index++
+                $caseDir = Join-Path $locationsFixtureRoot "malformed-$index"
+                New-Item -ItemType Directory -Path $caseDir | Out-Null
+                $recordPath = Join-Path $caseDir 'deployment-locations.json'
+                if ($case.ContainsKey('Raw')) {
+                    [IO.File]::WriteAllText($recordPath, $case.Raw)
+                }
+                else {
+                    $document = New-LocationsDocument -Overrides $case.Overrides
+                    [IO.File]::WriteAllText($recordPath, (ConvertTo-Json -InputObject $document -Depth 3))
+                }
+                $refused = $false
+                try { Read-CoworkerDeploymentLocations -Path $recordPath | Out-Null } catch { $refused = $true }
+                if (-not $refused) { $accepted.Add($case.Name) }
+            }
+            Expect ($accepted.Count -eq 0) "accepted malformed record(s): $($accepted -join ', ')"
+        }
+    }
+    Check 'locations record: Write refuses invalid input and writes nothing' {
+        Use-LocationsFixture {
+            $badValues = New-LocationsValues
+            $badValues.ConfigRoot = Join-Path (Join-Path $locationsFixtureRoot 'profile') 'Documents'
+            $refusedPath = Join-Path (Join-Path $locationsFixtureRoot 'refused-state') 'deployment-locations.json'
+            Expect-Refused { Write-CoworkerDeploymentLocations -Locations $badValues -Path $refusedPath } 'wrong ConfigRoot leaf written'
+            Expect (-not (Test-Path -LiteralPath $refusedPath)) 'refused write left a record behind'
+            Expect (-not (Test-Path -LiteralPath (Split-Path -Parent $refusedPath))) 'refused write created its folder'
+        }
+    }
+    Check 'locations import: no record keeps defaults and empty WorkDir/MainSqlitePath' {
+        Use-LocationsFixture {
+            Import-CoworkerDeploymentLocations -Path $locationsAbsentPath
+            Expect ($script:IncumbentWorkDir -ceq '') 'WorkDir not empty without a record'
+            Expect ($script:CoworkerMainSqlitePath -ceq '') 'MainSqlitePath not empty without a record'
+            Expect (-not $script:CoworkerLocationsFromRecord) 'record flag set without a record'
+        }
+    }
+    Check 'locations import: a record overrides all four values' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            Write-CoworkerDeploymentLocations -Locations $values
+            Import-CoworkerDeploymentLocations
+            Expect ($script:IncumbentAppRoot -ceq $values.IncumbentAppRoot) 'IncumbentAppRoot not overridden'
+            Expect ($script:CoworkerConfigRoot -ceq $values.ConfigRoot) 'ConfigRoot not overridden'
+            Expect ($script:IncumbentWorkDir -ceq $values.IncumbentWorkDir) 'IncumbentWorkDir not overridden'
+            Expect ($script:CoworkerMainSqlitePath -ceq $values.MainSqlitePath) 'MainSqlitePath not overridden'
+            Expect $script:CoworkerLocationsFromRecord 'record flag not set from a record'
+        }
+    }
+    Check 'locations: forbidden roots are the non-empty distinct incumbent locations' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            Write-CoworkerDeploymentLocations -Locations $values
+            Import-CoworkerDeploymentLocations
+            $roots = @(Get-CoworkerIncumbentForbiddenRoots)
+            $profileRoot = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cpa-usage-keeper'
+            Expect ($roots.Count -eq 3) "expected 3 distinct roots, got: $($roots -join '; ')"
+            Expect ($roots -contains $values.IncumbentAppRoot) 'incumbent app root missing'
+            Expect ($roots -contains $values.IncumbentWorkDir) 'incumbent WORK_DIR missing'
+            Expect ($roots -contains $profileRoot) 'profile .cpa-usage-keeper missing'
+            Import-CoworkerDeploymentLocations -Path $locationsAbsentPath
+            $defaultRoots = @(Get-CoworkerIncumbentForbiddenRoots)
+            Expect ($defaultRoots.Count -eq 2) "expected 2 default roots, got: $($defaultRoots -join '; ')"
+        }
+    }
+    Check 'locations: unresolved ConfigRoot throws' {
+        Use-LocationsFixture {
+            Import-CoworkerDeploymentLocations -Path $locationsAbsentPath
+            Assert-CoworkerLocationsResolved
+            $savedConfigRoot = $script:CoworkerConfigRoot
+            try {
+                $script:CoworkerConfigRoot = ''
+                Expect-Refused { Assert-CoworkerLocationsResolved } 'empty ConfigRoot'
+            }
+            finally { $script:CoworkerConfigRoot = $savedConfigRoot }
+        }
+    }
+
+    # Replaces Windows-only functions for one block, then restores the originals. The seams are
+    # visible to the functions the block calls, so the Windows branches run on a Linux host.
+    function Invoke-WithFunctionSeams {
+        param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
+        $saved = @{}
+        foreach ($name in $Seams.Keys) {
+            $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
+            Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
+        }
+        try { & $Body }
+        finally {
+            foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
+        }
+    }
+
+    Check 'location path: refuses UNC paths in every form' {
+        foreach ($path in @('\\server\share\app', '\\localhost\C$\app', '//server/share/app', '\\localhost\C$')) {
+            Expect-Refused { Assert-CoworkerLocationPath -Path $path -Label 'test path' } "UNC path '$path' accepted"
+        }
+        $refusal = $null
+        try { Assert-CoworkerLocationPath -Path '\\server\share\app' -Label 'test path' | Out-Null } catch { $refusal = $_.Exception.Message }
+        Expect ($refusal -match 'UNC') "UNC refusal does not name UNC: $refusal"
+    }
+    Check 'location path: refuses the device namespace before the UNC rule' {
+        $refusal = $null
+        try { Assert-CoworkerLocationPath -Path '\\?\UNC\server\share\app' -Label 'test path' | Out-Null } catch { $refusal = $_.Exception.Message }
+        Expect ($refusal -match 'device prefix') "device prefix not reported first: $refusal"
+    }
+    Check 'location path: refuses 8.3 short-name segments and accepts long names' {
+        foreach ($path in @('/srv/PROGRA~1/cpa', '/srv/app/RUNNER~1/app.db', '/srv/work~2/app.db')) {
+            $refusal = $null
+            try { Assert-CoworkerLocationPath -Path $path -Label 'test path' | Out-Null } catch { $refusal = $_.Exception.Message }
+            Expect ($refusal -match '8\.3') "8.3 path '$path' not refused with a short-name reason: $refusal"
+        }
+        Expect ((Assert-CoworkerLocationPath -Path '/srv/long-name/app.db' -Label 'test path') -ceq '/srv/long-name/app.db') 'long-name path refused'
+    }
+    Check 'locations record: UNC and 8.3 values are refused on read and on write' {
+        Use-LocationsFixture {
+            $cases = @(
+                @{ Name = 'UNC incumbent'; Overrides = @{ IncumbentAppRoot = '\\server\share\incumbent' } }
+                @{ Name = 'UNC ConfigRoot'; Overrides = @{ ConfigRoot = '\\server\share\.cpa-usage-keeper-coworker' } }
+                @{ Name = '8.3 Main database'; Overrides = @{ MainSqlitePath = (Join-Path $locationsFixtureRoot 'PROGRA~1/app.db') } }
+                @{ Name = '8.3 WORK_DIR'; Overrides = @{ IncumbentWorkDir = (Join-Path $locationsFixtureRoot 'WORK~1') } }
+            )
+            $index = 0
+            foreach ($case in $cases) {
+                $index++
+                $caseDir = Join-Path $locationsFixtureRoot "short-name-$index"
+                New-Item -ItemType Directory -Path $caseDir | Out-Null
+                $recordPath = Join-Path $caseDir 'deployment-locations.json'
+                [IO.File]::WriteAllText($recordPath, (ConvertTo-Json -InputObject (New-LocationsDocument -Overrides $case.Overrides) -Depth 3))
+                Expect-Refused { Read-CoworkerDeploymentLocations -Path $recordPath } "$($case.Name) record read"
+            }
+            $values = New-LocationsValues
+            $values.IncumbentAppRoot = '\\server\share\incumbent'
+            $refusedPath = Join-Path (Join-Path $locationsFixtureRoot 'unc-state') 'deployment-locations.json'
+            Expect-Refused { Write-CoworkerDeploymentLocations -Locations $values -Path $refusedPath } 'UNC record write'
+            Expect (-not (Test-Path -LiteralPath (Split-Path -Parent $refusedPath))) 'refused UNC write created its folder'
+        }
+    }
+    Check 'locations record: an unprotected state folder is refused on Windows with its path and the fix' {
+        Use-LocationsFixture {
+            Write-CoworkerDeploymentLocations -Locations (New-LocationsValues)
+            $stateFolder = Split-Path -Parent $script:CoworkerDeploymentLocationsPath
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'               = { $true }
+                'Assert-CoworkerProtectedDirectoryAtPath' = { param([string] $Path) throw "Directory $Path has a different ACL (test)." }
+            } -Body {
+                $message = $null
+                try { Read-CoworkerDeploymentLocations | Out-Null } catch { $message = $_.Exception.Message }
+                Expect ($null -ne $message) 'unprotected state folder read'
+                Expect ($message.Contains($stateFolder)) "refusal does not name the state folder: $message"
+                Expect ($message -match 'Fix:') "refusal names no fix: $message"
+            }
+        }
+    }
+    Check 'locations record: the state folder is checked before the record is read' {
+        Use-LocationsFixture {
+            Write-CoworkerDeploymentLocations -Locations (New-LocationsValues)
+            $checked = [System.Collections.Generic.List[string]]::new()
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'                  = { $true }
+                'Assert-CoworkerProtectedDirectoryAtPath' = { param([string] $Path) $checked.Add($Path); throw 'stop before reading' }
+            } -Body {
+                try { Read-CoworkerDeploymentLocations | Out-Null } catch { }
+            }
+            Expect ($checked.Count -eq 1 -and $checked[0] -ceq (Split-Path -Parent $script:CoworkerDeploymentLocationsPath)) 'state folder not asserted first'
+        }
+    }
+    Check 'locations record: refusal messages say to delete the record only when no Coworker Keeper is installed' {
+        $deleteRule = 'Delete deployment-locations.json only if no Coworker Keeper is installed'
+        $thrownText = {
+            param([scriptblock] $Body)
+            try { & $Body | Out-Null } catch { return $_.Exception.Message }
+            return ''
+        }
+        Use-LocationsFixture {
+            $directoryRecord = Join-Path $locationsFixtureRoot 'recovery-directory-record'
+            New-Item -ItemType Directory -Path $directoryRecord | Out-Null
+            $message = & $thrownText { Read-CoworkerDeploymentLocations -Path $directoryRecord }
+            Expect ($message.Contains($deleteRule)) "directory refusal lacks recovery wording: $message"
+
+            $badJsonRecord = Join-Path $locationsFixtureRoot 'recovery-bad-json-record.json'
+            [IO.File]::WriteAllText($badJsonRecord, '{ not json')
+            $message = & $thrownText { Read-CoworkerDeploymentLocations -Path $badJsonRecord }
+            Expect ($message.Contains($deleteRule)) "invalid JSON refusal lacks recovery wording: $message"
+
+            $aclRecord = Join-Path $locationsFixtureRoot 'recovery-acl-record.json'
+            [IO.File]::WriteAllText($aclRecord, '{}')
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'                  = { $true }
+                'Assert-CoworkerProtectedDirectoryAtPath' = { throw 'folder grants Users write access (test seam)' }
+            } -Body {
+                $message = & $thrownText { Read-CoworkerDeploymentLocations -Path $aclRecord }
+                Expect ($message.Contains($deleteRule)) "protected-folder refusal lacks recovery wording: $message"
+                Expect ($message.Contains('restore SYSTEM and Administrators-only permissions')) "protected-folder refusal lacks the ACL fix: $message"
+            }
+
+            $profileEntry = Split-Path -Parent (New-LocationsValues).ConfigRoot
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerProfileListPaths' = { , @('C:\Users\SomeoneElse') }
+            } -Body {
+                $message = & $thrownText { Assert-CoworkerConfigRootProfileEntry -ConfigRoot (Join-Path $profileEntry '.cpa-usage-keeper-coworker') -Source 'test record' }
+                Expect ($message.Contains($deleteRule)) "ProfileList refusal lacks recovery wording: $message"
+                Expect ($message.Contains('restore the ProfileList entry')) "ProfileList refusal lacks the profile fix: $message"
+            }
+        }
+    }
+    Check 'locations record: the ConfigRoot parent must be a ProfileList entry on Windows only' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            $profileEntry = Split-Path -Parent $values.ConfigRoot
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'      = { $false }
+                'Get-CoworkerProfileListPaths' = { , @() }
+            } -Body {
+                Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'      = { $true }
+                'Get-CoworkerProfileListPaths' = { , @($profileEntry) }
+            } -Body {
+                Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'      = { $true }
+                'Get-CoworkerProfileListPaths' = { , @('C:\Users\SomeoneElse') }
+            } -Body {
+                $message = $null
+                try { Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record' } catch { $message = $_.Exception.Message }
+                Expect ($message -match 'ProfileList') "a non-ProfileList parent was accepted: $message"
+            }
+        }
+    }
+
+    # --- Location parameters and record wiring in the scripts ----------------
+    function Get-OnlyCommandOffset {
+        param([System.Management.Automation.Language.Ast] $Ast, [string] $Name)
+        $matches = @($Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $Name }, $true))
+        Expect ($matches.Count -gt 0) "$Name is not called"
+        return $matches[0].Extent.StartOffset
+    }
+    Check 'static: Install has IncumbentAppRoot and ConfigRoot parameters and no literal MainSqlitePath default' {
+        $installPath = Join-Path $windowsDir 'Install-CoworkerKeeper.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$null, [ref]$null)
+        $parameters = @{}
+        foreach ($parameter in $ast.ParamBlock.Parameters) { $parameters[$parameter.Name.VariablePath.UserPath] = $parameter }
+        foreach ($name in 'IncumbentAppRoot', 'ConfigRoot') {
+            Expect ($parameters.ContainsKey($name) -and $parameters[$name].StaticType -eq [string]) "$name parameter missing or not [string]"
+        }
+        Expect ($parameters.ContainsKey('MainSqlitePath') -and $null -eq $parameters['MainSqlitePath'].DefaultValue) 'MainSqlitePath has a default value'
+        $source = Get-Content -LiteralPath $installPath -Raw
+        Expect ($source -notmatch 'C:\\Users\\') 'Install still carries a literal user profile path'
+    }
+    Check 'static: Install reads the location parameters from PSBoundParameters' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+        $dotSourceAt = $source.IndexOf("'CoworkerKeeper.Common.ps1')")
+        Expect ($dotSourceAt -gt 0) 'Common dot-source missing'
+        foreach ($name in 'IncumbentAppRoot', 'ConfigRoot') {
+            $boundAt = $source.IndexOf("`$PSBoundParameters['$name']")
+            Expect ($boundAt -gt $dotSourceAt) "$name is not read from PSBoundParameters after the dot-source"
+        }
+    }
+    Check 'static: Install writes the locations record after both path guards and before the journal (AST)' {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir 'Install-CoworkerKeeper.ps1'), [ref]$null, [ref]$null)
+        $pathsAt = Get-OnlyCommandOffset -Ast $ast -Name 'Assert-CoworkerDeploymentPathsSafe'
+        $payloadAt = Get-OnlyCommandOffset -Ast $ast -Name 'Assert-CoworkerPayloadTargetsSafe'
+        $recordAt = Get-OnlyCommandOffset -Ast $ast -Name 'Write-CoworkerDeploymentLocations'
+        $journalAt = Get-OnlyCommandOffset -Ast $ast -Name 'Start-CoworkerJournal'
+        Expect ($pathsAt -lt $recordAt) 'record written before the destination path guard'
+        Expect ($payloadAt -lt $recordAt) 'record written before the payload target guard'
+        Expect ($recordAt -lt $journalAt) 'record written after the journal starts'
+    }
+    Check 'static: Install refuses a bound MainSqlitePath before any use of it (AST)' {
+        $installPath = Join-Path $windowsDir 'Install-CoworkerKeeper.ps1'
+        $source = Get-Content -LiteralPath $installPath -Raw
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$null, [ref]$null)
+        $assertCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Assert-CoworkerLocationPath' -and $node.Extent.Text -match "-Label\s+'MainSqlitePath'" }, $true))
+        Expect ($assertCalls.Count -eq 1) "expected one Assert-CoworkerLocationPath call for MainSqlitePath, found $($assertCalls.Count)"
+        $assertCall = $assertCalls[0]
+        $boundGuardAt = $source.IndexOf("PSBoundParameters.ContainsKey('MainSqlitePath')")
+        Expect ($boundGuardAt -gt 0 -and $boundGuardAt -lt $assertCall.Extent.StartOffset) 'the MainSqlitePath check is not guarded by a bound-parameter test'
+        $paramEnd = $ast.ParamBlock.Extent.EndOffset
+        $uses = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -ceq 'MainSqlitePath' -and $node.Extent.StartOffset -ge $paramEnd }, $true))
+        Expect ($uses.Count -gt 0) 'MainSqlitePath is never used'
+        $firstUseAt = ($uses | ForEach-Object { $_.Extent.StartOffset } | Measure-Object -Minimum).Minimum
+        Expect ($firstUseAt -ge $assertCall.Extent.StartOffset -and $firstUseAt -lt $assertCall.Extent.EndOffset) 'MainSqlitePath is used before the location check'
+    }
+    Check 'static: Uninstall purge list calls Get-CoworkerIncumbentForbiddenRoots' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1') -Raw
+        Expect ($source.Contains('$incumbentForbidden = @(Get-CoworkerIncumbentForbiddenRoots)')) 'purge list does not call the shared helper'
+        Expect ($source -notmatch 'C:\\Users\\') 'Uninstall still carries a literal user profile path'
+    }
+    Check 'static: Update-CreditManagerDll config candidate uses CpaInstallRoot' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Update-CreditManagerDll.ps1') -Raw
+        Expect ($source.Contains('Join-Path $script:CpaInstallRoot ''config.yaml''')) 'config candidate not built from CpaInstallRoot'
+        Expect ($source -notmatch 'C:\\Program Files\\CLIProxyAPI') 'literal CPA install root remains'
+    }
+    Check 'static: each mutating script asserts resolved locations before taking the lock' {
+        foreach ($name in 'Install-CoworkerKeeper.ps1', 'Register-CoworkerKeeperService.ps1', 'Test-CoworkerKeeperDeployment.ps1', 'Upgrade-CoworkerKeeper.ps1', 'Rollback-CoworkerKeeper.ps1', 'Uninstall-CoworkerKeeper.ps1') {
+            $source = Get-Content -LiteralPath (Join-Path $windowsDir $name) -Raw
+            $assertAt = $source.IndexOf('Assert-CoworkerLocationsResolved')
+            Expect ($assertAt -gt 0) "$name does not assert resolved locations"
+            $returnAt = $source.IndexOf('if ($FunctionsOnly) { return }')
+            if ($returnAt -gt 0) { Expect ($assertAt -gt $returnAt) "$name asserts before the FunctionsOnly return" }
+            $lockAt = $source.IndexOf('Enter-CoworkerOperationLock')
+            if ($lockAt -gt 0) { Expect ($assertAt -lt $lockAt) "$name asserts after taking the lock" }
+        }
+    }
+    Check 'static: no hardcoded user name in deploy/coworker or the launcher' {
+        $userToken = 'sae' + 'ids'
+        $coworkerDir = Split-Path -Parent $windowsDir
+        $repoRoot = Split-Path -Parent (Split-Path -Parent $coworkerDir)
+        $launcherPath = Join-Path $repoRoot 'scripts' 'Start-CoworkerDeployment.ps1'
+        $files = @(Get-ChildItem -LiteralPath $coworkerDir -Recurse -File) + @(Get-Item -LiteralPath $launcherPath)
+        $offenders = @($files | Select-String -Pattern $userToken -SimpleMatch | ForEach-Object { $_.Path } | Sort-Object -Unique)
+        Expect ($offenders.Count -eq 0) "hardcoded user name found in: $($offenders -join ', ')"
+    }
 }
 finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

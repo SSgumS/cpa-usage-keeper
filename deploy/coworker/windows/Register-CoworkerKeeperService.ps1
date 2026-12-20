@@ -70,6 +70,7 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+Assert-CoworkerLocationsResolved
 Enter-CoworkerOperationLock
 try {
 

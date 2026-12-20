@@ -10,7 +10,7 @@ Operational scripts for the coworker keeper installation.
 | --- | --- | --- |
 | `coworker_deploy_check.sh` | Live deployment gates: independence, health, read-only Main, backup readability, rollback drill with staged previous binary; refuses without `COWORKER_DEPLOY_CHECK_DISPOSABLE_HOST=1` | Verifying a coworker deployment or rollback path on a disposable host |
 | `build-coworker-deploy-parser.sh` | Cross-builds `coworker-deploy-parser.exe` (windows/amd64, CGO off, fixed flags) to the given path and prints its SHA-256; `release-binaries.yml` runs it for the release bundle | Changing parser source or dependencies, or the release bundle build |
-| `Start-CoworkerDeployment.ps1` | Operator entry point for the Windows guided deployment, published as a separate release asset beside the ZIP and never inside it. Source modes: GitHub release download (picker or `-ReleaseTag`) or local ZIP and checksums list. Verifies one ZIP against a trusted checksums list, saves a verified GitHub pair under `ProgramData\CoworkerKeeperDeployment\releases`, stages a private admin-only copy, checks the 14-file `coworker-deploy` inventory, then dispatches the verified `Manage-CoworkerKeeper.ps1`; exit codes 0-3 from the controller, 2 on controller failure, 1 on refusal | Changing guided startup, source modes, download addresses, package trust, saved pairs, staging, or dispatch |
+| `Start-CoworkerDeployment.ps1` | Operator entry point for the Windows guided deployment, published as a separate release asset beside the ZIP and never inside it. Source modes: GitHub release download (picker or `-ReleaseTag`) or local files (default folder = the saved-release folder, listed newest first by version; a folder or ZIP is accepted). Verifies one ZIP against a trusted checksums list, saves a verified GitHub pair under `ProgramData\CoworkerKeeperDeployment\releases`, reuses a valid saved pair on later GitHub runs (`checksums.txt` refetched every run, ZIP not downloaded, saved ZIP re-verified from a staged copy) and replaces an invalid one, trusts the saved-release `checksums.txt` without `YES` only from a restricted folder, refuses source folders named by `deployment-locations.json`, stages a private admin-only copy, checks the 14-file `coworker-deploy` inventory, then dispatches the verified `Manage-CoworkerKeeper.ps1`; exit codes 0-3 from the controller, 2 on controller failure, 1 on refusal | Changing guided startup, source modes, download addresses, package trust, saved pairs, staging, or dispatch |
 
 ## Operational
 
@@ -22,6 +22,6 @@ scripts/build-coworker-deploy-parser.sh <output-path>   # prints "<sha256>  <fil
 ```pwsh
 # Windows operator: elevated PowerShell 7 in the trusted launcher folder; choose source 1 (GitHub) or 2 (local files)
 pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1
-# Windows operator, offline reuse of a verified pair
+# Windows operator, offline reuse of a verified pair (-PackagePath also accepts a folder of versions)
 pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1 -PackagePath <zip> -ChecksumPath <checksums.txt>
 ```

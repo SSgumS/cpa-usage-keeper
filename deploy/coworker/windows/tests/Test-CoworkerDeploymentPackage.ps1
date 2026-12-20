@@ -310,18 +310,20 @@ function New-OnlinePair {
 }
 
 # Serves named assets from $Files. A missing name is a 404, as on GitHub. The first $TransientFailures calls time out.
+# $AssetCalls counts every request per asset name, failed requests included.
 # GetNewClosure gives the block its own script scope, so shared state is passed in as local parameters.
 function New-FakeDownloader {
-    param([Parameter(Mandatory)] [hashtable] $Files, [int] $TransientFailures = 0, [Collections.Generic.List[string]] $RequestLog = $script:downloadUrls)
+    param([Parameter(Mandatory)] [hashtable] $Files, [int] $TransientFailures = 0, [Collections.Generic.List[string]] $RequestLog = $script:downloadUrls, [hashtable] $AssetCalls = @{})
     $state = @{ Failures = $TransientFailures }
     return {
         param([string] $Url, [string] $Destination)
         $RequestLog.Add($Url)
+        $name = Split-Path -Leaf $Url
+        $AssetCalls[$name] = [int] $AssetCalls[$name] + 1
         if ($state['Failures'] -gt 0) {
             $state['Failures'] -= 1
             throw ([Exception]::new('request timed out'))
         }
-        $name = Split-Path -Leaf $Url
         if (-not $Files.ContainsKey($name)) {
             $missing = [Exception]::new("no asset named $name")
             $missing.Data['CoworkerHttpStatus'] = 404
@@ -363,21 +365,87 @@ function Invoke-DirectRelease {
         [Parameter(Mandatory)] [string] $ProgramDataRoot,
         [Parameter(Mandatory)] [hashtable] $Files,
         [string] $Tag = $onlineTag,
-        [int] $TransientFailures = 0
+        [int] $TransientFailures = 0,
+        [hashtable] $AssetCalls = @{},
+        [ValidateSet('fa', 'en')] [string] $Language = 'en'
     )
     $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $ProgramDataRoot 'record.txt'
     return Invoke-CheckedLauncher -Arguments @{
         ReleaseTag        = $Tag
-        Language          = 'en'
+        Language          = $Language
         Prompt            = $scriptedPrompt
         ReleaseLister     = $script:forbiddenLister
-        AssetDownloader   = (New-FakeDownloader -Files $Files -TransientFailures $TransientFailures)
+        AssetDownloader   = (New-FakeDownloader -Files $Files -TransientFailures $TransientFailures -AssetCalls $AssetCalls)
         RetryDelaySeconds = 0
         ProgramDataRoot   = $ProgramDataRoot
         SearchDirectory   = $workRoot
         ReplaceableRoots  = @()
     }
 }
+
+# Runs the block with host output captured. ExitCode is its single integer result; Text holds the Write-Host lines.
+function Invoke-CapturedLauncher {
+    param([Parameter(Mandatory)] [scriptblock] $Run)
+    $output = @(& $Run 6>&1)
+    $codes = @($output | Where-Object { $_ -is [int] })
+    if ($codes.Count -ne 1) { throw "Expected one exit code, got $($codes.Count)." }
+    $lines = @($output | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" })
+    return [pscustomobject]@{ ExitCode = [int] $codes[0]; Text = ($lines -join "`n") }
+}
+
+function Get-SavedReleaseDirectory {
+    param([Parameter(Mandatory)] [string] $ProgramDataRoot)
+    return Join-Path (Join-Path (Join-Path $ProgramDataRoot 'CoworkerKeeperDeployment') 'releases') $onlineTag
+}
+
+function Get-Sha256Hex {
+    param([Parameter(Mandatory)] [string] $Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+# The saved folder must hold exactly the verified pair: two regular files with the verified bytes, no subfolder, no link.
+function Expect-SavedGoodPair {
+    param([Parameter(Mandatory)] [string] $ReleaseDirectory)
+    $names = @(Get-ChildItem -LiteralPath $ReleaseDirectory -Force | ForEach-Object { $_.Name } | Sort-Object)
+    $expectedNames = @(Get-PairNames -Tag $onlineTag | Sort-Object)
+    Expect (($names -join '|') -ceq ($expectedNames -join '|')) "saved folder holds: $($names -join ', ')"
+    foreach ($entry in @(Get-ChildItem -LiteralPath $ReleaseDirectory -Force)) {
+        Expect (-not $entry.PSIsContainer) "saved folder holds a subfolder: $($entry.Name)"
+        Expect (-not $entry.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) "saved entry is a link: $($entry.Name)"
+    }
+    Expect ((Get-Sha256Hex -Path (Join-Path $ReleaseDirectory $onlineZipName)) -ceq (Get-Sha256Hex -Path $goodPair.ZipPath)) 'the saved ZIP is not the verified ZIP'
+    Expect ((Get-Sha256Hex -Path (Join-Path $ReleaseDirectory 'checksums.txt')) -ceq (Get-Sha256Hex -Path $goodPair.ChecksumPath)) 'the saved checksums.txt is not the verified list'
+}
+
+# Saves a verified pair, applies $Damage to the saved folder (arguments: folder, ProgramData root), then runs again.
+# The damaged folder must be reported as SavedInvalid, the ZIP downloaded once, the folder replaced by the good pair and dispatched.
+function Invoke-SavedDamageScenario {
+    param([Parameter(Mandatory)] [string] $Name, [Parameter(Mandatory)] [scriptblock] $Damage)
+    $pd = New-ProgramDataSim $Name
+    Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) "${Name}: first run failed"
+    $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+    & $Damage $releaseDir $pd
+    $assetCalls = @{}
+    $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -AssetCalls $assetCalls }
+    Expect ($run.ExitCode -eq 0) "${Name}: exit was $($run.ExitCode)"
+    Expect ($run.Text -match 'cannot be used') "${Name}: SavedInvalid was not printed"
+    Expect ([int] $assetCalls[$onlineZipName] -eq 1) "${Name}: the ZIP was requested $([int] $assetCalls[$onlineZipName]) times"
+    Expect ([int] $assetCalls['checksums.txt'] -eq 1) "${Name}: checksums.txt was requested $([int] $assetCalls['checksums.txt']) times"
+    Expect-SavedGoodPair -ReleaseDirectory $releaseDir
+    $record = Get-Content -LiteralPath (Join-Path $pd 'record.txt') -Raw
+    Expect ($record -ceq "$onlineTag|$([IO.Path]::GetFullPath((Join-Path $releaseDir $onlineZipName)))|Current14") "${Name}: dispatched record was $record"
+    Expect (@(Get-ChildItem -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging') -Force).Count -eq 0) "${Name}: a staging folder was left behind"
+    return [pscustomobject]@{ ProgramDataRoot = $pd; ReleaseDirectory = $releaseDir; Run = $run }
+}
+
+Check 'saved reason text: every saved-folder reason key has English and Persian text' {
+    foreach ($key in @('SavedReasonCount', 'SavedReasonSubfolder', 'SavedReasonLink', 'SavedReasonChecksumDiffers')) {
+        Expect ($script:Messages['en'].ContainsKey($key)) "English has no $key"
+        Expect ($script:Messages['fa'].ContainsKey($key)) "Persian has no $key"
+        Expect ([regex]::IsMatch($script:Messages['fa'][$key], '[\u0600-\u06FF]')) "Persian $key has no Persian script"
+    }
+}
+
 
 $workRoot = Join-Path ([IO.Path]::GetTempPath()) "coworker-deploy-package-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 New-Item -ItemType Directory -Path $workRoot | Out-Null
@@ -688,14 +756,48 @@ param([pscustomobject] $VerifiedPackage)
                 -SearchDirectory $workRoot -Language 'en' -Prompt $scriptedPrompt
         } -Pattern 'link or junction'
     }
-    Check 'source refusal: the fixed work-data root is refused for any Windows login' {
-        $fixedWorkData = 'C:\Users\saeids\.cpa-usage-keeper-coworker'
-        $roots = @(Get-CoworkerReplaceableRoots)
-        Expect ($roots -contains $fixedWorkData) 'fixed work-data root is not in the replaceable list'
-        $otherLoginZip = $fixedWorkData + [IO.Path]::DirectorySeparatorChar + $zipName
+    Check 'source refusal: a record ConfigRoot in another profile is refused as a source' {
+        $stateRoot = Join-Path $workRoot 'record-other-profile'
+        New-Item -ItemType Directory -Path $stateRoot | Out-Null
+        $otherProfile = Join-Path $workRoot 'other-profile'
+        $otherConfigRoot = Join-Path $otherProfile '.cpa-usage-keeper-coworker'
+        $otherIncumbentRoot = Join-Path $otherProfile 'cpa-usage-keeper'
+        $record = [ordered]@{ Schema = 1; ConfigRoot = $otherConfigRoot; IncumbentAppRoot = $otherIncumbentRoot }
+        [IO.File]::WriteAllText((Join-Path $stateRoot 'deployment-locations.json'), ($record | ConvertTo-Json))
+        $roots = @(Get-CoworkerReplaceableRoots -ProtectedStateRoot $stateRoot)
+        Expect ($roots -contains [IO.Path]::GetFullPath($otherConfigRoot)) 'recorded ConfigRoot is not a replaceable root'
+        Expect ($roots -contains [IO.Path]::GetFullPath($otherIncumbentRoot)) 'recorded IncumbentAppRoot is not a replaceable root'
+        $sourceZip = Join-Path $otherConfigRoot $zipName
         Expect-Refusal -Body {
-            Assert-CoworkerSourceLocation -Path $otherLoginZip -ReplaceableRoots $roots -Language 'en'
+            Assert-CoworkerSourceLocation -Path $sourceZip -ReplaceableRoots $roots -Language 'en'
         } -Pattern 'installed application or work-data folder'
+    }
+    Check 'source refusal: an absent deployment-locations record adds no roots' {
+        $stateRoot = Join-Path $workRoot 'record-absent'
+        New-Item -ItemType Directory -Path $stateRoot | Out-Null
+        $roots = @(Get-CoworkerReplaceableRoots -ProtectedStateRoot $stateRoot)
+        $environmentRootCount = @($env:ProgramFiles, $env:ProgramData, $env:USERPROFILE | Where-Object { $_ }).Count
+        Expect ($roots.Count -eq $environmentRootCount) "absent record added roots: $($roots -join '; ')"
+    }
+    Check 'source refusal: a malformed deployment-locations record refuses with LocationsRecordInvalid' {
+        $stateRoot = Join-Path $workRoot 'record-malformed'
+        New-Item -ItemType Directory -Path $stateRoot | Out-Null
+        $recordPath = Join-Path $stateRoot 'deployment-locations.json'
+        $validRoots = @{ ConfigRoot = Join-Path $workRoot 'profile\.cpa'; IncumbentAppRoot = Join-Path $workRoot 'incumbent' }
+        $cases = @(
+            '{ "Schema": 1, ',
+            ([ordered]@{ Schema = 2; ConfigRoot = $validRoots.ConfigRoot; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
+            ([ordered]@{ Schema = 1; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
+            ([ordered]@{ Schema = 1; ConfigRoot = 42; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
+            ([ordered]@{ Schema = 1; ConfigRoot = 'relative\.cpa-usage-keeper-coworker'; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json)
+        )
+        $expected = "$(Get-CoworkerMessage -Language 'en' -Key 'LocationsRecordInvalid' -Arguments @($recordPath)) / " +
+            (Get-CoworkerMessage -Language 'fa' -Key 'LocationsRecordInvalid' -Arguments @($recordPath))
+        foreach ($content in $cases) {
+            [IO.File]::WriteAllText($recordPath, $content)
+            $message = Get-Refusal { Get-CoworkerReplaceableRoots -ProtectedStateRoot $stateRoot }
+            Expect ($message -ceq $expected) "malformed record gave '$message' for content: $content"
+        }
     }
     Check 'source refusal: sources outside every root are accepted when no root applies' {
         Write-ChecksumFile -Path (Join-Path $workRoot 'ok-checksums.txt') -Lines @("$('aa' * 32)  $zipName")
@@ -707,18 +809,23 @@ param([pscustomobject] $VerifiedPackage)
     }
 
     # --- Package selection and prompts -----------------------------------------
+    # Directory listings hide tags below v2.2.3-coworker-beta01, so these fixtures use tags at or above that floor.
+    $floorTag = 'v2.2.3-coworker-beta01'
+    $floorZipName = "cpa-usage-keeper_${floorTag}_windows_amd64.zip"
+    $floorSecondTag = 'v2.2.3-coworker-beta02'
+    $floorSecondZipName = "cpa-usage-keeper_${floorSecondTag}_windows_amd64.zip"
     Check 'selection: one package and a sibling checksum list are used only after YES' {
-        $folder = New-SelectionFolder -Name 'selection-yes' -ZipNames @($zipName) -ChecksumRows @("$('aa' * 32)  $zipName")
+        $folder = New-SelectionFolder -Name 'selection-yes' -ZipNames @($floorZipName) -ChecksumRows @("$('aa' * 32)  $floorZipName")
         Set-PromptAnswers @('YES')
         $selection = Resolve-CoworkerPackageSelection -SearchDirectory $folder -Language 'en' -Prompt $scriptedPrompt
-        Expect ($selection.Tag -ceq $tag -and $selection.ArchiveName -ceq $zipName) 'selection did not resolve tag and name'
+        Expect ($selection.Tag -ceq $floorTag -and $selection.ArchiveName -ceq $floorZipName) 'selection did not resolve tag and name'
         Expect ($selection.ChecksumSource -ceq 'acknowledged-sibling') "checksum source was $($selection.ChecksumSource)"
         Expect ($script:promptQuestions.Count -eq 1) 'expected exactly one acknowledgement prompt'
     }
     Check 'selection: a sibling checksum list is not trusted without acknowledgement' {
-        $folder = New-SelectionFolder -Name 'selection-no-ack' -ZipNames @($zipName) -ChecksumRows @("$('aa' * 32)  $zipName")
+        $folder = New-SelectionFolder -Name 'selection-no-ack' -ZipNames @($floorZipName) -ChecksumRows @("$('aa' * 32)  $floorZipName")
         $otherChecksum = Join-Path $workRoot 'operator-checksums.txt'
-        Write-ChecksumFile -Path $otherChecksum -Lines @("$('bb' * 32)  $zipName")
+        Write-ChecksumFile -Path $otherChecksum -Lines @("$('bb' * 32)  $floorZipName")
         Set-PromptAnswers @('', $otherChecksum)
         $selection = Resolve-CoworkerPackageSelection -SearchDirectory $folder -Language 'en' -Prompt $scriptedPrompt
         Expect ($selection.ChecksumPath -ceq $otherChecksum) 'sibling list was used without acknowledgement'
@@ -734,12 +841,13 @@ param([pscustomobject] $VerifiedPackage)
         Expect ($script:promptQuestions.Count -eq 0) 'explicit selection prompted'
     }
     Check 'selection: several packages are chosen by number and the chosen package keeps its own checksum row' {
+        # Newest first: beta02 is listed as number 1, beta01 as number 2.
         $folder = New-SelectionFolder -Name 'selection-several' `
-            -ZipNames @($zipName, 'cpa-usage-keeper_v2.2.2-coworker-beta02_windows_amd64.zip') `
-            -ChecksumRows @("$('aa' * 32)  $zipName", "$('cc' * 32)  cpa-usage-keeper_v2.2.2-coworker-beta02_windows_amd64.zip")
-        Set-PromptAnswers @('2', 'YES')
+            -ZipNames @($floorZipName, $floorSecondZipName) `
+            -ChecksumRows @("$('aa' * 32)  $floorZipName", "$('cc' * 32)  $floorSecondZipName")
+        Set-PromptAnswers @('1', 'YES')
         $selection = Resolve-CoworkerPackageSelection -SearchDirectory $folder -Language 'fa' -Prompt $scriptedPrompt
-        Expect ($selection.ArchiveName -ceq 'cpa-usage-keeper_v2.2.2-coworker-beta02_windows_amd64.zip') "chose $($selection.ArchiveName)"
+        Expect ($selection.ArchiveName -ceq $floorSecondZipName) "chose $($selection.ArchiveName)"
         Expect ($script:promptQuestions[0] -match '[\u0600-\u06FF]') 'Persian selection guidance not shown'
     }
     Check 'selection: an empty folder lists no numbered choices before asking for a path' {
@@ -1068,23 +1176,272 @@ param([pscustomobject] $VerifiedPackage)
         Expect ($exit -eq 0) "reuse exit was $exit"
         Expect ((Get-Item -LiteralPath $savedZip).LastWriteTimeUtc -eq $sentinel) 'an identical saved ZIP was rewritten'
     }
-    Check 'saved pair: a differing saved pair or an extra file is refused before dispatch and nothing is overwritten' {
-        $pd = New-ProgramDataSim 'saved-mismatch'
+    Check 'saved reason text: a Persian session prints the Persian folder-content reason and no English reason' {
+        $pd = New-ProgramDataSim 'saved-content-persian'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'saved-content-persian: first run failed'
+        New-Item -ItemType Directory -Path (Join-Path (Get-SavedReleaseDirectory -ProgramDataRoot $pd) 'nested') | Out-Null
+        $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -Language 'fa' }
+        Expect ($run.ExitCode -eq 0) "exit was $($run.ExitCode)"
+        $reason = Get-CoworkerMessage -Language 'fa' -Key 'SavedReasonCount' -Arguments @($onlineZipName, 'checksums.txt')
+        Expect ($run.Text.Contains($reason)) 'Persian folder-content reason not printed'
+        Expect (-not $run.Text.Contains('the folder must hold exactly')) 'English folder-content reason printed in a Persian session'
+    }
+    Check 'saved reason text: the not-restricted, unreadable and verification keys have English and Persian text' {
+        foreach ($key in @('SavedReasonNotRestricted', 'SavedReasonUnreadable', 'SavedReasonVerifyFailed')) {
+            Expect ($script:Messages['en'].ContainsKey($key)) "English has no $key"
+            Expect ($script:Messages['fa'].ContainsKey($key)) "Persian has no $key"
+            Expect ([regex]::IsMatch($script:Messages['fa'][$key], '[\u0600-\u06FF]')) "Persian $key has no Persian script"
+        }
+    }
+    Check 'saved reason text: a Persian session prints the Persian verification reason for a tampered saved ZIP' {
+        $pd = New-ProgramDataSim 'saved-tampered-zip-persian'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'saved-tampered-zip-persian: first run failed'
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+        [IO.File]::WriteAllText((Join-Path $releaseDir $onlineZipName), 'tampered saved bytes')
+        $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -Language 'fa' }
+        Expect ($run.ExitCode -eq 0) "exit was $($run.ExitCode)"
+        $persianTemplate = $script:Messages['fa']['SavedReasonVerifyFailed']
+        $englishTemplate = $script:Messages['en']['SavedReasonVerifyFailed']
+        Expect ($run.Text.Contains($persianTemplate.Substring(0, $persianTemplate.IndexOf('{0}')))) "Persian verification reason not printed: $($run.Text)"
+        Expect (-not $run.Text.Contains($englishTemplate.Substring(0, $englishTemplate.IndexOf('{0}')))) 'English verification reason printed in a Persian session'
+        Expect (-not $run.Text.Contains('cannot be used')) 'English SavedInvalid text printed in a Persian session'
+        Expect ($run.Text.Contains('SHA-256 mismatch')) 'the original verification message was not passed through as an argument'
+    }
+    Check 'saved reason text: a Persian session prints the Persian not-restricted reason when the saved folder fails the restricted check' {
+        $pd = New-ProgramDataSim 'saved-not-restricted-persian'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'saved-not-restricted-persian: first run failed'
+        $script:restrictedSeamFired = $false
+        $script:restrictedSeamOriginal = (Get-Item -Path 'function:Assert-CoworkerRestrictedDirectory').ScriptBlock
+        Set-Item -Path 'function:Assert-CoworkerRestrictedDirectory' -Value {
+            param([string] $Path)
+            if (-not $script:restrictedSeamFired -and (Split-Path -Leaf $Path) -ceq $onlineTag) {
+                $script:restrictedSeamFired = $true
+                throw 'the folder grants Users write access (test seam)'
+            }
+            & $script:restrictedSeamOriginal -Path $Path
+        }
+        try {
+            $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -Language 'fa' }
+        }
+        finally {
+            Set-Item -Path 'function:Assert-CoworkerRestrictedDirectory' -Value $script:restrictedSeamOriginal
+        }
+        Expect $script:restrictedSeamFired 'the restricted seam never fired on the saved folder'
+        Expect ($run.ExitCode -eq 0) "exit was $($run.ExitCode)"
+        $persianTemplate = $script:Messages['fa']['SavedReasonNotRestricted']
+        $englishTemplate = $script:Messages['en']['SavedReasonNotRestricted']
+        Expect ($run.Text.Contains($persianTemplate.Substring(0, $persianTemplate.IndexOf('{0}')))) "Persian not-restricted reason not printed: $($run.Text)"
+        Expect (-not $run.Text.Contains($englishTemplate.Substring(0, $englishTemplate.IndexOf('{0}')))) 'English not-restricted reason printed in a Persian session'
+        Expect ($run.Text.Contains('test seam')) 'the original restricted-check message was not passed through as an argument'
+    }
+    Check 'saved reason text: a saved checksums.txt that cannot be read is reported with the Persian unreadable reason' {
+        $pd = New-ProgramDataSim 'saved-unreadable-persian'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'saved-unreadable-persian: first run failed'
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+        $lock = [IO.File]::Open((Join-Path $releaseDir 'checksums.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -Language 'fa' }
+        }
+        finally { $lock.Dispose() }
+        Expect ($run.ExitCode -eq 0) "exit was $($run.ExitCode)"
+        $persianTemplate = $script:Messages['fa']['SavedReasonUnreadable']
+        Expect ($run.Text.Contains($persianTemplate.Substring(0, $persianTemplate.IndexOf('{0}')))) "Persian unreadable reason not printed: $($run.Text)"
+    }
+    Check 'saved pair: a differing saved ZIP is reported, replaced and dispatched from the new pair' {
+        $scenario = Invoke-SavedDamageScenario -Name 'saved-tampered-zip' -Damage {
+            param($releaseDir, $root)
+            [IO.File]::WriteAllText((Join-Path $releaseDir $onlineZipName), 'tampered saved bytes')
+        }
+        Expect ($scenario.Run.Text -match 'SHA-256 mismatch') "the reason was not printed: $($scenario.Run.Text)"
+    }
+    Check 'saved pair: an extra file makes the saved folder invalid and it is replaced without the extra file' {
+        Invoke-SavedDamageScenario -Name 'saved-extra-file' -Damage {
+            param($releaseDir, $root)
+            Set-Content -LiteralPath (Join-Path $releaseDir 'notes.txt') -Value 'extra'
+        } | Out-Null
+    }
+    Check 'saved pair: a subfolder makes the saved folder invalid and it is replaced without the subfolder' {
+        Invoke-SavedDamageScenario -Name 'saved-subfolder' -Damage {
+            param($releaseDir, $root)
+            $nested = Join-Path $releaseDir 'nested'
+            New-Item -ItemType Directory -Path $nested | Out-Null
+            [IO.File]::WriteAllText((Join-Path $nested 'inner.txt'), 'inner')
+        } | Out-Null
+    }
+    Check 'saved pair: a saved checksums.txt that differs from the fresh one makes the folder invalid and it is replaced' {
+        Invoke-SavedDamageScenario -Name 'saved-checksum-differs' -Damage {
+            param($releaseDir, $root)
+            [IO.File]::WriteAllText((Join-Path $releaseDir 'checksums.txt'), "$('ab' * 32)  $onlineZipName`n")
+        } | Out-Null
+    }
+    Check 'saved pair: a file symlink entry is removed as a link and its target file survives' {
+        $scenario = Invoke-SavedDamageScenario -Name 'saved-file-link' -Damage {
+            param($releaseDir, $root)
+            $target = Join-Path $root 'checksum-link-target.txt'
+            Copy-Item -LiteralPath (Join-Path $releaseDir 'checksums.txt') -Destination $target
+            Remove-Item -LiteralPath (Join-Path $releaseDir 'checksums.txt')
+            New-Item -ItemType SymbolicLink -Path (Join-Path $releaseDir 'checksums.txt') -Target $target | Out-Null
+        }
+        $target = Join-Path $scenario.ProgramDataRoot 'checksum-link-target.txt'
+        Expect (Test-Path -LiteralPath $target -PathType Leaf) 'the link target file was deleted'
+        Expect ((Get-Sha256Hex -Path $target) -ceq (Get-Sha256Hex -Path $goodPair.ChecksumPath)) 'the link target file was changed'
+    }
+    Check 'saved pair on Windows: a saved folder that grants Users is replaced' {
+        if (-not $IsWindows) { return }
+        $scenario = Invoke-SavedDamageScenario -Name 'saved-users-acl' -Damage {
+            param($releaseDir, $root)
+            $acl = Get-Acl -LiteralPath $releaseDir
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new('BUILTIN\Users', 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+            Set-Acl -LiteralPath $releaseDir -AclObject $acl
+        }
+        $acl = Get-Acl -LiteralPath $scenario.ReleaseDirectory
+        $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object)
+        Expect (($sids -join ',') -ceq 'S-1-5-18,S-1-5-32-544') "the replaced folder grants: $($sids -join ',')"
+    }
+    Check 'saved pair: a second run of the same tag downloads only checksums.txt, reuses the saved ZIP and prints SavedReused' {
+        $pd = New-ProgramDataSim 'saved-second-run'
         Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
-        $releaseDir = Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+        $savedZip = Join-Path $releaseDir $onlineZipName
+        $sentinel = [DateTime]::SpecifyKind([DateTime]::new(2000, 1, 2, 3, 4, 5), [DateTimeKind]::Utc)
+        (Get-Item -LiteralPath $savedZip).LastWriteTimeUtc = $sentinel
+        $assetCalls = @{}
+        $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles -AssetCalls $assetCalls }
+        Expect ($run.ExitCode -eq 0) "second run exit was $($run.ExitCode)"
+        Expect ([int] $assetCalls['checksums.txt'] -eq 1) 'checksums.txt was not downloaded once'
+        Expect (-not $assetCalls.ContainsKey($onlineZipName)) 'the ZIP was downloaded on reuse'
+        Expect ((Get-Item -LiteralPath $savedZip).LastWriteTimeUtc -eq $sentinel) 'the saved ZIP was rewritten'
+        Expect ($run.Text -match 'was reused and verified again') 'SavedReused was not printed'
+        $record = Get-Content -LiteralPath (Join-Path $pd 'record.txt') -Raw
+        Expect ($record -ceq "$onlineTag|$([IO.Path]::GetFullPath($savedZip))|Current14") "reuse dispatched: $record"
+        Expect (@(Get-ChildItem -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging') -Force).Count -eq 0) 'a staging folder was left behind'
+    }
+    Check 'saved pair: a reused package passes the real controller guard like a fresh download' {
+        $pd = New-ProgramDataSim 'saved-handoff'
+        $handoffPair = New-OnlinePair -Name 'saved-handoff-pair' -Entries (New-OnlineEntries -ManagerContent $handoffManager)
+        $handoffFiles = @{ 'checksums.txt' = $handoffPair.ChecksumPath; $onlineZipName = $handoffPair.ZipPath }
+        $guardHarnessPath = Join-Path $workRoot 'saved-guard-harness.ps1'
+        [IO.File]::WriteAllText($guardHarnessPath, $guardHarness)
+        $env:COWORKER_TEST_GUARD_HARNESS = $guardHarnessPath
+        $env:COWORKER_TEST_MANAGER_PATH = $controllerPath
+        try {
+            Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $handoffFiles) -eq 0) 'first run failed'
+            $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $handoffFiles }
+        }
+        finally {
+            Remove-Item -Path Env:COWORKER_TEST_GUARD_HARNESS -ErrorAction SilentlyContinue
+            Remove-Item -Path Env:COWORKER_TEST_MANAGER_PATH -ErrorAction SilentlyContinue
+        }
+        Expect ($run.ExitCode -eq 0) "reuse exit was $($run.ExitCode)"
+        $handoff = Get-Content -LiteralPath (Join-Path $pd 'handoff.json') -Raw | ConvertFrom-Json
+        $package = Get-Content -LiteralPath (Join-Path $pd 'package.json') -Raw | ConvertFrom-Json
+        Expect ($handoff.GuardExitCode -eq 0) "controller guard refused the reused package: $($handoff.GuardOutput)"
+        Expect ($handoff.StagingExists -and $handoff.ZipExists -and $handoff.BundleExists) 'staged ZIP, staging folder or bundle was missing while the manager ran'
+        $savedZip = Join-Path (Get-SavedReleaseDirectory -ProgramDataRoot $pd) $onlineZipName
+        Expect ([IO.Path]::GetFullPath($package.SourcePath) -ceq [IO.Path]::GetFullPath($savedZip)) "SourcePath '$($package.SourcePath)' is not the saved ZIP"
+        Expect (Test-PathUnder -Child $package.ZipPath -Parent $package.StagingDirectory) "ZipPath '$($package.ZipPath)' is outside its staging directory"
+        Expect ($handoff.ZipSha256 -ceq (Get-Sha256Hex -Path $handoffPair.ZipPath)) 'the reused ZIP does not match the verified SHA-256'
+    }
+    Check 'saved pair: a failed checksums.txt download refuses and leaves a valid saved pair byte-identical' {
+        $pd = New-ProgramDataSim 'saved-checksum-down'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+        $zipBefore = Get-Sha256Hex -Path (Join-Path $releaseDir $onlineZipName)
+        $checksumBefore = Get-Sha256Hex -Path (Join-Path $releaseDir 'checksums.txt')
+        $assetCalls = @{}
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ $onlineZipName = $goodPair.ZipPath } -AssetCalls $assetCalls }
+        Expect ($null -ne $message) 'a missing checksums.txt did not refuse the run'
+        Expect (-not $assetCalls.ContainsKey($onlineZipName)) 'the ZIP was downloaded after the checksum list failed'
+        Expect ((Get-Sha256Hex -Path (Join-Path $releaseDir $onlineZipName)) -ceq $zipBefore) 'the saved ZIP changed'
+        Expect ((Get-Sha256Hex -Path (Join-Path $releaseDir 'checksums.txt')) -ceq $checksumBefore) 'the saved checksums.txt changed'
+        Expect-SavedGoodPair -ReleaseDirectory $releaseDir
+    }
+    Check 'saved pair: an invalid saved pair with a fresh ZIP that fails its checksum is refused, nothing is saved and staging is empty' {
+        $pd = New-ProgramDataSim 'saved-bad-fresh'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+        [IO.File]::WriteAllText((Join-Path $releaseDir $onlineZipName), 'tampered saved bytes')
+        $recordPath = Join-Path $pd 'record.txt'
+        Remove-Item -LiteralPath $recordPath -ErrorAction SilentlyContinue
+        $tamperedPath = Join-Path $workRoot 'saved-bad-fresh.zip'
+        Copy-Item -LiteralPath $goodPair.ZipPath -Destination $tamperedPath
+        $archive = [IO.Compression.ZipFile]::Open($tamperedPath, [IO.Compression.ZipArchiveMode]::Update)
+        try { $archive.CreateEntry("$onlineTop/coworker-deploy/extra.ps1") | Out-Null } finally { $archive.Dispose() }
+        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files @{ 'checksums.txt' = $goodPair.ChecksumPath; $onlineZipName = $tamperedPath } }
+        Expect ($message -match 'SHA-256 mismatch') "fresh tampered ZIP gave: $message"
+        Expect (-not (Test-Path -LiteralPath $recordPath)) 'a package was dispatched'
+        Expect (-not (Test-Path -LiteralPath $releaseDir)) 'a pair was saved'
+        Expect (@(Get-ChildItem -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging') -Force).Count -eq 0) 'staging was retained'
+    }
+    Check 'saved pair: local mode on a saved folder dispatches its pair with zero downloader calls' {
+        $pd = New-ProgramDataSim 'saved-local-mode'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
+        $savedZip = Join-Path $releaseDir $onlineZipName
+        $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $pd 'record.txt'
+        Remove-Item -LiteralPath $env:COWORKER_TEST_DISPATCH_RECORD -ErrorAction SilentlyContinue
+        $assetCalls = @{}
+        $exit = Invoke-CheckedLauncher -Arguments @{
+            PackagePath      = $savedZip
+            ChecksumPath     = (Join-Path $releaseDir 'checksums.txt')
+            Language         = 'en'
+            Prompt           = $scriptedPrompt
+            ReleaseLister    = $script:forbiddenLister
+            AssetDownloader  = (New-FakeDownloader -Files @{} -AssetCalls $assetCalls)
+            ProgramDataRoot  = $pd
+            SearchDirectory  = $workRoot
+            ReplaceableRoots = @()
+        }
+        Expect ($exit -eq 0) "local mode exit was $exit"
+        Expect ($assetCalls.Count -eq 0) 'the downloader was called in local mode'
+        $record = Get-Content -LiteralPath $env:COWORKER_TEST_DISPATCH_RECORD -Raw
+        Expect ($record -ceq "$onlineTag|$([IO.Path]::GetFullPath($savedZip))|Current14") "local mode dispatched: $record"
+    }
+    Check 'saved pair: a saved folder that cannot be removed is reported, the fresh download is dispatched and nothing is saved' {
+        $pd = New-ProgramDataSim 'saved-not-removed'
+        Expect ((Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles) -eq 0) 'first run failed'
+        $releaseDir = Get-SavedReleaseDirectory -ProgramDataRoot $pd
         $savedZip = Join-Path $releaseDir $onlineZipName
         [IO.File]::WriteAllText($savedZip, 'tampered saved bytes')
         $recordPath = Join-Path $pd 'record.txt'
         Remove-Item -LiteralPath $recordPath -ErrorAction SilentlyContinue
-        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
-        Expect ($message -match 'differs from the downloaded pair') "differing pair gave: $message"
-        Expect ([IO.File]::ReadAllText($savedZip) -ceq 'tampered saved bytes') 'the saved ZIP was overwritten'
-        Expect (-not (Test-Path -LiteralPath $recordPath)) 'a mismatched pair was dispatched'
-        Copy-Item -LiteralPath $goodPair.ZipPath -Destination $savedZip -Force
-        Set-Content -LiteralPath (Join-Path $releaseDir 'notes.txt') -Value 'extra'
-        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
-        Expect ($message -match 'differs from the downloaded pair') "extra file gave: $message"
-        Expect (Test-Path -LiteralPath (Join-Path $releaseDir 'notes.txt') -PathType Leaf) 'the extra file was removed'
+        $originalRemove = (Get-Item -Path 'function:Remove-CoworkerSavedReleaseDirectory').ScriptBlock
+        Set-Item -Path 'function:Remove-CoworkerSavedReleaseDirectory' -Value { throw 'access denied by the test' }
+        try {
+            $run = Invoke-CapturedLauncher -Run { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
+        }
+        finally {
+            Set-Item -Path 'function:Remove-CoworkerSavedReleaseDirectory' -Value $originalRemove
+        }
+        Expect ($run.ExitCode -eq 0) "unremovable folder exit was $($run.ExitCode)"
+        Expect ($run.Text -match 'cannot be removed') 'SavedNotRemoved was not printed'
+        Expect ([IO.File]::ReadAllText($savedZip) -ceq 'tampered saved bytes') 'the unremovable folder was changed'
+        $record = Get-Content -LiteralPath $recordPath -Raw
+        $dispatchedZip = $record.Split('|')[1]
+        Expect (-not (Test-PathUnder -Child $dispatchedZip -Parent $releaseDir)) "dispatched from the saved folder: $record"
+        Expect (Test-PathUnder -Child $dispatchedZip -Parent (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging')) "dispatched outside staging: $record"
+        Expect (@(Get-ChildItem -LiteralPath (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'staging') -Force).Count -eq 0) 'staging was retained'
+    }
+    Check 'saved tree removal: a symlinked child folder is removed as a link, its target untouched' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('saved-tree-link-' + [guid]::NewGuid().ToString('N'))
+        $tree = Join-Path $root 'release'
+        $outside = Join-Path $root 'outside'
+        $victimPath = Join-Path $tree 'victim'
+        try {
+            New-Item -ItemType Directory -Path $tree, $outside | Out-Null
+            [IO.File]::WriteAllText((Join-Path $outside 'keep.txt'), 'outside target')
+            New-Item -ItemType SymbolicLink -Path $victimPath -Target $outside | Out-Null
+            [IO.File]::WriteAllText((Join-Path $tree 'inner.txt'), 'inside the saved tree')
+            Remove-CoworkerSavedReleaseTree -Directory $tree
+            Expect (Test-Path -LiteralPath (Join-Path $outside 'keep.txt') -PathType Leaf) 'the link target was entered and its file removed'
+            Expect (-not (Test-Path -LiteralPath $tree)) 'the saved tree was not removed'
+        }
+        finally {
+            # Drop the test link itself first so the cleanup never walks into the outside target.
+            if ([IO.Directory]::Exists($victimPath)) { [IO.DirectoryInfo]::new($victimPath).Delete() }
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     Check 'download: a ZIP that fails its checksum row is refused, and nothing is saved, dispatched or retained' {
         $pd = New-ProgramDataSim 'tampered-download'
@@ -1124,16 +1481,34 @@ param([pscustomobject] $VerifiedPackage)
         Expect ($message -match 'Unexpected package file.*Start-CoworkerDeployment\.ps1') "embedded launcher gave: $message"
         Expect (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases') $onlineTag))) 'an embedded-launcher ZIP was saved'
     }
-    Check 'publication: a link at the release folder is refused and nothing is written behind it' {
-        $pd = New-ProgramDataSim 'link-release'
-        $releasesDir = Join-Path (Join-Path $pd 'CoworkerKeeperDeployment') 'releases'
-        New-Item -ItemType Directory -Path $releasesDir -Force | Out-Null
-        $linkTarget = Join-Path $workRoot 'link-release-target'
-        New-Item -ItemType Directory -Path $linkTarget | Out-Null
-        New-Item -ItemType SymbolicLink -Path (Join-Path $releasesDir $onlineTag) -Target $linkTarget | Out-Null
-        $message = Get-Refusal { Invoke-DirectRelease -ProgramDataRoot $pd -Files $goodPairFiles }
-        Expect ($message -match 'link or junction') "link gave: $message"
-        Expect (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count -eq 0) 'content was written behind the link'
+    Check 'publication: a link at the release folder is removed as a link, its target is untouched and the pair is saved' {
+        $scenario = Invoke-SavedDamageScenario -Name 'link-release' -Damage {
+            param($releaseDir, $root)
+            Remove-Item -LiteralPath $releaseDir -Recurse -Force
+            $linkTarget = Join-Path $root 'link-release-target'
+            New-Item -ItemType Directory -Path $linkTarget | Out-Null
+            [IO.File]::WriteAllText((Join-Path $linkTarget 'keep.txt'), 'keep')
+            New-Item -ItemType SymbolicLink -Path $releaseDir -Target $linkTarget | Out-Null
+        }
+        $linkTarget = Join-Path $scenario.ProgramDataRoot 'link-release-target'
+        $targetNames = @(Get-ChildItem -LiteralPath $linkTarget -Force | ForEach-Object { $_.Name })
+        Expect (($targetNames -join '|') -ceq 'keep.txt') "content changed behind the link: $($targetNames -join ', ')"
+        Expect ([IO.File]::ReadAllText((Join-Path $linkTarget 'keep.txt')) -ceq 'keep') 'the target file was changed'
+        Expect (-not (Get-Item -LiteralPath $scenario.ReleaseDirectory -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) 'the new release folder is still a link'
+    }
+    Check 'publication race: a differing pair saved before Directory.Move keeps SavedMismatch' {
+        $pd = New-ProgramDataSim 'publish-race'
+        $releasesRoot = New-CoworkerProtectedReleasesRoot -ProgramDataRoot $pd
+        $raced = Join-Path $releasesRoot $onlineTag
+        New-CoworkerRestrictedDirectory -Path $raced
+        [IO.File]::WriteAllText((Join-Path $raced $onlineZipName), 'other saved bytes')
+        [IO.File]::WriteAllText((Join-Path $raced 'checksums.txt'), "$('cd' * 32)  $onlineZipName`n")
+        $message = Get-Refusal {
+            Publish-CoworkerReleasePair -ReleasesRoot $releasesRoot -Tag $onlineTag -ArchiveName $onlineZipName `
+                -ZipPath $goodPair.ZipPath -ChecksumPath $goodPair.ChecksumPath -Language 'en'
+        }
+        Expect ($message -match 'differs from the downloaded pair') "race gave: $message"
+        Expect ([IO.File]::ReadAllText((Join-Path $raced $onlineZipName)) -ceq 'other saved bytes') 'the concurrently saved ZIP was overwritten'
     }
     Check 'publication on Windows: the releases folder is restricted to Administrators and SYSTEM' {
         if (-not $IsWindows) { return }
@@ -1145,6 +1520,196 @@ param([pscustomobject] $VerifiedPackage)
             $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object)
             Expect (($sids -join ',') -ceq 'S-1-5-18,S-1-5-32-544') "unexpected grants on ${path}: $($sids -join ',')"
         }
+    }
+
+    # --- Local mode: default releases folder and version listing ---------------
+    function Get-LocalReleasesRoot {
+        param([Parameter(Mandatory)] [string] $ProgramDataRoot)
+        return Join-Path (Join-Path $ProgramDataRoot 'CoworkerKeeperDeployment') 'releases'
+    }
+    # Builds a valid release ZIP for $VersionTag in $Folder, with a checksums.txt whose row is its real SHA-256.
+    # The parameter is not named $Tag: New-OnlineEntries reads the script's $tag by dynamic scope, so a local $Tag would shadow it.
+    function New-LocalReleasePair {
+        param([Parameter(Mandatory)] [string] $Folder, [Parameter(Mandatory)] [string] $VersionTag)
+        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        $zipName = "cpa-usage-keeper_${VersionTag}_windows_amd64.zip"
+        $built = New-SyntheticZipFile -Name "build-$([guid]::NewGuid().ToString('N')).zip" -Entries (New-OnlineEntries -Version $VersionTag)
+        $zipPath = Join-Path $Folder $zipName
+        Move-Item -LiteralPath $built -Destination $zipPath
+        $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $checksumPath = Join-Path $Folder 'checksums.txt'
+        Write-ChecksumFile -Path $checksumPath -Lines @("$sha256  $zipName")
+        return [pscustomobject]@{ ZipPath = $zipPath; ChecksumPath = $checksumPath }
+    }
+    $listingTags = @('v2.2.3-coworker-beta01', 'v2.4.0-coworker-beta01', 'v2.10.0-coworker-beta01')
+    Check 'local releases: the default folder is the releases root and is never created' {
+        $pd = New-ProgramDataSim 'local-root-readonly'
+        $releasesRoot = Get-CoworkerReleasesRootPath -ProgramDataRoot $pd
+        Expect ($releasesRoot -ceq [IO.Path]::GetFullPath((Get-LocalReleasesRoot -ProgramDataRoot $pd))) "releases root was $releasesRoot"
+        Expect (-not (Test-Path -LiteralPath $releasesRoot)) 'the releases root was created'
+    }
+    Check 'local releases: a folder lists its version folders newest first with origin version-folder' {
+        $root = Join-Path $workRoot 'listing-newest'
+        foreach ($listingTag in $listingTags) { New-LocalReleasePair -Folder (Join-Path $root $listingTag) -VersionTag $listingTag | Out-Null }
+        $listing = Get-CoworkerLocalReleaseOptions -Location $root
+        $listed = @($listing.Options | ForEach-Object { "$($_.Origin):$($_.Tag)" }) -join ','
+        Expect ($listed -ceq "version-folder:$($listingTags[2]),version-folder:$($listingTags[1]),version-folder:$($listingTags[0])") "listed $listed"
+        Expect ($listing.Hidden -eq 0) "hidden count was $($listing.Hidden)"
+    }
+    Check 'local releases: a folder with a direct ZIP and version folders lists both' {
+        $root = Join-Path $workRoot 'listing-both'
+        New-LocalReleasePair -Folder $root -VersionTag 'v2.10.0-coworker-beta01' | Out-Null
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        $listing = Get-CoworkerLocalReleaseOptions -Location $root
+        $listed = @($listing.Options | ForEach-Object { "$($_.Origin):$($_.Tag)" }) -join ','
+        Expect ($listed -ceq 'direct-zip:v2.10.0-coworker-beta01,version-folder:v2.4.0-coworker-beta01') "listed $listed"
+    }
+    Check 'local releases: a symlinked version folder is skipped and its target is untouched' {
+        $root = Join-Path $workRoot 'listing-link'
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.2.3-coworker-beta01') -VersionTag 'v2.2.3-coworker-beta01' | Out-Null
+        $target = Join-Path $workRoot 'listing-link-target'
+        $targetPair = New-LocalReleasePair -Folder $target -VersionTag 'v2.4.0-coworker-beta01'
+        New-Item -ItemType SymbolicLink -Path (Join-Path $root 'v2.4.0-coworker-beta01') -Target $target | Out-Null
+        $listing = Get-CoworkerLocalReleaseOptions -Location $root
+        $listed = @($listing.Options | ForEach-Object { $_.Tag }) -join ','
+        Expect ($listed -ceq 'v2.2.3-coworker-beta01') "listed $listed"
+        Expect ($listing.Hidden -eq 0) "a link was counted as hidden: $($listing.Hidden)"
+        Expect (Test-Path -LiteralPath $targetPair.ZipPath -PathType Leaf) 'the link target ZIP was removed'
+        Expect (Test-Path -LiteralPath $targetPair.ChecksumPath -PathType Leaf) 'the link target checksums.txt was removed'
+    }
+    Check 'local releases: malformed and below-floor folders are hidden and LocalHidden counts them' {
+        $root = Join-Path $workRoot 'listing-hidden'
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.2.2-coworker-beta01') -VersionTag 'v2.2.2-coworker-beta01' | Out-Null
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.2.3-coworker-beta1') -VersionTag 'v2.2.3-coworker-beta1' | Out-Null
+        $listing = Get-CoworkerLocalReleaseOptions -Location $root
+        Expect ((@($listing.Options | ForEach-Object { $_.Tag }) -join ',') -ceq 'v2.4.0-coworker-beta01') 'a hidden release was listed'
+        Expect ($listing.Hidden -eq 2) "hidden count was $($listing.Hidden)"
+        Set-PromptAnswers @('YES')
+        $output = @(& {
+                Resolve-CoworkerPackageSelection -SearchDirectory $root -Language 'en' -Prompt $scriptedPrompt
+            } *>&1 | ForEach-Object { "$_" })
+        $hiddenLine = Get-CoworkerMessage -Language 'en' -Key 'LocalHidden' -Arguments @(2)
+        Expect ((@($output) -join "`n").Contains($hiddenLine)) "LocalHidden was not printed: $($output -join ' | ')"
+    }
+    Check 'local releases: a typed ZIP path is not filtered by the tag floor' {
+        $root = Join-Path $workRoot 'typed-below-floor'
+        $belowFloor = New-LocalReleasePair -Folder $root -VersionTag 'v2.2.2-coworker-beta01'
+        Set-PromptAnswers @($belowFloor.ZipPath, 'YES')
+        $selection = Resolve-CoworkerPackageSelection -SearchDirectory $root -Language 'en' -Prompt $scriptedPrompt
+        Expect ($selection.Tag -ceq 'v2.2.2-coworker-beta01') "typed ZIP gave tag $($selection.Tag)"
+    }
+    Check 'local releases: an explicit ZIP path below the floor stays unfiltered' {
+        $root = Join-Path $workRoot 'explicit-below-floor'
+        $belowFloor = New-LocalReleasePair -Folder $root -VersionTag 'v2.2.2-coworker-beta01'
+        Set-PromptAnswers @()
+        $selection = Resolve-CoworkerPackageSelection -PackagePath $belowFloor.ZipPath -ChecksumPath $belowFloor.ChecksumPath -SearchDirectory $root -Language 'en' -Prompt $scriptedPrompt
+        Expect ($selection.Tag -ceq 'v2.2.2-coworker-beta01') "explicit ZIP gave tag $($selection.Tag)"
+        Expect ($script:promptQuestions.Count -eq 0) 'explicit ZIP prompted'
+    }
+    Check 'local releases: a single version folder is picked without a number, and -PackagePath with a folder expands it' {
+        $root = Join-Path $workRoot 'single-version'
+        $pair = New-LocalReleasePair -Folder (Join-Path $root 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01'
+        Set-PromptAnswers @()
+        $single = Resolve-CoworkerPackageSelection -SearchDirectory $root -ChecksumPath $pair.ChecksumPath -Language 'en' -Prompt $scriptedPrompt
+        Expect ($single.Tag -ceq 'v2.4.0-coworker-beta01') 'the single version folder was not picked'
+        Expect ($script:promptQuestions.Count -eq 0) 'a single release asked a question'
+        $expanded = Resolve-CoworkerPackageSelection -PackagePath $root -ChecksumPath $pair.ChecksumPath -SearchDirectory $root -Language 'en' -Prompt $scriptedPrompt
+        Expect ($expanded.SourcePath -ceq [IO.Path]::GetFullPath($pair.ZipPath)) "folder expansion gave $($expanded.SourcePath)"
+        Expect ($script:promptQuestions.Count -eq 0) 'a folder with an explicit checksum list prompted'
+    }
+    Check 'local releases: a saved release folder uses its checksums.txt without YES, and a folder outside the releases root still asks YES' {
+        $pd = New-ProgramDataSim 'local-saved-trust'
+        $releasesRoot = Get-LocalReleasesRoot -ProgramDataRoot $pd
+        New-LocalReleasePair -Folder (Join-Path $releasesRoot 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        Set-PromptAnswers @()
+        $saved = Resolve-CoworkerPackageSelection -SearchDirectory $releasesRoot -SavedReleasesRoot $releasesRoot -Language 'en' -Prompt $scriptedPrompt
+        Expect ($saved.ChecksumSource -ceq 'saved-release') "saved folder source was $($saved.ChecksumSource)"
+        Expect ($script:promptQuestions.Count -eq 0) 'the saved checksum list was confirmed with a prompt'
+        $copied = Join-Path $workRoot 'local-copied-release'
+        New-LocalReleasePair -Folder (Join-Path $copied 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        Set-PromptAnswers @('YES')
+        $outside = Resolve-CoworkerPackageSelection -SearchDirectory $copied -SavedReleasesRoot $releasesRoot -Language 'en' -Prompt $scriptedPrompt
+        Expect ($outside.ChecksumSource -ceq 'acknowledged-sibling') "outside folder source was $($outside.ChecksumSource)"
+        Expect ($script:promptQuestions.Count -eq 1) 'the outside folder did not ask YES'
+    }
+    Check 'local releases: a saved release folder that fails the restricted-folder checks falls back to YES' {
+        $pd = New-ProgramDataSim 'local-saved-extra'
+        $releasesRoot = Get-LocalReleasesRoot -ProgramDataRoot $pd
+        $savedPair = New-LocalReleasePair -Folder (Join-Path $releasesRoot 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01'
+        [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $savedPair.ZipPath) 'extra.txt'), 'x')
+        Set-PromptAnswers @('YES')
+        $selection = Resolve-CoworkerPackageSelection -SearchDirectory $releasesRoot -SavedReleasesRoot $releasesRoot -Language 'en' -Prompt $scriptedPrompt
+        Expect ($selection.ChecksumSource -ceq 'acknowledged-sibling') "extra-file folder source was $($selection.ChecksumSource)"
+        Expect ($script:promptQuestions.Count -eq 1) 'the extra-file folder did not ask YES'
+    }
+    Check 'local releases: three version folders list newest first, and a chosen number dispatches that release with no download' {
+        $pd = New-ProgramDataSim 'local-three-versions'
+        $releasesRoot = Get-LocalReleasesRoot -ProgramDataRoot $pd
+        foreach ($listingTag in $listingTags) { New-LocalReleasePair -Folder (Join-Path $releasesRoot $listingTag) -VersionTag $listingTag | Out-Null }
+        $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $pd 'record.txt'
+        # Source 2, Enter for the releases root, then number 2: v2.4.0 is the second newest.
+        Set-PromptAnswers @('2', '', '2')
+        $result = Invoke-CapturedLauncher -Run {
+            Invoke-CheckedLauncher -Arguments @{
+                Language = 'en'; Prompt = $scriptedPrompt; ReleaseLister = $script:forbiddenLister; AssetDownloader = $script:forbiddenDownloader
+                RetryDelaySeconds = 0; ProgramDataRoot = $pd; ReplaceableRoots = @()
+            }
+        }
+        Expect ($result.ExitCode -eq 0) "exit was $($result.ExitCode)"
+        $localPick = Get-CoworkerMessage -Language 'en' -Key 'LocalPick' -Arguments @($releasesRoot)
+        Expect ($result.Text.Contains($localPick)) 'LocalPick was not printed'
+        Expect ($result.Text.Contains("[3] $($listingTags[0])")) 'the numbered list does not show the oldest release as number 3'
+        $expectedZip = [IO.Path]::GetFullPath((Join-Path (Join-Path $releasesRoot 'v2.4.0-coworker-beta01') 'cpa-usage-keeper_v2.4.0-coworker-beta01_windows_amd64.zip'))
+        Expect ((Get-Content -LiteralPath $env:COWORKER_TEST_DISPATCH_RECORD -Raw) -ceq "v2.4.0-coworker-beta01|$expectedZip|Current14") 'the chosen release was not dispatched'
+    }
+    Check 'local releases: Enter at the location question offers the releases root and a single saved release needs no YES' {
+        $pd = New-ProgramDataSim 'local-enter-default'
+        $releasesRoot = Get-LocalReleasesRoot -ProgramDataRoot $pd
+        New-LocalReleasePair -Folder (Join-Path $releasesRoot 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $pd 'record.txt'
+        Set-PromptAnswers @('2', '')
+        $exit = Invoke-CheckedLauncher -Arguments @{
+            Language = 'en'; Prompt = $scriptedPrompt; ReleaseLister = $script:forbiddenLister; AssetDownloader = $script:forbiddenDownloader
+            RetryDelaySeconds = 0; ProgramDataRoot = $pd; ReplaceableRoots = @()
+        }
+        Expect ($exit -eq 0) "exit was $exit"
+        Expect (@($script:promptQuestions | Where-Object { $_.Contains($releasesRoot) }).Count -eq 1) 'the location question does not name the releases root'
+        Expect ($script:promptQuestions.Count -eq 2) "expected the source and location prompts only, got $($script:promptQuestions.Count)"
+    }
+    Check 'local releases: a missing releases root prints LocalLocationEmpty and asks for a path without failing' {
+        $pd = New-ProgramDataSim 'local-missing-root'
+        $releasesRoot = Get-LocalReleasesRoot -ProgramDataRoot $pd
+        $typedFolder = Join-Path $workRoot 'typed-release-folder'
+        New-LocalReleasePair -Folder (Join-Path $typedFolder 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $pd 'record.txt'
+        Set-PromptAnswers @('2', '', $typedFolder, 'YES')
+        $result = Invoke-CapturedLauncher -Run {
+            Invoke-CheckedLauncher -Arguments @{
+                Language = 'en'; Prompt = $scriptedPrompt; ReleaseLister = $script:forbiddenLister; AssetDownloader = $script:forbiddenDownloader
+                RetryDelaySeconds = 0; ProgramDataRoot = $pd; ReplaceableRoots = @()
+            }
+        }
+        Expect ($result.ExitCode -eq 0) "exit was $($result.ExitCode)"
+        $emptyLine = Get-CoworkerMessage -Language 'en' -Key 'LocalLocationEmpty' -Arguments @($releasesRoot)
+        Expect ($result.Text.Contains($emptyLine)) 'LocalLocationEmpty was not printed'
+        Expect (-not (Test-Path -LiteralPath $releasesRoot)) 'local mode created the releases root'
+    }
+    Check 'local releases: -PackagePath with a folder skips the location question' {
+        $pd = New-ProgramDataSim 'local-package-folder'
+        $root = Join-Path $workRoot 'packagepath-folder'
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.2.3-coworker-beta01') -VersionTag 'v2.2.3-coworker-beta01' | Out-Null
+        New-LocalReleasePair -Folder (Join-Path $root 'v2.4.0-coworker-beta01') -VersionTag 'v2.4.0-coworker-beta01' | Out-Null
+        $env:COWORKER_TEST_DISPATCH_RECORD = Join-Path $pd 'record.txt'
+        # Number 1 is v2.4.0, the newest. Its folder is not the releases root, so its checksum list still needs YES.
+        Set-PromptAnswers @('1', 'YES')
+        $exit = Invoke-CheckedLauncher -Arguments @{
+            PackagePath = $root; Language = 'en'; Prompt = $scriptedPrompt; ReleaseLister = $script:forbiddenLister
+            AssetDownloader = $script:forbiddenDownloader; RetryDelaySeconds = 0; ProgramDataRoot = $pd; ReplaceableRoots = @()
+        }
+        Expect ($exit -eq 0) "exit was $exit"
+        Expect (@($script:promptQuestions | Where-Object { $_.Contains('Folder or ZIP with the release') }).Count -eq 0) 'the location question was asked'
+        Expect ((Get-Content -LiteralPath $env:COWORKER_TEST_DISPATCH_RECORD -Raw).StartsWith('v2.4.0-coworker-beta01|')) 'the newest release was not dispatched'
     }
 
     # --- Launcher file contract ------------------------------------------------

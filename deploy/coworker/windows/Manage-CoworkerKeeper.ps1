@@ -4,8 +4,10 @@
     release package that Start-CoworkerDeployment.ps1 verified.
 
 .DESCRIPTION
-    One operation per invocation: the controller shows status from read-only inspection,
-    runs the single operation chosen from the menu, and prints a refreshed status. Writes
+    Menu loop until Exit: the controller shows status from read-only inspection and the menu,
+    runs the operation chosen, prints a refreshed status, and shows the menu again. The loop
+    ends at Exit, at `c` on the main menu, after three consecutive invalid entries, or on a
+    package or lock integrity stop. Each operation runs under its own lock and checks. Writes
     follow a separate typed review. The review records a fingerprint of the approved
     values and the host facts they rest on (SCM state, ACL fingerprints, connected Private
     subnet facts, retained data). The fingerprint is recomputed under the shared operation
@@ -17,7 +19,10 @@
     Language comes from the verified package (fa or en, fa by default). Nested tool output
     is captured, sanitized and never printed raw.
 
-    Return value: exactly one [pscustomobject] with ExitCode on the success stream.
+    Return value: exactly one [pscustomobject] with ExitCode on the success stream. The code is
+    the most severe result among the operations that ran, ranked 2 > 3 > 1 > 0, and 0 when none
+    ran. A session stop (unreadable locations record, failed package check, or a lock still held
+    after an operation) returns at least 1, and 2 for a leaked lock.
       0  completed, or canceled before any deployment change
       1  refused before any deployment change (including approval drift)
       2  failed after a change started; the printed state says what to check next
@@ -153,10 +158,55 @@ $script:CoworkerTextCatalog = @{
     'guided.retainedQ' = @{ fa = 'داده‌های باقی‌مانده را بپذیرم و تنظیمات را بازسازی کنم؟'; en = 'Adopt the retained data and regenerate settings?' }
     'guided.envSummary' = @{ fa = 'تنظیمات keeper اصلی: {0} کلید وراثتی، {1} کلید جایگزین می‌شود. مقدارها هرگز نمایش داده نمی‌شوند.'; en = 'Incumbent env: {0} inherited key(s), {1} replaced. Values are never shown.' }
     'guided.risk'      = @{ fa = '  ریسک  کلید وراثتی {0,-34} {1}'; en = '  RISK    inherited {0,-34} {1}' }
-    'guided.mainDefault' = @{ fa = 'مسیر app.db کیپر اصلی [{0}]'; en = 'Main keeper app.db path [{0}]' }
-    'guided.mainPrompt' = @{ fa = 'مسیر کامل app.db کیپر اصلی'; en = 'Main keeper app.db full path' }
     'guided.mainRefused' = @{ fa = 'رد شد: {0}'; en = 'Refused: {0}' }
-    'guided.mainNone'  = @{ fa = 'مسیر معتبری برای app.db وارد نشد.'; en = 'No usable Main database path was entered.' }
+    'loc.labelIncumbent' = @{ fa = 'پوشهٔ کیپر اصلی'; en = 'Incumbent keeper folder' }
+    'loc.labelMainDb'  = @{ fa = 'پایگاه داده اصلی (app.db)'; en = 'Main database (app.db)' }
+    'loc.labelConfigRoot' = @{ fa = 'پوشهٔ داده‌های همکار'; en = 'Coworker data folder' }
+    'loc.none'         = @{ fa = '(هیچ)'; en = '(none)' }
+    'loc.sourceRecord' = @{ fa = 'ثبت‌شده'; en = 'saved record' }
+    'loc.sourceDefault' = @{ fa = 'پیش‌فرض'; en = 'default' }
+    'loc.sourceEntered' = @{ fa = 'واردشده'; en = 'entered' }
+    'loc.summary'      = @{ fa = '{0}: {1} ({2})'; en = '{0}: {1} ({2})' }
+    'loc.defaultInvalid' = @{ fa = '{0}: مسیر پیش‌فرض معتبر نیست: {1}. دلیل: {2}'; en = '{0}: the default is not valid: {1}. Reason: {2}' }
+    'loc.incumbentPrompt' = @{ fa = 'مسیر پوشهٔ کیپر اصلی (پوشه‌ای که .env دارد)'; en = 'Incumbent keeper folder (the folder that holds .env)' }
+    'loc.mainDbPrompt' = @{ fa = 'مسیر کامل app.db کیپر اصلی (داخل WORK_DIR)'; en = 'Full path of the incumbent app.db (inside WORK_DIR)' }
+    'loc.configRootPrompt' = @{ fa = 'مسیر پوشهٔ داده‌های همکار (نامش .cpa-usage-keeper-coworker باشد)'; en = 'Coworker data folder (its name must be .cpa-usage-keeper-coworker)' }
+    'loc.refused'      = @{ fa = 'رد شد: {0}'; en = 'Refused: {0}' }
+    'loc.gaveUp'       = @{ fa = '{0}: مسیر معتبری وارد نشد. مسیرهای بررسی‌شده: {1}. {2}'; en = '{0}: no valid path was entered. Paths checked: {1}. {2}' }
+    'loc.fixIncumbent' = @{ fa = 'برای رفع: پوشه‌ای را انتخاب کنید که .env کیپر اصلی را دارد، روی همین ماشین است و بیرون از پوشه‌های همکار قرار دارد.'; en = 'To fix: choose the folder that holds the incumbent .env, on this machine, outside the coworker folders.' }
+    'loc.fixMainDb'    = @{ fa = 'برای رفع: app.db کیپر اصلی را داخل WORK_DIR آن، در زیرپوشه‌ای غیر از پوشه‌های محافظت‌شدهٔ ویندوز یا پروفایل انتخاب کنید.'; en = 'To fix: choose the incumbent app.db inside its WORK_DIR, in a subfolder rather than a protected Windows or profile folder.' }
+    'loc.fixConfigRoot' = @{ fa = 'برای رفع: پوشه‌ای با نام .cpa-usage-keeper-coworker را مستقیماً داخل پوشهٔ یک کاربر ویندوز انتخاب کنید.'; en = 'To fix: choose a folder named .cpa-usage-keeper-coworker directly inside a Windows user profile.' }
+    'loc.reason.pathEmpty' = @{ fa = '{0} خالی است. مسیر کامل وارد کنید.'; en = '{0} is empty. Enter a full path.' }
+    'loc.reason.pathDevicePrefix' = @{ fa = '{0} نباید پیشوند دستگاه (\\?\ یا \\.\) داشته باشد.'; en = '{0} must not use a device prefix (\\?\ or \\.\).' }
+    'loc.reason.pathUnc' = @{ fa = '{0} نباید مسیر UNC (\\server\share) باشد؛ از مسیر محلی درایو استفاده کنید.'; en = '{0} must not be a UNC path (\\server\share); use a local drive path.' }
+    'loc.reason.pathShortName' = @{ fa = '{0} نباید بخش نام کوتاه 8.3 (مانند PROGRA~1) داشته باشد؛ نام کامل مسیر را وارد کنید.'; en = '{0} must not contain an 8.3 short-name segment (for example PROGRA~1); use the long path.' }
+    'loc.reason.pathNotFullyQualified' = @{ fa = '{0} باید مسیر کامل با حرف درایو یا پیشوند UNC باشد.'; en = '{0} must be a fully qualified path with a drive letter or UNC prefix.' }
+    'loc.reason.pathNotAbsolute' = @{ fa = '{0} باید مسیر مطلق باشد.'; en = '{0} must be an absolute path.' }
+    'loc.reason.reparsePoint' = @{ fa = 'بخش {0} از این مسیر پیوند نمادین یا junction است. از {1} از طریق تغییرمسیر استفاده نمی‌شود.'; en = 'Path component {0} is a symbolic link or junction. Refusing to use {1} through a redirect.' }
+    'loc.reason.incumbentNotFound' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی در {0} پیدا نشد.'; en = 'Incumbent app folder not found at {0}.' }
+    'loc.reason.incumbentNoEnv' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی {0} فایل .env ندارد.'; en = 'Incumbent app folder {0} has no .env file.' }
+    'loc.reason.incumbentOverlapsAppRoot' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی با پوشهٔ برنامهٔ همکار هم‌پوشانی دارد.'; en = 'Incumbent app folder overlaps the coworker app folder.' }
+    'loc.reason.incumbentOverlapsConfigRoot' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی با پوشهٔ داده‌های همکار هم‌پوشانی دارد.'; en = 'Incumbent app folder overlaps the coworker data folder.' }
+    'loc.reason.incumbentOverlapsProtected' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی با پوشهٔ وضعیت محافظت‌شده هم‌پوشانی دارد.'; en = 'Incumbent app folder overlaps the protected state folder.' }
+    'loc.reason.workDirMissing' = @{ fa = 'WORK_DIR در .env کیپر اصلی تنظیم نشده است. برای رفع: WORK_DIR آن .env را روی پوشه‌ای بگذارید که app.db در آن است، سپس دوباره تلاش کنید.'; en = 'WORK_DIR must be set in the incumbent .env. Fix: set WORK_DIR in that .env to the folder that holds app.db, then retry.' }
+    'loc.reason.mainSameAsOwn' = @{ fa = 'مسیر پایگاه داده اصلی به خود پایگاه داده همکار اشاره می‌کند. app.db کیپر اصلی را انتخاب کنید.'; en = 'The Main database path points at the coworker database itself. Choose the incumbent keeper app.db.' }
+    'loc.reason.mainNotFound' = @{ fa = 'پایگاه داده اصلی در {0} پیدا نشد.'; en = 'Main database not found at {0}.' }
+    'loc.reason.mainNotSqlite' = @{ fa = 'فایل پایگاه داده اصلی با هدر SQLite شروع نمی‌شود.'; en = 'The Main database file does not start with the SQLite header.' }
+    'loc.reason.mainOutsideWorkDir' = @{ fa = 'پایگاه داده اصلی باید داخل WORK_DIR کیپر اصلی باشد.'; en = 'The Main database must be inside the incumbent WORK_DIR.' }
+    'loc.reason.mainInsideOwn' = @{ fa = 'پایگاه داده اصلی نباید داخل پوشه‌های خود همکار باشد.'; en = 'The Main database must not be inside the coworker''s own folders.' }
+    'loc.reason.mainProtectedFolder' = @{ fa = 'پوشهٔ پایگاه داده اصلی یک پوشهٔ محافظت‌شدهٔ ویندوز است (ریشهٔ درایو، پروفایل کاربر، Windows، Program Files یا ProgramData). پایگاه داده را در زیرپوشه قرار دهید.'; en = 'The Main database folder is a protected Windows folder (volume root, user profile, Windows, Program Files or ProgramData). Put the database in a subfolder.' }
+    'loc.reason.configRootName' = @{ fa = 'پوشهٔ داده‌های همکار باید {0} نام داشته باشد.'; en = 'The coworker data folder must be named {0}.' }
+    'loc.reason.configRootNotProfile' = @{ fa = 'پوشهٔ داده‌های همکار باید مستقیماً داخل پروفایل کاربر ویندوز (ورودی ProfileList) باشد.'; en = 'The coworker data folder must sit directly inside a Windows user profile (ProfileList entry).' }
+    'loc.reason.configRootParentMissing' = @{ fa = 'پوشهٔ والد پوشهٔ داده‌های همکار وجود ندارد.'; en = 'The coworker data folder parent does not exist.' }
+    'loc.reason.configRootNotFolder' = @{ fa = 'مسیر پوشهٔ داده‌های همکار وجود دارد اما پوشه نیست.'; en = 'The coworker data folder path exists and is not a folder.' }
+    'loc.reason.configOverlapsAppRoot' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ برنامهٔ همکار هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the coworker app folder.' }
+    'loc.reason.configOverlapsIncumbentApp' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ برنامهٔ کیپر اصلی هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the incumbent app folder.' }
+    'loc.reason.configOverlapsWorkDir' = @{ fa = 'پوشهٔ داده‌های همکار با WORK_DIR کیپر اصلی هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the incumbent WORK_DIR.' }
+    'loc.reason.configOverlapsProtected' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ وضعیت محافظت‌شده هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the protected state folder.' }
+    'loc.reasonLabel.incumbent' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی'; en = 'Incumbent app folder' }
+    'loc.reasonLabel.workDir' = @{ fa = 'WORK_DIR کیپر اصلی'; en = 'Incumbent WORK_DIR' }
+    'loc.reasonLabel.mainDb' = @{ fa = 'مسیر پایگاه داده اصلی'; en = 'Main database path' }
+    'loc.reasonLabel.configRoot' = @{ fa = 'پوشهٔ داده‌های همکار'; en = 'Coworker data folder' }
     'guided.readText'  = @{ fa = 'Read به کل پوشه {0} داده می‌شود و همهٔ فایل‌های مستقیم آن را برای سرویس Coworker نمایان می‌کند: {1}'; en = 'Read is granted on the whole folder {0}; every direct file in it becomes visible to the coworker service: {1}' }
     'guided.noFiles'   = @{ fa = '(فایل مستقیمی وجود ندارد)'; en = '(no direct files)' }
     'guided.readQ'     = @{ fa = 'Read را روی همهٔ فایل‌های بالا تأیید می‌کنید؟'; en = 'Approve Read on all direct files listed above?' }
@@ -220,7 +270,10 @@ $script:CoworkerTextCatalog = @{
     'adopt.notCovered' = @{ fa = 'سیاست مؤثر فایروال این محدوده را برای پورت تأیید نمی‌کند (ممکن است Block یا قاعدهٔ دیگری در کار باشد).'; en = 'Effective firewall policy does not cover this scope on the port (a Block or other rule may apply).' }
     'adopt.foreign'    = @{ fa = 'دسترسی خارجی یا گسترده‌تر روی همین پورت وجود دارد.'; en = 'Foreign or wider access exists on the same port.' }
     'guided.fingerprintNote' = @{ fa = 'اثرانگشت شامل وضعیت SCM، ACL پوشه‌ها، زیرشبکه‌های Private و داده‌های باقی‌مانده است.'; en = 'The fingerprint covers SCM state, folder ACLs, connected Private subnets and retained data.' }
-    'session.stopped'  = @{ fa = 'جلسه بدون عملیات بسته شد.'; en = 'Session closed without an operation.' }
+    'session.stopped'  = @{ fa = 'جلسه بسته شد.'; en = 'Session closed.' }
+    'session.attemptsEnded' = @{ fa = 'پس از ۳ تلاش شمارهٔ معتبری وارد نشد. جلسه بسته شد.'; en = 'No valid number after 3 attempts. The session is closed.' }
+    'session.lockHeld' = @{ fa = 'قفل عملیات هنوز نگه داشته شده است. جلسه متوقف می‌شود و عملیات دیگری اجرا نمی‌شود.'; en = 'An operation lock is still held. The session stops and runs no other operation.' }
+    'op.failed'        = @{ fa = 'عملیات با خطا متوقف شد: {0}. بازگشت به منو.'; en = 'The operation stopped with an error: {0}. Back to the menu.' }
     'menu.remove'      = @{ fa = 'حذف Coworker Keeper (با تأیید جداگانه)'; en = 'Remove Coworker Keeper (separate confirmations)' }
     'menu.upgrade'     = @{ fa = 'ارتقای Coworker Keeper'; en = 'Upgrade Coworker Keeper' }
     'menu.rollback'    = @{ fa = 'بازگردانی به نسخهٔ قبلی'; en = 'Roll back to a previous release' }
@@ -444,6 +497,29 @@ function Write-CoworkerText {
     if ($Color) { Write-Host $text -ForegroundColor $Color } else { Write-Host $text }
 }
 
+# Keyed refusals (New-CoworkerReasonException) print the catalog text for the session language. A label
+# argument is swapped for its own catalog text, so an English label never appears in a Persian session.
+# Any other error prints its message unchanged.
+$script:CoworkerReasonLabelKeys = @{
+    'Incumbent app folder' = 'loc.reasonLabel.incumbent'
+    'Incumbent WORK_DIR'   = 'loc.reasonLabel.workDir'
+    'Main database path'   = 'loc.reasonLabel.mainDb'
+    'Coworker data folder' = 'loc.reasonLabel.configRoot'
+}
+
+function Get-CoworkerReasonText {
+    param(
+        [Parameter(Mandatory)] [AllowNull()] [Exception] $Exception,
+        [string] $Language = $script:CoworkerActiveLanguage
+    )
+    if (-not $Exception.Data.Contains('CoworkerReasonKey')) { return [string]$Exception.Message }
+    $arguments = @(foreach ($argument in @($Exception.Data['CoworkerReasonArguments'])) {
+            $labelKey = $script:CoworkerReasonLabelKeys[[string]$argument]
+            if ($labelKey) { Get-CoworkerText -Key $labelKey -Language $Language } else { $argument }
+        })
+    return Get-CoworkerText -Key ([string]$Exception.Data['CoworkerReasonKey']) -Arguments $arguments -Language $Language
+}
+
 function Resolve-CoworkerLanguage {
     param([AllowNull()] [pscustomobject] $Package)
     $value = 'fa'
@@ -538,7 +614,7 @@ function Get-CoworkerSanitizedText {
     $clean = $Text
     foreach ($secret in @($Secrets | Where-Object { $_ })) { $clean = $clean.Replace($secret, '[redacted]') }
     $clean = [regex]::Replace($clean, '(?i)([A-Za-z_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|CREDENTIAL|KEY)[A-Za-z_]*)\s*[=:]\s*\S+', '$1=[redacted]')
-    return $clean
+    return [regex]::Replace($clean, '[\x00-\x08\x0B-\x1F\x7F]', '?')
 }
 
 function Get-CoworkerFailureSummary {
@@ -870,7 +946,6 @@ function Get-CoworkerManagerStatus {
         RemovalOwnership    = $removalOwnership
         ScopeState          = $scopeState
         ScopeCanonical      = $scopeCanonical
-        IncumbentEnvPresent = [bool](Test-Path -LiteralPath $Layout.IncumbentEnvPath -PathType Leaf)
         RetainedNames       = $retainedNames
         TrustState          = $trustState
         TrustReasonKey      = $trustReasonKey
@@ -984,7 +1059,6 @@ function Get-CoworkerMenuActions {
     $installable = ($Status.State -in @('CleanInstall', 'RetainedData'))
     $installReason = ''
     if (-not $installable) { $installReason = Get-CoworkerText -Key 'menu.notApplicable' -Arguments @($Status.State) }
-    elseif (-not $Status.IncumbentEnvPresent) { $installReason = Get-CoworkerText -Key 'guided.mainNone' }
     $installKey = if ($Status.State -eq 'RetainedData') { 'menu.installRetained' } else { 'menu.install' }
     $actions.Add([pscustomobject]@{ Id = 'install'; Label = (Get-CoworkerText -Key $installKey); Enabled = ($installReason -eq ''); Reason = $installReason })
 
@@ -1063,31 +1137,6 @@ function Read-CoworkerNetworkScope {
 # Main database and backup checks. Only the SQLite header and file identity are read.
 # ---------------------------------------------------------------------------
 
-function Test-CoworkerOnWindows {
-    return ($IsWindows -or $env:OS -eq 'Windows_NT')
-}
-
-# Offline fixtures run on non-Windows hosts. There the path check is only "rooted";
-# on Windows the drive-letter or UNC requirement applies exactly as the installer does.
-function Assert-CoworkerAbsoluteWindowsPath {
-    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Label)
-    if (Test-CoworkerOnWindows) {
-        $normalized = $Path -replace '/', '\'
-        if ($normalized -notmatch '^[A-Za-z]:\\' -and $normalized -notmatch '^\\\\') {
-            throw "$Label must be a fully qualified path with a drive letter or UNC prefix."
-        }
-        return ([IO.Path]::GetFullPath($normalized)).TrimEnd('\')
-    }
-    if (-not [IO.Path]::IsPathRooted($Path)) { throw "$Label must be an absolute path." }
-    return ([IO.Path]::GetFullPath($Path)).TrimEnd('/')
-}
-
-function ConvertTo-CoworkerManagerPath {
-    param([Parameter(Mandatory)] [string] $Path)
-    $platformPath = if (Test-CoworkerOnWindows) { $Path -replace '/', '\' } else { $Path }
-    return ([IO.Path]::GetFullPath($platformPath)).TrimEnd('\', '/')
-}
-
 function Test-CoworkerSqliteFileHeader {
     param([Parameter(Mandatory)] [string] $Path)
     $magic = [System.Text.Encoding]::ASCII.GetBytes("SQLite format 3`0")
@@ -1106,17 +1155,6 @@ function Test-CoworkerSqliteFileHeader {
     }
 }
 
-function Get-CoworkerDefaultMainDatabasePath {
-    param([Parameter(Mandatory)] $Entries)
-    foreach ($key in $Entries.Keys) {
-        if ($key -ieq 'WORK_DIR' -and ([string]$Entries[$key]).Trim()) {
-            $directory = ConvertTo-CoworkerManagerPath -Path (([string]$Entries[$key]).Trim())
-            return (Join-Path $directory 'app.db')
-        }
-    }
-    return ''
-}
-
 function Assert-CoworkerMainDatabaseChoice {
     param(
         [Parameter(Mandatory)] [string] $Path,
@@ -1125,10 +1163,16 @@ function Assert-CoworkerMainDatabaseChoice {
     $canonical = Assert-CoworkerAbsoluteWindowsPath -Path $Path -Label 'Main database path'
     $ownDatabase = ConvertTo-CoworkerManagerPath -Path (Join-Path $Layout.ConfigRoot 'app.db')
     if ($canonical -ieq $ownDatabase) {
-        throw 'The Main database path points at the coworker database itself. Choose the incumbent keeper app.db.'
+        throw (New-CoworkerReasonException -Key 'loc.reason.mainSameAsOwn' `
+                -Message 'The Main database path points at the coworker database itself. Choose the incumbent keeper app.db.')
     }
-    if (-not (Test-Path -LiteralPath $canonical -PathType Leaf)) { throw "Main database not found at $canonical." }
-    if (-not (Test-CoworkerSqliteFileHeader -Path $canonical)) { throw 'The Main database file does not start with the SQLite header.' }
+    if (-not (Test-Path -LiteralPath $canonical -PathType Leaf)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.mainNotFound' -Arguments @($canonical) -Message "Main database not found at $canonical.")
+    }
+    if (-not (Test-CoworkerSqliteFileHeader -Path $canonical)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.mainNotSqlite' `
+                -Message 'The Main database file does not start with the SQLite header.')
+    }
     return $canonical
 }
 
@@ -1256,16 +1300,137 @@ function Get-CoworkerDatabaseDirectoryNames {
     return @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction Stop | Sort-Object Name | ForEach-Object { [string]$_.Name })
 }
 
-function Get-CoworkerProfileListPaths {
-    $paths = @()
-    $root = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-    if (Test-Path -LiteralPath $root) {
-        $paths = @(Get-ChildItem -LiteralPath $root -ErrorAction Stop | ForEach-Object {
-                $item = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
-                if ($item -and $item.ProfileImagePath) { [string]$item.ProfileImagePath }
-            })
+# Location validators for the guided install. Each returns the canonical value or throws with
+# the rule it broke. Messages never print a value read from the incumbent .env.
+function Assert-CoworkerIncumbentFolderChoice {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [string] $ParserPath
+    )
+    $canonical = Assert-CoworkerLocationPath -Path $Path -Label 'Incumbent app folder'
+    Assert-CoworkerNoReparsePointOnPath -Path $canonical
+    if (-not (Test-Path -LiteralPath $canonical -PathType Container)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.incumbentNotFound' -Arguments @($canonical) -Message "Incumbent app folder not found at $canonical.")
     }
-    return , $paths
+    $envPath = Join-Path $canonical '.env'
+    if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.incumbentNoEnv' -Arguments @($canonical) -Message "Incumbent app folder $canonical has no .env file.")
+    }
+    Assert-CoworkerNoReparsePointOnPath -Path $envPath
+
+    $ownFolders = @(
+        @{ Key = 'loc.reason.incumbentOverlapsAppRoot'; Path = $Layout.AppRoot; Message = 'Incumbent app folder overlaps the coworker app folder.' }
+        @{ Key = 'loc.reason.incumbentOverlapsConfigRoot'; Path = $Layout.ConfigRoot; Message = 'Incumbent app folder overlaps the coworker data folder.' }
+        @{ Key = 'loc.reason.incumbentOverlapsProtected'; Path = $script:CoworkerProtectedStateRoot; Message = 'Incumbent app folder overlaps the protected state folder.' }
+    )
+    foreach ($folder in $ownFolders) {
+        if ($folder.Path -and -not (Test-CoworkerPathsDisjoint -A $canonical -B $folder.Path)) {
+            throw (New-CoworkerReasonException -Key $folder.Key -Message $folder.Message)
+        }
+    }
+
+    $incumbentLayout = $Layout | Select-Object *
+    $incumbentLayout.IncumbentAppRoot = $canonical
+    $incumbentLayout.IncumbentEnvPath = $envPath
+    $inspection = Get-CoworkerInstallInspection -Layout $incumbentLayout -ParserPath $ParserPath
+    $incumbentWorkDir = ([string]$inspection.IncumbentWorkDir).Trim()
+    if (-not $incumbentWorkDir) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.workDirMissing' `
+                -Message 'WORK_DIR must be set in the incumbent .env. Fix: set WORK_DIR in that .env to the folder that holds app.db, then retry.')
+    }
+    Assert-CoworkerLocationPath -Path $incumbentWorkDir -Label 'Incumbent WORK_DIR' | Out-Null
+    return [pscustomobject]@{ Path = $canonical; Inspection = $inspection }
+}
+
+function Assert-CoworkerMainDatabaseLocation {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir
+    )
+    Assert-CoworkerLocationPath -Path $Path -Label 'Main database path' | Out-Null
+    if (([string]$IncumbentWorkDir).Trim()) {
+        Assert-CoworkerLocationPath -Path ([string]$IncumbentWorkDir).Trim() -Label 'Incumbent WORK_DIR' | Out-Null
+    }
+    $canonical = Assert-CoworkerMainDatabaseChoice -Path $Path -Layout $Layout
+    Assert-CoworkerNoReparsePointOnPath -Path $canonical
+    if (-not (Test-CoworkerPathWithin -Child $canonical -Parent $IncumbentWorkDir)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.mainOutsideWorkDir' -Message 'The Main database must be inside the incumbent WORK_DIR.')
+    }
+    foreach ($ownRoot in @($Layout.AppRoot, $Layout.ConfigRoot, $script:CoworkerProtectedStateRoot)) {
+        if (Test-CoworkerPathWithin -Child $canonical -Parent $ownRoot) {
+            throw (New-CoworkerReasonException -Key 'loc.reason.mainInsideOwn' `
+                    -Message 'The Main database must not be inside the coworker''s own folders.')
+        }
+    }
+
+    # The service receives a Read grant on the database folder, so a shared folder is refused.
+    $directoryKey = ConvertTo-CoworkerComparablePath (Split-Path -Parent $canonical)
+    $sharedDirectories = @([IO.Path]::GetPathRoot($canonical), $env:SystemRoot, $env:ProgramFiles, $env:ProgramData) + @(Get-CoworkerProfileListPaths)
+    foreach ($shared in $sharedDirectories) {
+        $sharedKey = ConvertTo-CoworkerComparablePath ([string]$shared)
+        if ($sharedKey -and $sharedKey -eq $directoryKey) {
+            throw (New-CoworkerReasonException -Key 'loc.reason.mainProtectedFolder' `
+                    -Message 'The Main database folder is a protected Windows folder (volume root, user profile, Windows, Program Files or ProgramData). Put the database in a subfolder.')
+        }
+    }
+    return $canonical
+}
+
+function Assert-CoworkerConfigRootChoice {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir
+    )
+    $canonical = Assert-CoworkerLocationPath -Path $Path -Label 'Coworker data folder'
+    if ([IO.Path]::GetFileName($canonical) -cne $script:CoworkerConfigRootLeaf) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.configRootName' -Arguments @($script:CoworkerConfigRootLeaf) `
+                -Message "The coworker data folder must be named $($script:CoworkerConfigRootLeaf).")
+    }
+    $parent = Split-Path -Parent $canonical
+    $parentKey = ConvertTo-CoworkerComparablePath $parent
+    $profileKeys = @(Get-CoworkerProfileListPaths | ForEach-Object { ConvertTo-CoworkerComparablePath ([string]$_) })
+    if (-not $parentKey -or $parentKey -notin $profileKeys) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.configRootNotProfile' `
+                -Message 'The coworker data folder must sit directly inside a Windows user profile (ProfileList entry).')
+    }
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.configRootParentMissing' -Message 'The coworker data folder parent does not exist.')
+    }
+    Assert-CoworkerNoReparsePointOnPath -Path $canonical
+    if ((Test-Path -LiteralPath $canonical) -and -not (Test-Path -LiteralPath $canonical -PathType Container)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.configRootNotFolder' -Message 'The coworker data folder path exists and is not a folder.')
+    }
+
+    $ownFolders = @(
+        @{ Key = 'loc.reason.configOverlapsAppRoot'; Path = $Layout.AppRoot; Message = 'The coworker data folder overlaps the coworker app folder.' }
+        @{ Key = 'loc.reason.configOverlapsIncumbentApp'; Path = $Layout.IncumbentAppRoot; Message = 'The coworker data folder overlaps the incumbent app folder.' }
+        @{ Key = 'loc.reason.configOverlapsWorkDir'; Path = $IncumbentWorkDir; Message = 'The coworker data folder overlaps the incumbent WORK_DIR.' }
+        @{ Key = 'loc.reason.configOverlapsProtected'; Path = $script:CoworkerProtectedStateRoot; Message = 'The coworker data folder overlaps the protected state folder.' }
+    )
+    foreach ($folder in $ownFolders) {
+        if ($folder.Path -and -not (Test-CoworkerPathsDisjoint -A $canonical -B $folder.Path)) {
+            throw (New-CoworkerReasonException -Key $folder.Key -Message $folder.Message)
+        }
+    }
+    return $canonical
+}
+
+# Re-runs the three location validators on the resolved layout. The snapshot calls it at review and
+# under the lock, so a change to the incumbent folder, the Main database or the coworker folders
+# since the answer refuses before any write.
+function Assert-CoworkerInstallLocations {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [string] $MainDatabasePath,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
+        [Parameter(Mandatory)] [string] $ParserPath
+    )
+    Assert-CoworkerIncumbentFolderChoice -Path $Layout.IncumbentAppRoot -Layout $Layout -ParserPath $ParserPath | Out-Null
+    Assert-CoworkerMainDatabaseLocation -Path $MainDatabasePath -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir | Out-Null
+    Assert-CoworkerConfigRootChoice -Path $Layout.ConfigRoot -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir | Out-Null
 }
 
 function Test-CoworkerPortListener {
@@ -1352,6 +1517,9 @@ function Get-CoworkerInstallSnapshot {
         [Parameter(Mandatory)] [string] $ScopeCanonical,
         [Parameter(Mandatory)] [string] $PricingModel
     )
+    # The resolved locations must still validate; a change since the answer refuses here.
+    Assert-CoworkerInstallLocations -Layout $Layout -MainDatabasePath $MainDatabasePath `
+        -IncumbentWorkDir $Inspection.IncumbentWorkDir -ParserPath (Get-CoworkerBundledParserPath -Generation $Generation)
     # The folder listing and ACL shown at the Read approval must still hold; a change refuses here.
     $mainFolderNow = Get-CoworkerMainFolderFact -DatabasePath $MainDatabasePath
     Assert-CoworkerMainFolderUnchanged -Approved $MainFolderApproved -Current $mainFolderNow
@@ -1363,6 +1531,9 @@ function Get-CoworkerInstallSnapshot {
     return [ordered]@{
         PackageTag              = $Generation.Tag
         PackageSha256           = $Generation.PackageSha256
+        IncumbentAppRoot        = $Layout.IncumbentAppRoot
+        IncumbentEnvPath        = $Layout.IncumbentEnvPath
+        IncumbentWorkDir        = $Inspection.IncumbentWorkDir
         State                   = $Status.State
         ServiceState            = $Status.ServiceState
         TrustState              = $Status.TrustState
@@ -2691,21 +2862,98 @@ function Restore-CoworkerPreviousScope {
     }
 }
 
+# One location, resolved in order. A valid candidate is accepted without a prompt. Otherwise the operator
+# is asked up to $script:ManagerMaxPromptAttempts times, and a refusal prints its sanitized reason. Running
+# out of attempts prints every checked path with the fix, then cancels. The default candidate is derived from
+# the incumbent .env WORK_DIR, so it is printed only after Get-CoworkerSanitizedText (secret-shaped text is
+# redacted and control characters are replaced); validator reasons and checked paths take the same route.
+function Resolve-CoworkerLocationValue {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Candidate,
+        [Parameter(Mandatory)] [ValidateSet('record', 'default')] [string] $CandidateSource,
+        [Parameter(Mandatory)] [string] $LabelKey,
+        [Parameter(Mandatory)] [string] $PromptKey,
+        [Parameter(Mandatory)] [string] $FixKey,
+        [Parameter(Mandatory)] [scriptblock] $Validate
+    )
+    $label = Get-CoworkerText -Key $LabelKey
+    $checked = [System.Collections.Generic.List[string]]::new()
+    $checked.Add($Candidate)
+    try {
+        return [pscustomobject]@{ Value = (& $Validate $Candidate); Source = $CandidateSource }
+    }
+    catch {
+        $shown = if ($Candidate) { Get-CoworkerSanitizedText -Text $Candidate } else { Get-CoworkerText -Key 'loc.none' }
+        Write-CoworkerText -Key 'loc.defaultInvalid' -Arguments @($label, $shown, (Get-CoworkerSanitizedText -Text (Get-CoworkerReasonText -Exception $_.Exception))) -Color 'Yellow'
+    }
+    for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts; $attempt++) {
+        $answer = Read-CoworkerLine -Prompt (Get-CoworkerText -Key $PromptKey)
+        $checked.Add($answer)
+        try {
+            return [pscustomobject]@{ Value = (& $Validate $answer); Source = 'entered' }
+        }
+        catch {
+            Write-CoworkerText -Key 'loc.refused' -Arguments @((Get-CoworkerSanitizedText -Text (Get-CoworkerReasonText -Exception $_.Exception))) -Color 'Yellow'
+        }
+    }
+    $paths = @($checked | Where-Object { $_ })
+    $pathText = if ($paths.Count) { Get-CoworkerSanitizedText -Text ($paths -join ', ') } else { Get-CoworkerText -Key 'loc.none' }
+    Write-CoworkerText -Key 'loc.gaveUp' -Arguments @($label, $pathText, (Get-CoworkerText -Key $FixKey)) -Color 'Red'
+    throw [System.OperationCanceledException]::new($label)
+}
+
+# Resolves the incumbent folder, then the Main database inside its WORK_DIR, then the coworker data
+# folder. Each validator sees the layout as resolved so far. Returns the resolved layout, the Main
+# database, the WORK_DIR, whether ConfigRoot changed (the caller recomputes status), and summary rows.
+function Resolve-CoworkerInstallLocations {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [pscustomobject] $Generation
+    )
+    $parserPath = Get-CoworkerBundledParserPath -Generation $Generation
+    $recordedSource = if ($script:CoworkerLocationsFromRecord) { 'record' } else { 'default' }
+    $sourceKeys = @{ record = 'loc.sourceRecord'; default = 'loc.sourceDefault'; entered = 'loc.sourceEntered' }
+    $resolved = $Layout | Select-Object *
+
+    $incumbent = Resolve-CoworkerLocationValue -Candidate ([string]$resolved.IncumbentAppRoot) -CandidateSource $recordedSource `
+        -LabelKey 'loc.labelIncumbent' -PromptKey 'loc.incumbentPrompt' -FixKey 'loc.fixIncumbent' `
+        -Validate { param($Path) Assert-CoworkerIncumbentFolderChoice -Path $Path -Layout $resolved -ParserPath $parserPath }
+    $resolved.IncumbentAppRoot = $incumbent.Value.Path
+    $resolved.IncumbentEnvPath = Join-Path $incumbent.Value.Path '.env'
+    $inspection = $incumbent.Value.Inspection
+
+    $hasRecordedMainDatabase = $script:CoworkerLocationsFromRecord -and [bool]$script:CoworkerMainSqlitePath
+    $mainCandidate = if ($hasRecordedMainDatabase) { [string]$script:CoworkerMainSqlitePath } else { [string]$inspection.DefaultDatabasePath }
+    $mainSource = if ($hasRecordedMainDatabase) { 'record' } else { 'default' }
+    $mainDatabase = Resolve-CoworkerLocationValue -Candidate $mainCandidate -CandidateSource $mainSource `
+        -LabelKey 'loc.labelMainDb' -PromptKey 'loc.mainDbPrompt' -FixKey 'loc.fixMainDb' `
+        -Validate { param($Path) Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir }
+
+    $configRoot = Resolve-CoworkerLocationValue -Candidate ([string]$resolved.ConfigRoot) -CandidateSource $recordedSource `
+        -LabelKey 'loc.labelConfigRoot' -PromptKey 'loc.configRootPrompt' -FixKey 'loc.fixConfigRoot' `
+        -Validate { param($Path) Assert-CoworkerConfigRootChoice -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir }
+    $resolved.ConfigRoot = $configRoot.Value
+
+    $summary = @(
+        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelIncumbent'); Path = $incumbent.Value.Path; Source = (Get-CoworkerText -Key $sourceKeys[$incumbent.Source]) }
+        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelMainDb'); Path = $mainDatabase.Value; Source = (Get-CoworkerText -Key $sourceKeys[$mainDatabase.Source]) }
+        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelConfigRoot'); Path = $configRoot.Value; Source = (Get-CoworkerText -Key $sourceKeys[$configRoot.Source]) }
+    )
+    return [pscustomobject]@{
+        Layout            = $resolved
+        ConfigRootChanged = -not [string]::Equals([string]$resolved.ConfigRoot, [string]$Layout.ConfigRoot, [StringComparison]::OrdinalIgnoreCase)
+        MainDatabase      = [string]$mainDatabase.Value
+        IncumbentWorkDir  = [string]$inspection.IncumbentWorkDir
+        Summary           = $summary
+    }
+}
+
 function Invoke-CoworkerGuidedInstall {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Package,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    Write-Host ''
-    Write-CoworkerText -Key 'guided.why'
-    Write-Host (Get-CoworkerText -Key 'guided.keep')
-    Write-Host (Get-CoworkerText -Key 'guided.create' -Arguments @($Layout.ServiceName, $Layout.AppRoot, $Layout.ConfigRoot))
-    Write-Host (Get-CoworkerText -Key 'guided.grant')
-    Write-Host (Get-CoworkerText -Key 'guided.open' -Arguments @($Layout.Port))
-    Write-Host (Get-CoworkerText -Key 'guided.not')
-    Write-CoworkerText -Key 'guided.nothingYet' -Color 'Cyan'
-
     try {
         $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
         if ($status.State -notin @('CleanInstall', 'RetainedData')) {
@@ -2713,6 +2961,29 @@ function Invoke-CoworkerGuidedInstall {
             return 1
         }
         Assert-CoworkerInteractiveConsole
+
+        $locations = Resolve-CoworkerInstallLocations -Layout $Layout -Generation $Generation
+        $Layout = $locations.Layout
+        if ($locations.ConfigRootChanged) {
+            $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
+            if ($status.State -notin @('CleanInstall', 'RetainedData')) {
+                Write-CoworkerText -Key 'op.refusedState' -Arguments @($status.State) -Color 'Red'
+                return 1
+            }
+        }
+        foreach ($row in $locations.Summary) {
+            Write-CoworkerText -Key 'loc.summary' -Arguments @($row.Label, $row.Path, $row.Source)
+        }
+
+        Write-Host ''
+        Write-CoworkerText -Key 'guided.why'
+        Write-Host (Get-CoworkerText -Key 'guided.keep')
+        Write-Host (Get-CoworkerText -Key 'guided.create' -Arguments @($Layout.ServiceName, $Layout.AppRoot, $Layout.ConfigRoot))
+        Write-Host (Get-CoworkerText -Key 'guided.grant')
+        Write-Host (Get-CoworkerText -Key 'guided.open' -Arguments @($Layout.Port))
+        Write-Host (Get-CoworkerText -Key 'guided.not')
+        Write-CoworkerText -Key 'guided.nothingYet' -Color 'Cyan'
+
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.continue')
 
         $retained = @($status.RetainedNames)
@@ -2727,20 +2998,7 @@ function Invoke-CoworkerGuidedInstall {
             Write-CoworkerText -Key 'guided.risk' -Arguments @($risk.Key, $risk.Category) -Color 'DarkYellow'
         }
 
-        $mainDatabase = ''
-        for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts -and $mainDatabase -eq ''; $attempt++) {
-            $default = $inspection.DefaultDatabasePath
-            $promptText = if ($default) { Get-CoworkerText -Key 'guided.mainDefault' -Arguments @($default) } else { Get-CoworkerText -Key 'guided.mainPrompt' }
-            $answer = Read-CoworkerLine -Prompt $promptText
-            $candidate = if ($answer -eq '') { $default } else { $answer }
-            try {
-                $mainDatabase = Assert-CoworkerMainDatabaseChoice -Path $candidate -Layout $Layout
-            }
-            catch {
-                Write-CoworkerText -Key 'guided.mainRefused' -Arguments @($_.Exception.Message) -Color 'Yellow'
-            }
-        }
-        if ($mainDatabase -eq '') { throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'guided.mainNone')) }
+        $mainDatabase = $locations.MainDatabase
 
         # The listing and ACL shown here are what the operator approves. They are captured now, before the
         # answer, and compared again at the final review and under the lock; nothing is refetched for display.
@@ -2873,6 +3131,8 @@ function Invoke-CoworkerInstallExecution {
             KeeperZipPath                 = $Package.ZipPath
             KeeperSha256                  = $Package.Sha256
             MainSqlitePath                = $Approved.MainDatabase
+            IncumbentAppRoot              = $Layout.IncumbentAppRoot
+            ConfigRoot                    = $Layout.ConfigRoot
             ManagementKey                 = $ManagementKey
             LoginPassword                 = $LoginPassword
             ApproveIncumbentDirectoryRead = $true
@@ -4011,9 +4271,22 @@ function Invoke-CoworkerMenuAction {
 }
 
 # ---------------------------------------------------------------------------
-# Session. Shows status, offers the menu, runs ONE chosen operation, then prints a
-# refreshed status and returns. A new invocation is needed for the next operation.
+# Session loop. Each iteration reloads locations (unless the caller passed a layout), checks that no
+# operation lock is held, shows status and the menu, and reads one choice. Operations run one at a
+# time. The loop ends at Exit, at `c` on the main menu, after three consecutive invalid entries, or
+# on a package or lock integrity stop. The session code is the most severe operation result, and 0
+# when no operation ran.
 # ---------------------------------------------------------------------------
+
+# Severity of a result, ranked 2 > 3 > 1 > 0. A code outside 0..3 counts as 2.
+function Get-CoworkerSessionExitCode {
+    param([Parameter(Mandatory)] [int] $Current, [Parameter(Mandatory)] [int] $Next)
+    $rank = @{ 0 = 0; 1 = 1; 3 = 2; 2 = 3 }
+    $currentCode = if ($rank.ContainsKey($Current)) { $Current } else { 2 }
+    $nextCode = if ($rank.ContainsKey($Next)) { $Next } else { 2 }
+    if ($rank[$nextCode] -gt $rank[$currentCode]) { return $nextCode }
+    return $currentCode
+}
 
 function Invoke-CoworkerManagerSession {
     param(
@@ -4024,46 +4297,97 @@ function Invoke-CoworkerManagerSession {
     $script:CoworkerActiveLanguage = Resolve-CoworkerLanguage -Package $Package
     Assert-Pwsh7 | Out-Null
     Assert-CoworkerInteractiveConsole | Out-Null
-    if ($null -eq $Layout) { $Layout = Get-CoworkerDefaultLayout }
-
+    $layoutFromCaller = $null -ne $Layout
+    $sessionCode = 0
+    $operationRan = $false
+    $invalidEntries = 0
     try {
-        $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $generation
-        Write-CoworkerStatus -Status $status
-        $actions = Get-CoworkerMenuActions -Status $status -CurrentTag $generation.Tag
-        Write-CoworkerMenu -Actions $actions
-
-        $action = $null
-        for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts -and $null -eq $action; $attempt++) {
-            $choice = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'menu.choose')
-            if ($choice -match '\A\d+\z' -and [int]$choice -lt $actions.Count) {
-                $action = $actions[[int]$choice]
+        while ($true) {
+            try {
+                if (-not $layoutFromCaller) {
+                    Import-CoworkerDeploymentLocations
+                    $Layout = Get-CoworkerDefaultLayout
+                }
+                if ($null -ne $global:CoworkerOperationLock) { throw (Get-CoworkerText -Key 'session.lockHeld') }
+                $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $generation
+                if ($operationRan) { Write-CoworkerText -Key 'status.refreshed' }
+                Write-CoworkerStatus -Status $status
+                $actions = Get-CoworkerMenuActions -Status $status -CurrentTag $generation.Tag
+                Write-CoworkerMenu -Actions $actions
             }
-            else {
-                Write-CoworkerText -Key 'menu.invalid' -Color 'Yellow'
+            catch {
+                Write-CoworkerText -Key 'manager.stopped' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+                return (Get-CoworkerSessionExitCode -Current $sessionCode -Next 1)
+            }
+
+            $action = $null
+            while ($null -eq $action) {
+                try {
+                    $choice = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'menu.choose')
+                }
+                catch [System.OperationCanceledException] {
+                    Write-CoworkerText -Key 'session.stopped'
+                    return $sessionCode
+                }
+                catch {
+                    Write-CoworkerText -Key 'manager.stopped' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+                    return (Get-CoworkerSessionExitCode -Current $sessionCode -Next 1)
+                }
+                $choiceIndex = 0
+                if ($choice -match '\A\d+\z' -and [int]::TryParse($choice, [ref]$choiceIndex) -and $choiceIndex -lt $actions.Count) {
+                    $action = $actions[$choiceIndex]
+                    $invalidEntries = 0
+                }
+                else {
+                    $invalidEntries++
+                    if ($invalidEntries -ge $script:ManagerMaxPromptAttempts) {
+                        Write-CoworkerText -Key 'session.attemptsEnded' -Color 'Yellow'
+                        return $sessionCode
+                    }
+                    Write-CoworkerText -Key 'menu.invalid' -Color 'Yellow'
+                }
+            }
+
+            if ($action.Id -ceq 'exit') {
+                Write-CoworkerText -Key 'session.stopped'
+                return $sessionCode
+            }
+            if (-not $action.Enabled) {
+                Write-CoworkerText -Key 'menu.unavailable' -Arguments @($action.Reason) -Color 'Yellow'
+                continue
+            }
+
+            try {
+                $generation = Get-CoworkerTrustedGeneration -Package $Package
+            }
+            catch {
+                Write-CoworkerText -Key 'manager.stopped' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+                return (Get-CoworkerSessionExitCode -Current $sessionCode -Next 1)
+            }
+
+            $operationRan = $true
+            try {
+                $operationCode = [int](Invoke-CoworkerMenuAction -Id $action.Id -Package $Package -Generation $generation -Layout $Layout)
+            }
+            catch [System.OperationCanceledException] {
+                Write-CoworkerText -Key 'op.canceled' -Color 'Yellow'
+                $operationCode = 0
+            }
+            catch {
+                Write-CoworkerText -Key 'op.failed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+                $operationCode = 1
+            }
+            $sessionCode = Get-CoworkerSessionExitCode -Current $sessionCode -Next $operationCode
+            if ($null -ne $global:CoworkerOperationLock) {
+                Write-CoworkerText -Key 'manager.stopped' -Arguments @((Get-CoworkerText -Key 'session.lockHeld')) -Color 'Red'
+                return (Get-CoworkerSessionExitCode -Current $sessionCode -Next 2)
             }
         }
-        if ($null -eq $action) {
-            Write-CoworkerText -Key 'menu.attemptsEnded' -Color 'Yellow'
-            return 0
-        }
-        if ($action.Id -eq 'exit') {
-            Write-CoworkerText -Key 'session.stopped'
-            return 0
-        }
-        if (-not $action.Enabled) {
-            Write-CoworkerText -Key 'menu.unavailable' -Arguments @($action.Reason) -Color 'Yellow'
-            return 1
-        }
-        $code = Invoke-CoworkerMenuAction -Id $action.Id -Package $Package -Generation $generation -Layout $Layout
-
-        $refreshed = Get-CoworkerManagerStatus -Layout $Layout -Generation $generation
-        Write-CoworkerText -Key 'status.refreshed'
-        Write-CoworkerStatus -Status $refreshed
-        return $code
     }
-    catch [System.OperationCanceledException] {
-        Write-CoworkerText -Key 'op.canceled' -Color 'Yellow'
-        return 0
+    catch {
+        $stoppedCode = Get-CoworkerSessionExitCode -Current $sessionCode -Next 1
+        Write-CoworkerText -Key 'manager.stopped' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+        return $stoppedCode
     }
 }
 

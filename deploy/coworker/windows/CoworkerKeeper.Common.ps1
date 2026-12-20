@@ -1,9 +1,19 @@
 # Shared constants and helpers for the coworker Keeper Windows deployment.
 # Dot-sourced by every script in this folder; never run standalone.
 
-$script:CoworkerAppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker'
-$script:IncumbentAppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper'
-$script:CoworkerConfigRoot = 'C:\Users\saeids\.cpa-usage-keeper-coworker'
+$script:CpaInstallRoot = 'C:\Program Files\CLIProxyAPI'
+$script:CoworkerAppRoot = "$($script:CpaInstallRoot)\cpa-usage-keeper-coworker"
+$script:CoworkerDefaultIncumbentAppRoot = "$($script:CpaInstallRoot)\cpa-usage-keeper"
+$script:IncumbentAppRoot = $script:CoworkerDefaultIncumbentAppRoot
+$script:CoworkerDefaultConfigRoot = ''
+$coworkerUserProfileFolder = [Environment]::GetFolderPath('UserProfile')
+if ($coworkerUserProfileFolder) {
+    $script:CoworkerDefaultConfigRoot = Join-Path $coworkerUserProfileFolder '.cpa-usage-keeper-coworker'
+}
+$script:CoworkerConfigRoot = $script:CoworkerDefaultConfigRoot
+$script:IncumbentWorkDir = ''
+$script:CoworkerMainSqlitePath = ''
+$script:CoworkerLocationsFromRecord = $false
 # WORK_DIR IS the config root: it holds only the database, logs, backups and
 # tmp — never secrets. The .env lives next to the exe in the app root, which
 # Program Files' default admin-only-write ACL already protects, so no custom
@@ -607,7 +617,7 @@ function Exit-CoworkerOperationLock {
 # Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
 # WinSWSha256 lines below (release-policy.yml, release-binaries.yml): keep each as
 # a single `$script:Name = 'value'` line.
-$script:KeeperVersion = 'v2.2.3-coworker-beta01'
+$script:KeeperVersion = 'v2.2.3-coworker-beta02'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
 # Credit Manager is an independently released CPA plugin: Keeper pins no plugin
@@ -2304,6 +2314,20 @@ function Get-CoworkerParentDirectory {
     return [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
 }
 
+# A refusal that the guided controller can show in the operator's language. Message stays the English
+# text that Install and other plain callers print; Key and Arguments travel in Data for the renderer.
+function New-CoworkerReasonException {
+    param(
+        [Parameter(Mandatory)] [string] $Key,
+        [Parameter(Mandatory)] [string] $Message,
+        [object[]] $Arguments = @()
+    )
+    $exception = [System.InvalidOperationException]::new($Message)
+    $exception.Data['CoworkerReasonKey'] = $Key
+    $exception.Data['CoworkerReasonArguments'] = [object[]]$Arguments
+    return $exception
+}
+
 # Refuses a path whose existing components include a symbolic link or junction, so a
 # protected directory is never created or trusted through a redirect.
 function Assert-CoworkerNoReparsePointOnPath {
@@ -2313,7 +2337,8 @@ function Assert-CoworkerNoReparsePointOnPath {
         if (Test-Path -LiteralPath $current) {
             $item = Get-Item -LiteralPath $current -Force
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Path component $current is a symbolic link or junction. Refusing to use $Path through a redirect."
+                $message = "Path component $current is a symbolic link or junction. Refusing to use $Path through a redirect."
+                throw (New-CoworkerReasonException -Key 'loc.reason.reparsePoint' -Arguments @($current, $Path) -Message $message)
             }
         }
         $current = Get-CoworkerParentDirectory -Path $current
@@ -3060,6 +3085,7 @@ function Get-CoworkerAvailableFreeBytes {
 $script:CoworkerProtectedStateRoot = 'C:\ProgramData\CPAUsageKeeperCoworker'
 $script:CoworkerNetworkScopePath = "$($script:CoworkerProtectedStateRoot)\network-scope.json"
 $script:CoworkerOwnershipReceiptPath = "$($script:CoworkerProtectedStateRoot)\install-receipt.json"
+$script:CoworkerDeploymentLocationsPath = "$($script:CoworkerProtectedStateRoot)\deployment-locations.json"
 $script:CoworkerMaxApprovedScopeAddresses = 256
 $script:CoworkerOwnerName = 'Manage-CoworkerKeeper'
 # Keys the derive step overrides and the coworker-only keys it adds. The
@@ -3233,6 +3259,248 @@ function Write-CoworkerOwnershipReceipt {
     Write-CoworkerProtectedText -Path $Path -Text (ConvertTo-Json -InputObject $document -Depth 6)
 }
 
+# Path helpers shared by the manager, the installer and the locations record. Moved unchanged
+# from the manager so every script dot-sourcing this file gets one definition.
+function Test-CoworkerOnWindows {
+    return ($IsWindows -or $env:OS -eq 'Windows_NT')
+}
+
+# Offline fixtures run on non-Windows hosts. There the path check is only "rooted";
+# on Windows the drive-letter or UNC requirement applies exactly as the installer does.
+function Assert-CoworkerAbsoluteWindowsPath {
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Label)
+    if (Test-CoworkerOnWindows) {
+        $normalized = $Path -replace '/', '\'
+        if ($normalized -notmatch '^[A-Za-z]:\\' -and $normalized -notmatch '^\\\\') {
+            $message = "$Label must be a fully qualified path with a drive letter or UNC prefix."
+            throw (New-CoworkerReasonException -Key 'loc.reason.pathNotFullyQualified' -Arguments @($Label) -Message $message)
+        }
+        return ([IO.Path]::GetFullPath($normalized)).TrimEnd('\')
+    }
+    if (-not [IO.Path]::IsPathRooted($Path)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.pathNotAbsolute' -Arguments @($Label) -Message "$Label must be an absolute path.")
+    }
+    return ([IO.Path]::GetFullPath($Path)).TrimEnd('/')
+}
+
+function ConvertTo-CoworkerManagerPath {
+    param([Parameter(Mandatory)] [string] $Path)
+    $platformPath = if (Test-CoworkerOnWindows) { $Path -replace '/', '\' } else { $Path }
+    return ([IO.Path]::GetFullPath($platformPath)).TrimEnd('\', '/')
+}
+
+function Get-CoworkerDefaultMainDatabasePath {
+    param([Parameter(Mandatory)] $Entries)
+    foreach ($key in $Entries.Keys) {
+        if ($key -ieq 'WORK_DIR' -and ([string]$Entries[$key]).Trim()) {
+            $directory = ConvertTo-CoworkerManagerPath -Path (([string]$Entries[$key]).Trim())
+            return (Join-Path $directory 'app.db')
+        }
+    }
+    return ''
+}
+
+# Every location the guided install and the record accept is a local drive path. Refused before the
+# shared absolute-path check, which accepts any UNC-looking path and stays unchanged for its other
+# callers. Device prefixes are reported first; UNC forms (including \\localhost\C$) follow; 8.3
+# short-name segments (PROGRA~1) are refused last because the long path names the same folder.
+function Assert-CoworkerLocationPath {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Path, [Parameter(Mandatory)] [string] $Label)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.pathEmpty' -Arguments @($Label) -Message "$Label is empty. Enter a full path.")
+    }
+    $normalized = $Path -replace '/', '\'
+    if ($normalized -match '^\\\\[?.]\\') {
+        throw (New-CoworkerReasonException -Key 'loc.reason.pathDevicePrefix' -Arguments @($Label) `
+                -Message "$Label must not use a device prefix (\\?\ or \\.\).")
+    }
+    if ($normalized -match '^\\\\') {
+        throw (New-CoworkerReasonException -Key 'loc.reason.pathUnc' -Arguments @($Label) `
+                -Message "$Label must not be a UNC path (\\server\share); use a local drive path.")
+    }
+    if (($normalized -split '\\') | Where-Object { $_ -match '~\d' }) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.pathShortName' -Arguments @($Label) `
+                -Message "$Label must not contain an 8.3 short-name segment (for example PROGRA~1); use the long path.")
+    }
+    return Assert-CoworkerAbsoluteWindowsPath -Path $Path -Label $Label
+}
+
+# Lists the user-profile folders registered under the Windows ProfileList key. Empty off Windows.
+function Get-CoworkerProfileListPaths {
+    $paths = @()
+    $root = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    if (Test-Path -LiteralPath $root) {
+        $paths = @(Get-ChildItem -LiteralPath $root -ErrorAction Stop | ForEach-Object {
+                $item = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+                if ($item -and $item.ProfileImagePath) { [string]$item.ProfileImagePath }
+            })
+    }
+    return , $paths
+}
+
+# ---------------------------------------------------------------------------
+# Deployment locations record. The install writes the folders the operator approved
+# (incumbent app, Main database, coworker data folder) to a protected file beside the
+# network scope. Every script that dot-sources this file then uses those folders. Without a
+# record the machine-wide and profile defaults apply.
+# ---------------------------------------------------------------------------
+$script:CoworkerDeploymentLocationNames = @('AppRoot', 'IncumbentAppRoot', 'IncumbentWorkDir', 'MainSqlitePath', 'ConfigRoot')
+$script:CoworkerRecordDeleteRule = 'Delete deployment-locations.json only if no Coworker Keeper is installed; otherwise fix the cause above.'
+$script:CoworkerConfigRootLeaf = '.cpa-usage-keeper-coworker'
+
+function Assert-CoworkerCanonicalRecordedPath {
+    param([AllowEmptyString()] [string] $Value, [string] $Name, [string] $Source)
+    $canonical = Assert-CoworkerLocationPath -Path $Value -Label "Deployment locations $Name in $Source"
+    if ($canonical -cne $Value) {
+        throw "Deployment locations $Source has $Name in a non-canonical form. Refusing to use it."
+    }
+}
+
+# Shared by Read and Write. The coworker never follows a recorded path into its own roots or
+# into another folder it does not own, so every check here fails closed.
+function Assert-CoworkerDeploymentLocationValues {
+    param(
+        [Parameter(Mandatory)] [hashtable] $Locations,
+        [Parameter(Mandatory)] [string] $Source
+    )
+    foreach ($name in $script:CoworkerDeploymentLocationNames) {
+        if ($Locations[$name] -isnot [string]) {
+            throw "Deployment locations $Source has no text value for $name. Refusing to guess the recorded locations."
+        }
+    }
+    foreach ($name in @('AppRoot', 'IncumbentAppRoot', 'MainSqlitePath', 'ConfigRoot')) {
+        Assert-CoworkerCanonicalRecordedPath -Value $Locations[$name] -Name $name -Source $Source
+    }
+    if ($Locations.IncumbentWorkDir -cne '') {
+        Assert-CoworkerCanonicalRecordedPath -Value $Locations.IncumbentWorkDir -Name 'IncumbentWorkDir' -Source $Source
+    }
+    if (-not [string]::Equals($Locations.AppRoot, $script:CoworkerAppRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Deployment locations $Source names AppRoot '$($Locations.AppRoot)', not the coworker app folder. Refusing to use it."
+    }
+    if ([IO.Path]::GetFileName($Locations.ConfigRoot) -cne $script:CoworkerConfigRootLeaf) {
+        throw "Deployment locations $Source has ConfigRoot '$($Locations.ConfigRoot)'; its leaf must be $($script:CoworkerConfigRootLeaf)."
+    }
+    foreach ($root in @($Locations.ConfigRoot, $Locations.IncumbentAppRoot)) {
+        foreach ($ownRoot in @($Locations.AppRoot, $script:CoworkerProtectedStateRoot)) {
+            if (-not (Test-CoworkerPathsDisjoint -A $root -B $ownRoot)) {
+                throw "Deployment locations $Source has '$root' overlapping '$ownRoot'. The coworker's own roots must stay apart."
+            }
+        }
+    }
+    Assert-CoworkerConfigRootProfileEntry -ConfigRoot $Locations.ConfigRoot -Source $Source
+}
+
+# The coworker data folder must sit directly inside a Windows user profile. Off Windows there is
+# no ProfileList, so the rule is skipped rather than failed.
+function Assert-CoworkerConfigRootProfileEntry {
+    param([Parameter(Mandatory)] [string] $ConfigRoot, [string] $Source = 'the record')
+    if (-not (Test-CoworkerOnWindows)) { return }
+    $parentKey = ConvertTo-CoworkerComparablePath (Get-CoworkerParentPath $ConfigRoot)
+    $profileKeys = @(Get-CoworkerProfileListPaths | ForEach-Object { ConvertTo-CoworkerComparablePath ([string]$_) })
+    if (-not $parentKey -or $parentKey -notin $profileKeys) {
+        throw "Deployment locations $Source has ConfigRoot '$ConfigRoot' whose parent is not a Windows user profile (ProfileList entry). Refusing to use it. Fix: restore the ProfileList entry for the user profile that holds ConfigRoot, or point ConfigRoot at a $($script:CoworkerConfigRootLeaf) folder directly inside a user profile, then re-run the guided install. $($script:CoworkerRecordDeleteRule)"
+    }
+}
+
+# The record is trusted only from a folder that admin/SYSTEM alone can change. Checked before the
+# record is read, and only on Windows where the ACL can be inspected.
+function Assert-CoworkerDeploymentRecordFolderProtected {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-CoworkerOnWindows)) { return }
+    $folder = Split-Path -Parent $Path
+    try { Assert-CoworkerProtectedDirectoryAtPath -Path $folder }
+    catch {
+        throw "Protected state folder $folder is not admin/SYSTEM-only: $($_.Exception.Message) Fix: restore SYSTEM and Administrators-only permissions on that folder, then re-run; do not edit the record by hand. $($script:CoworkerRecordDeleteRule)"
+    }
+}
+
+# Returns $null when no record exists. Any record that is present but unusable throws, so the
+# loader fails closed rather than falling back to defaults.
+function Read-CoworkerDeploymentLocations {
+    param([string] $Path = $script:CoworkerDeploymentLocationsPath)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if ($null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+            throw "Deployment locations record $Path is a broken link. Refusing to guess the recorded locations. Fix: repair or remove the link so it names a real record, then re-run. $($script:CoworkerRecordDeleteRule)"
+        }
+        return $null
+    }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        throw "Deployment locations record $Path is a directory. Refusing to guess the recorded locations. Fix: remove the directory at that path, then re-run. $($script:CoworkerRecordDeleteRule)"
+    }
+    Assert-CoworkerDeploymentRecordFolderProtected -Path $Path
+    Assert-CoworkerNoReparsePointOnPath -Path $Path
+    try {
+        $document = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Deployment locations record $Path is not valid JSON. Refusing to guess the recorded locations. Fix: repair the JSON in that file, then re-run. $($script:CoworkerRecordDeleteRule)"
+    }
+    if ($document.Schema -ne 1 -or $document.Owner -cne $script:CoworkerOwnerName) {
+        throw "Deployment locations record $Path has an unsupported owner or schema. Refusing to guess the recorded locations. Fix: restore the record written by the Coworker Keeper install, then re-run. $($script:CoworkerRecordDeleteRule)"
+    }
+    $locations = @{}
+    foreach ($name in $script:CoworkerDeploymentLocationNames) { $locations[$name] = $document.$name }
+    Assert-CoworkerDeploymentLocationValues -Locations $locations -Source $Path
+    return $locations
+}
+
+# Validates before anything is created, so a refused write leaves no file or folder behind.
+function Write-CoworkerDeploymentLocations {
+    param(
+        [Parameter(Mandatory)] [hashtable] $Locations,
+        [string] $Path = $script:CoworkerDeploymentLocationsPath
+    )
+    Assert-CoworkerDeploymentLocationValues -Locations $Locations -Source $Path
+    New-CoworkerProtectedDirectory -Path (Split-Path -Path $Path -Parent) | Out-Null
+    $document = [ordered]@{ Schema = 1; Owner = $script:CoworkerOwnerName }
+    foreach ($name in $script:CoworkerDeploymentLocationNames) { $document[$name] = $Locations[$name] }
+    Write-CoworkerProtectedText -Path $Path -Text (ConvertTo-Json -InputObject $document -Depth 3)
+}
+
+# Without a record, the defaults apply and the WORK_DIR and Main database stay unknown until a
+# guided install writes one. With a record, every value in it is authoritative.
+function Import-CoworkerDeploymentLocations {
+    param([string] $Path = $script:CoworkerDeploymentLocationsPath)
+    $record = Read-CoworkerDeploymentLocations -Path $Path
+    if ($null -eq $record) {
+        $script:IncumbentAppRoot = $script:CoworkerDefaultIncumbentAppRoot
+        $script:CoworkerConfigRoot = $script:CoworkerDefaultConfigRoot
+        $script:IncumbentWorkDir = ''
+        $script:CoworkerMainSqlitePath = ''
+        $script:CoworkerLocationsFromRecord = $false
+        return
+    }
+    $script:IncumbentAppRoot = $record.IncumbentAppRoot
+    $script:CoworkerConfigRoot = $record.ConfigRoot
+    $script:IncumbentWorkDir = $record.IncumbentWorkDir
+    $script:CoworkerMainSqlitePath = $record.MainSqlitePath
+    $script:CoworkerLocationsFromRecord = $true
+}
+
+# Every path the coworker must never purge or treat as a source: the incumbent app folder, its
+# WORK_DIR, the folder holding its Main database, and the per-user .cpa-usage-keeper folder.
+function Get-CoworkerIncumbentForbiddenRoots {
+    $candidates = @($script:IncumbentAppRoot, $script:IncumbentWorkDir)
+    if ($script:CoworkerMainSqlitePath) {
+        $candidates += [IO.Path]::GetDirectoryName($script:CoworkerMainSqlitePath)
+    }
+    $userProfileFolder = [Environment]::GetFolderPath('UserProfile')
+    if ($userProfileFolder) { $candidates += Join-Path $userProfileFolder '.cpa-usage-keeper' }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $roots = [System.Collections.Generic.List[string]]::new()
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if ($seen.Add($candidate)) { $roots.Add($candidate) }
+    }
+    return $roots.ToArray()
+}
+
+function Assert-CoworkerLocationsResolved {
+    if ([string]::IsNullOrEmpty($script:CoworkerConfigRoot)) {
+        throw 'The coworker data folder could not be determined: the user profile is not available.'
+    }
+}
+
 # Called once at dot-source end — the grammar check needs ConvertTo-IPv4Range,
 # which is defined above, so it cannot run earlier in this file.
 if ($script:CoworkerAllowedRemoteAddress -ne 'Any') {
@@ -3249,6 +3517,10 @@ $persistedScope = Read-CoworkerProtectedNetworkScope
 if ($null -ne $persistedScope) {
     $script:CoworkerAllowedRemoteAddress = $persistedScope.Canonical
 }
+
+# The approved locations written by a guided install override the defaults for every consumer
+# that dot-sources this file. A malformed record throws here, so every script fails closed.
+Import-CoworkerDeploymentLocations
 
 # ---------------------------------------------------------------------------
 # Removal decisions. Pure functions decide from facts the caller already read, so the

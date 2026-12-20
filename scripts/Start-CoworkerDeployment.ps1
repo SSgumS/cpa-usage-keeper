@@ -16,14 +16,22 @@
     Source modes:
       1  downloads the ZIP and checksums.txt from the official GitHub release, after
          listing the compatible releases and choosing one by number (newest first).
-      2  uses a local ZIP and checksum list, as before.
+      2  uses a local release with no network. Without -PackagePath or -ChecksumPath the launcher
+         asks for a location; Enter offers the saved-release folder ProgramData\CoworkerKeeperDeployment\releases,
+         and a folder or ZIP can be typed instead. A folder lists its release ZIPs and its <tag> subfolders
+         (each with the ZIP and checksums.txt), newest first, one level deep. Links are never listed or followed,
+         and tags the GitHub list would not show are hidden. The location is not a script parameter.
+         The checksums.txt of a saved release folder is used without a YES question only when that folder passes
+         the restricted-folder checks; any other checksum list needs YES or a typed path.
     -ReleaseTag downloads that release directly without the list query. -PackagePath or
     -ChecksumPath selects the local mode directly. -ReleaseTag cannot be combined with
     either of them. Without parameters the launcher asks for the mode; Enter selects 1, the GitHub download.
 
-    Saved packages: a GitHub download is saved to ProgramData\CoworkerKeeperDeployment\releases\<tag>\
-    only after it verifies. That folder is kept after the launcher exits, so the same pair
-    can be used again offline with -PackagePath and -ChecksumPath.
+    Saved packages: a verified GitHub download is saved to ProgramData\CoworkerKeeperDeployment\releases\<tag>\.
+    A later GitHub run for the same tag downloads checksums.txt again, checks the saved pair against it and
+    reuses the saved ZIP without downloading the ZIP. A saved folder that fails the check is removed and the
+    release is downloaded again. Offline runs use local mode: -PackagePath and -ChecksumPath with the two files
+    in that folder.
 
     Trust: the checksum list must come from the approved release source. A checksums.txt
     beside the ZIP is used only after the operator types YES, or when it is passed with
@@ -44,7 +52,10 @@
     returns a malformed result; 1 when the launcher refuses or stops before dispatch.
 
 .PARAMETER PackagePath
-    Local release ZIP (cpa-usage-keeper_<tag>_windows_amd64.zip). Selects the local mode.
+    Local release ZIP (cpa-usage-keeper_<tag>_windows_amd64.zip), or a folder of releases: release ZIPs
+    directly inside it and <tag> subfolders with the ZIP and checksums.txt. A folder is listed newest first
+    and a number picks one; the location question is not asked. Selects the local mode. Without this or
+    -ChecksumPath the local location defaults to ProgramData\CoworkerKeeperDeployment\releases.
 
 .PARAMETER ChecksumPath
     Trusted checksums.txt for the local ZIP. Selects the local mode.
@@ -102,6 +113,8 @@ $script:GitHubApiHeaders = @{ Accept = 'application/vnd.github+json'; 'User-Agen
 $script:GitHubDownloadHeaders = @{ 'User-Agent' = 'CoworkerDeploymentLauncher' }
 # Strict channel: v2.<minor>.<patch>-coworker-beta<NN>, NN 01 to 99. \z rejects a trailing newline.
 $script:ReleaseTagPattern = '^v2\.(?<minor>0|[1-9][0-9]{0,5})\.(?<patch>0|[1-9][0-9]{0,5})-coworker-beta(?<beta>0[1-9]|[1-9][0-9])\z'
+# Local-mode listings take at most this many rounds of choices, so a run of refusals ends.
+$script:LocalChoiceRounds = 3
 # Minor, patch and beta number of the oldest supported release, v2.2.3-coworker-beta01.
 $script:ReleaseFloor = @(2, 3, 1)
 
@@ -118,16 +131,24 @@ $script:DefaultAssetDownloader = {
 # Keep these strings in step with the operator guidance. Persian is the default language.
 $script:Messages = @{
     en = @{
-        Staging           = 'Staging: creates a private administrator-only folder under ProgramData and copies the ZIP into it. Staging changes nothing on this host beyond that folder; the folder is deleted when the launcher exits. The original ZIP is not modified.'
+        SavedReasonCount            = 'the folder must hold exactly {0} and {1}'
+        SavedReasonSubfolder        = 'subfolder ''{0}'' is not allowed'
+        SavedReasonLink             = 'entry ''{0}'' is a link or junction'
+        SavedReasonChecksumDiffers  = '{0} differs from the official checksums.txt'
+        SavedReasonNotRestricted    = 'the folder is not restricted to administrators and SYSTEM: {0}'
+        SavedReasonUnreadable       = 'a saved file cannot be read: {0}'
+        SavedReasonVerifyFailed     = 'it could not be verified: {0}'
+        Staging          = 'Staging: creates a private administrator-only folder under ProgramData and copies the ZIP into it. Staging changes nothing on this host beyond that folder; the folder is deleted when the launcher exits. The original ZIP is not modified.'
         ZipPrompt         = 'Enter the full path of the release ZIP (cpa-usage-keeper_<tag>_windows_amd64.zip) from the approved source'
         ZipChoice         = 'Several release ZIPs were found. Enter a number from the list, or the full path'
         ChecksumPrompt    = 'Enter the full path of the trusted checksums.txt from the approved release source. It is a separate file: sitting next to the ZIP does not make it trusted'
         ChecksumSibling   = 'A checksums.txt was found beside the ZIP: {0}. A file beside the ZIP is not trusted by itself. Type YES only if you obtained this list from the approved release source; press Enter to choose another file'
         NotFound          = 'File not found. Try again, or press Ctrl+C to stop.'
         RefusedReplaceable = "'{0}' is inside an installed application or work-data folder that this deployment replaces. Copy the ZIP and checksums.txt to a folder outside those locations and try again."
-        SourcePrompt      = 'Source: 1 = download from the official GitHub release (needs network), 2 = local ZIP and checksums.txt (no network). Enter = 1'
+        SourcePrompt      = 'Source: 1 = download from the official GitHub release (needs network), 2 = local release folder or ZIP (no network). Enter = 1'
         SourceInvalid     = 'Enter 1 for the GitHub download or 2 for local files. No source was chosen, so nothing was changed.'
         MixedParameters   = '-ReleaseTag cannot be combined with -PackagePath or -ChecksumPath. Choose one source mode.'
+        LocationsRecordInvalid = 'The locations record {0} is malformed or incomplete. Restore it, or delete it only if no Coworker Keeper is installed.'
         ReleasePicker     = 'Choose the release by number (newest first), or type q to cancel'
         ReleaseInvalid    = 'That is not a number from the list. Attempt {0} of 3.'
         ReleaseChoiceExhausted = 'No release was selected after 3 attempts. Nothing was downloaded.'
@@ -140,10 +161,25 @@ $script:Messages = @{
         TagBelowFloor     = 'the tag is older than v2.2.3-coworker-beta01'
         ReleaseIncompatible = 'Tag {0} is not a supported coworker release: {1}.'
         DownloadingAsset  = 'Downloading {0} from the official GitHub release {1}.'
-        SavedPackage      = 'Verified package saved for offline reuse in {0}. To run again without the network, pass -PackagePath and -ChecksumPath with the two files in that folder.'
+        SavedPackage      = 'Verified package saved in {0}. The next GitHub run reuses this folder after checking it again. For an offline run, choose local mode (2), or pass -PackagePath and -ChecksumPath with the two files in that folder.'
+        SavedReused       = 'The saved package for {0} in {1} was reused and verified again against the official checksums.txt; the ZIP was not downloaded.'
+        SavedInvalid      = 'The saved package for {0} in {1} cannot be used ({2}); it is removed and the release is downloaded again.'
+        SavedNotRemoved   = '{0} cannot be removed ({1}): this run uses the fresh download but cannot save it; delete the folder as administrator.'
         SavedMismatch     = 'A saved package for {0} already exists in {1} and differs from the downloaded pair. Nothing was overwritten and nothing was dispatched.'
+        LocalLocationPrompt = 'Folder or ZIP with the release [Enter = {0}]'
+        LocalLocationEmpty  = 'No usable release is saved in {0}. Type another folder or a ZIP path.'
+        LocalPick           = 'Releases found in {0}, newest first:'
+        LocalHidden         = '{0} release(s) hidden: the tag is malformed or older than v2.2.3-coworker-beta01.'
+        LocalChoiceExhausted = 'No release was chosen after 3 attempts. Nothing was changed.'
     }
     fa = @{
+        SavedReasonCount            = 'پوشه باید دقیقاً {0} و {1} را داشته باشد'
+        SavedReasonSubfolder        = 'زیرپوشهٔ ''{0}'' مجاز نیست'
+        SavedReasonLink             = 'ورودی ''{0}'' پیوند نمادین یا junction است'
+        SavedReasonChecksumDiffers  = '{0} با فهرست رسمی checksums.txt فرق دارد'
+        SavedReasonNotRestricted    = 'پوشه محدود به مدیران و SYSTEM نیست: {0}'
+        SavedReasonUnreadable       = 'یکی از فایل‌های ذخیره‌شده خوانده نمی‌شود: {0}'
+        SavedReasonVerifyFailed     = 'بسته ذخیره‌شده تأیید نشد: {0}'
         Staging           = 'آماده‌سازی: یک پوشه خصوصی فقط برای مدیران زیر ProgramData ساخته و یک کپی از ZIP داخل آن گذاشته می‌شود. این مرحله جز همان پوشه چیزی روی این میزبان تغییر نمی‌دهد؛ پوشه هنگام خروج حذف می‌شود و ZIP اصلی تغییر نمی‌کند.'
         ZipPrompt         = 'مسیر کامل ZIP انتشار (cpa-usage-keeper_<tag>_windows_amd64.zip) را از منبع تأییدشده وارد کنید'
         ZipChoice         = 'چند ZIP انتشار پیدا شد. شماره یکی از فهرست را وارد کنید یا مسیر کامل را تایپ کنید'
@@ -151,9 +187,10 @@ $script:Messages = @{
         ChecksumSibling   = 'checksums.txt کنار ZIP پیدا شد: {0}. فایلی که کنار ZIP باشد به‌تنهایی قابل اعتماد نیست. فقط اگر این فهرست را از منبع تأییدشده انتشار گرفته‌اید YES تایپ کنید؛ برای انتخاب فایل دیگر Enter بزنید'
         NotFound          = 'فایل پیدا نشد. دوباره تلاش کنید یا Ctrl+C را بزنید.'
         RefusedReplaceable = "مسیر '{0}' داخل پوشه نصب یا داده‌ای است که این استقرار آن را جایگزین می‌کند. ZIP و checksums.txt را به پوشه‌ای خارج از این مسیرها کپی کنید و دوباره تلاش کنید."
-        SourcePrompt      = 'منبع: 1 = دانلود از انتشار رسمی GitHub (نیازمند شبکه)، 2 = ZIP و checksums.txt محلی (بدون شبکه). Enter = 1'
+        SourcePrompt      = 'منبع: 1 = دانلود از انتشار رسمی GitHub (نیازمند شبکه)، 2 = پوشه یا ZIP انتشار محلی (بدون شبکه). Enter = 1'
         SourceInvalid     = 'فقط 1 (دانلود از GitHub) یا 2 (فایل‌های محلی) پذیرفته می‌شود. منبعی انتخاب نشد و چیزی تغییر نکرد.'
         MixedParameters   = '-ReleaseTag را نمی‌توان با -PackagePath یا -ChecksumPath ترکیب کرد. فقط یک حالت منبع انتخاب کنید.'
+        LocationsRecordInvalid = 'فایل مکان‌های ثبت‌شده {0} ناقص یا نامعتبر است. آن را بازیابی کنید، یا فقط در صورتی حذف کنید که هیچ Coworker Keeper نصب نباشد.'
         ReleasePicker     = 'نسخه را با شماره انتخاب کنید (جدیدترین اول) یا q را برای لغو تایپ کنید'
         ReleaseInvalid    = 'این شماره در فهرست نیست. تلاش {0} از 3.'
         ReleaseChoiceExhausted = 'پس از 3 تلاش نسخه‌ای انتخاب نشد. چیزی دانلود نشد.'
@@ -166,8 +203,16 @@ $script:Messages = @{
         TagBelowFloor     = 'برچسب قدیمی‌تر از v2.2.3-coworker-beta01 است'
         ReleaseIncompatible = 'برچسب {0} یک نسخه پشتیبانی‌شده کوورکر نیست: {1}.'
         DownloadingAsset  = 'در حال دانلود {0} از انتشار رسمی GitHub با برچسب {1}.'
-        SavedPackage      = 'بسته تأییدشده برای استفاده دوباره بدون شبکه در {0} ذخیره شد. برای اجرای دوباره بدون شبکه، -PackagePath و -ChecksumPath را به دو فایل آن پوشه بدهید.'
+        SavedPackage      = 'بسته تأییدشده در {0} ذخیره شد. اجرای GitHub بعدی همین پوشه را پس از بررسی دوباره استفاده می‌کند. برای اجرای بدون شبکه، حالت محلی (2) را انتخاب کنید، یا -PackagePath و -ChecksumPath را با دو فایل این پوشه بدهید.'
+        SavedReused       = 'بسته ذخیره‌شده {0} در {1} دوباره استفاده و با checksums.txt رسمی دوباره تأیید شد؛ ZIP دانلود نشد.'
+        SavedInvalid      = 'بسته ذخیره‌شده {0} در {1} قابل استفاده نیست ({2}). حذف می‌شود و نسخه دوباره دانلود می‌شود.'
+        SavedNotRemoved   = '{0} حذف نشد ({1}). این اجرا از دانلود تازه استفاده می‌کند اما نمی‌تواند آن را ذخیره کند؛ پوشه را با دسترسی مدیر حذف کنید.'
         SavedMismatch     = 'بسته ذخیره‌شده‌ای برای {0} از پیش در {1} وجود دارد و با جفت دانلودشده فرق دارد. چیزی بازنویسی نشد و هیچ‌چیز اجرا نشد.'
+        LocalLocationPrompt = 'پوشه یا ZIP انتشار را وارد کنید [Enter = {0}]'
+        LocalLocationEmpty  = 'هیچ انتشار قابل استفاده‌ای در {0} ذخیره نشده است. مسیر پوشه یا ZIP دیگری را وارد کنید.'
+        LocalPick           = 'انتشارهای پیدا شده در {0} (جدیدترین اول):'
+        LocalHidden         = '{0} انتشار پنهان شد: برچسب آن نامعتبر است یا قدیمی‌تر از v2.2.3-coworker-beta01 است.'
+        LocalChoiceExhausted = 'پس از 3 تلاش انتشاری انتخاب نشد. چیزی تغییر نکرد.'
     }
 }
 
@@ -236,14 +281,34 @@ function Assert-CoworkerSourceParameters {
 }
 
 function Get-CoworkerReplaceableRoots {
+    param(
+        [string] $ProtectedStateRoot = $(if ($env:ProgramData) { Join-Path $env:ProgramData 'CPAUsageKeeperCoworker' } else { '' })
+    )
     # Mirrors the install and work-data roots named in CoworkerKeeper.Common.ps1 without dot-sourcing it.
     $roots = [Collections.Generic.List[string]]::new()
     if ($env:ProgramFiles) { $roots.Add((Join-Path $env:ProgramFiles 'CLIProxyAPI')) }
     if ($env:ProgramData) { $roots.Add((Join-Path $env:ProgramData 'CPAUsageKeeperCoworker')) }
     if ($env:USERPROFILE) { $roots.Add((Join-Path $env:USERPROFILE '.cpa-usage-keeper-coworker')) }
-    # Fixed work-data root from CoworkerKeeper.Common.ps1. It does not depend on the current login,
-    # so a source under another Windows user's work data is refused as well.
-    $roots.Add('C:\Users\saeids\.cpa-usage-keeper-coworker')
+    # The record Install writes names the work-data and incumbent folders of this deployment, whichever
+    # Windows login owns them, so a source under another login's work data is refused as well.
+    if ($ProtectedStateRoot) {
+        $recordPath = Join-Path $ProtectedStateRoot 'deployment-locations.json'
+        if ($null -ne (Get-Item -LiteralPath $recordPath -Force -ErrorAction SilentlyContinue)) {
+            Assert-CoworkerNoReparsePoint -Path $recordPath
+            try {
+                $record = [IO.File]::ReadAllText($recordPath) | ConvertFrom-Json
+                if ($record.Schema -ne 1) { throw 'unsupported schema' }
+                foreach ($field in 'ConfigRoot', 'IncumbentAppRoot') {
+                    $value = $record.$field
+                    if ($value -isnot [string] -or -not [IO.Path]::IsPathRooted($value)) { throw "field $field is not a rooted path" }
+                    $roots.Add([IO.Path]::GetFullPath($value))
+                }
+            }
+            catch {
+                throw "$(Get-CoworkerMessage -Language 'en' -Key 'LocationsRecordInvalid' -Arguments @($recordPath)) / $(Get-CoworkerMessage -Language 'fa' -Key 'LocationsRecordInvalid' -Arguments @($recordPath))"
+            }
+        }
+    }
     return $roots.ToArray()
 }
 
@@ -263,24 +328,32 @@ function Assert-CoworkerSourceLocation {
     }
 }
 
-function Read-CoworkerFilePath {
+# Accepts an existing file, or a folder unless -FileOnly. An empty answer returns -DefaultPath when one is given.
+function Read-CoworkerLocationPath {
     param(
         [Parameter(Mandatory)] [string] $Question,
         [Parameter(Mandatory)] [scriptblock] $Prompt,
         [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
-        [string[]] $Choices = @()
+        [string[]] $Choices = @(),
+        [string] $DefaultPath = '',
+        [switch] $FileOnly
     )
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $answer = ([string] (& $Prompt $Question)).Trim().Trim('"')
-        if ($answer.Length -eq 0) { throw 'No path was entered.' }
+        if ($answer.Length -eq 0) {
+            if ($DefaultPath) { return [IO.Path]::GetFullPath($DefaultPath) }
+            throw 'No path was entered.'
+        }
         if ($Choices.Count -gt 0 -and $answer -match '^\d+$') {
             $index = [int] $answer
             if ($index -ge 1 -and $index -le $Choices.Count) { return [IO.Path]::GetFullPath($Choices[$index - 1]) }
         }
         if (Test-Path -LiteralPath $answer -PathType Leaf) { return [IO.Path]::GetFullPath($answer) }
+        if (-not $FileOnly -and (Test-Path -LiteralPath $answer -PathType Container)) { return [IO.Path]::GetFullPath($answer) }
         Write-Host (Get-CoworkerMessage -Language $Language -Key 'NotFound') -ForegroundColor Yellow
     }
-    throw 'No existing file was selected after 3 attempts.'
+    if ($FileOnly) { throw 'No existing file was selected after 3 attempts.' }
+    throw 'No existing file or folder was selected after 3 attempts.'
 }
 
 function Get-CoworkerPackageTag {
@@ -301,6 +374,134 @@ function Get-CoworkerArchiveName {
     return "$(Get-CoworkerTopDirectoryName -Tag $Tag).zip"
 }
 
+function Get-CoworkerReleasesRootPath {
+    # Names the saved-release folder without creating it. Only a GitHub run creates it, through New-CoworkerProtectedReleasesRoot.
+    param([string] $ProgramDataRoot = $env:ProgramData)
+    if ([string]::IsNullOrEmpty($ProgramDataRoot)) { throw 'The ProgramData root is not set.' }
+    return [IO.Path]::GetFullPath((Join-Path (Join-Path $ProgramDataRoot $script:DeploymentFolderName) $script:ReleasesFolderName))
+}
+
+function New-CoworkerLocalReleaseOption {
+    param(
+        [Parameter(Mandatory)] [string] $Tag,
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [Parameter(Mandatory)] [ValidateSet('direct-zip', 'version-folder')] [string] $Origin
+    )
+    $checksumPath = Join-Path (Split-Path -Parent $ZipPath) $script:ChecksumFileName
+    $status = Get-CoworkerReleaseTagStatus -Tag $Tag
+    return [pscustomobject]@{
+        Tag          = $Tag
+        ZipPath      = $ZipPath
+        ArchiveName  = Split-Path -Leaf $ZipPath
+        ChecksumPath = if (Test-Path -LiteralPath $checksumPath -PathType Leaf) { $checksumPath } else { $null }
+        Origin       = $Origin
+        Minor        = $status.Minor
+        Patch        = $status.Patch
+        Beta         = $status.Beta
+    }
+}
+
+# Lists the releases at a location, newest first. A ZIP file is one release, with no tag filter. A folder holds release ZIPs
+# directly and <tag> subfolders one level deep. Links are never listed or followed. Tags the GitHub list would hide are
+# counted in Hidden instead of listed. A location that does not exist lists nothing.
+function Get-CoworkerLocalReleaseOptions {
+    param([Parameter(Mandatory)] [string] $Location)
+    $fullLocation = [IO.Path]::GetFullPath($Location)
+    if (Test-Path -LiteralPath $fullLocation -PathType Leaf) {
+        $tag = Get-CoworkerPackageTag -ArchiveName (Split-Path -Leaf $fullLocation)
+        return [pscustomobject]@{ Options = @(New-CoworkerLocalReleaseOption -Tag $tag -ZipPath $fullLocation -Origin 'direct-zip'); Hidden = 0 }
+    }
+    if (-not (Test-Path -LiteralPath $fullLocation -PathType Container)) {
+        return [pscustomobject]@{ Options = @(); Hidden = 0 }
+    }
+    $options = [Collections.Generic.List[object]]::new()
+    $hidden = 0
+    foreach ($item in @(Get-ChildItem -LiteralPath $fullLocation -Force)) {
+        if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { continue }
+        if ($item.PSIsContainer) {
+            $status = Get-CoworkerReleaseTagStatus -Tag $item.Name
+            if ($status.Status -eq 'Supported') {
+                $zipPath = Join-Path $item.FullName (Get-CoworkerArchiveName -Tag $status.Tag)
+                $zip = Get-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+                if ($null -ne $zip -and -not $zip.PSIsContainer -and -not $zip.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                    $options.Add((New-CoworkerLocalReleaseOption -Tag $status.Tag -ZipPath $zip.FullName -Origin 'version-folder'))
+                }
+                continue
+            }
+            $looksLikeRelease = @(Get-ChildItem -LiteralPath $item.FullName -File -Force | Where-Object { $_.Name -match $script:ArchiveNamePattern }).Count -gt 0
+            if ($looksLikeRelease) { $hidden++ }
+            continue
+        }
+        if ($item.Name -notmatch $script:ArchiveNamePattern) { continue }
+        $tag = $Matches['tag']
+        if ((Get-CoworkerReleaseTagStatus -Tag $tag).Status -ne 'Supported') {
+            $hidden++
+            continue
+        }
+        $options.Add((New-CoworkerLocalReleaseOption -Tag $tag -ZipPath $item.FullName -Origin 'direct-zip'))
+    }
+    $sorted = @($options | Sort-Object -Property Minor, Patch, Beta -Descending)
+    return [pscustomobject]@{ Options = $sorted; Hidden = $hidden }
+}
+
+# Picks one release from a location. One option is taken as it is. Several are listed for a number, and a typed folder or ZIP
+# is listed again. At most $script:LocalChoiceRounds rounds run, so repeated refusals end.
+function Select-CoworkerLocalRelease {
+    param(
+        [Parameter(Mandatory)] [string] $Location,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
+        [Parameter(Mandatory)] [scriptblock] $Prompt
+    )
+    $current = [IO.Path]::GetFullPath($Location)
+    for ($round = 1; $round -le $script:LocalChoiceRounds; $round++) {
+        $listing = Get-CoworkerLocalReleaseOptions -Location $current
+        $options = @($listing.Options)
+        if ($listing.Hidden -gt 0) {
+            Write-Host (Get-CoworkerMessage -Language $Language -Key 'LocalHidden' -Arguments @($listing.Hidden))
+        }
+        if ($options.Count -eq 1) { return $options[0] }
+        if ($options.Count -eq 0) {
+            Write-Host (Get-CoworkerMessage -Language $Language -Key 'LocalLocationEmpty' -Arguments @($current)) -ForegroundColor Yellow
+            $current = Read-CoworkerLocationPath -Question (Get-CoworkerMessage -Language $Language -Key 'ZipPrompt') -Prompt $Prompt -Language $Language
+            continue
+        }
+        Write-Host (Get-CoworkerMessage -Language $Language -Key 'LocalPick' -Arguments @($current))
+        for ($index = 0; $index -lt $options.Count; $index++) {
+            Write-Host "  [$($index + 1)] $($options[$index].Tag) ($($options[$index].Origin)) $($options[$index].ZipPath)"
+        }
+        $answer = Read-CoworkerLocationPath -Question (Get-CoworkerMessage -Language $Language -Key 'ZipChoice') -Prompt $Prompt -Language $Language `
+            -Choices @($options | ForEach-Object { $_.ZipPath })
+        $chosen = @($options | Where-Object { $_.ZipPath -ceq $answer })
+        if ($chosen.Count -eq 1) { return $chosen[0] }
+        $current = $answer
+    }
+    throw (Get-CoworkerMessage -Language $Language -Key 'LocalChoiceExhausted')
+}
+
+# Trusts the checksums.txt beside a ZIP only when the ZIP sits in releases\<tag>, that folder passes the saved-folder checks, and the
+# deployment and releases roots pass the restricted-folder check. Any failure returns $null, so the caller falls back to the YES rule.
+function Get-CoworkerSavedReleaseChecksum {
+    param(
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [Parameter(Mandatory)] [string] $ArchiveName,
+        [Parameter(Mandatory)] [string] $Tag,
+        [string] $SavedReleasesRoot
+    )
+    if ([string]::IsNullOrEmpty($SavedReleasesRoot)) { return $null }
+    $releasesRoot = [IO.Path]::GetFullPath($SavedReleasesRoot)
+    $folder = Split-Path -Parent $ZipPath
+    if (-not [string]::Equals($folder, (Join-Path $releasesRoot $Tag), [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    try {
+        Assert-CoworkerRestrictedDirectory -Path (Split-Path -Parent $releasesRoot)
+        Assert-CoworkerRestrictedDirectory -Path $releasesRoot
+    }
+    catch {
+        return $null
+    }
+    if (-not (Test-CoworkerSavedReleaseFolder -ReleaseDirectory $folder -ArchiveName $ArchiveName).Valid) { return $null }
+    return Join-Path $folder $script:ChecksumFileName
+}
+
 function Resolve-CoworkerPackageSelection {
     param(
         [string] $PackagePath,
@@ -308,29 +509,40 @@ function Resolve-CoworkerPackageSelection {
         [Parameter(Mandatory)] [string] $SearchDirectory,
         [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
         [Parameter(Mandatory)] [scriptblock] $Prompt,
-        [string[]] $ReplaceableRoots = @()
+        [string[]] $ReplaceableRoots = @(),
+        [switch] $AskLocation,
+        [string] $SavedReleasesRoot
     )
     if ([string]::IsNullOrEmpty($PackagePath)) {
-        $candidates = @(Get-ChildItem -LiteralPath $SearchDirectory -File -Filter 'cpa-usage-keeper_*_windows_amd64.zip' | Sort-Object Name)
-        if ($candidates.Count -eq 1) {
-            $PackagePath = $candidates[0].FullName
+        $location = $SearchDirectory
+        if ($AskLocation) {
+            $location = Read-CoworkerLocationPath -Question (Get-CoworkerMessage -Language $Language -Key 'LocalLocationPrompt' -Arguments @($SearchDirectory)) `
+                -Prompt $Prompt -Language $Language -DefaultPath $SearchDirectory
         }
-        else {
-            $candidatePaths = @($candidates | ForEach-Object { $_.FullName })
-            $question = if ($candidates.Count -eq 0) { Get-CoworkerMessage -Language $Language -Key 'ZipPrompt' } else { Get-CoworkerMessage -Language $Language -Key 'ZipChoice' }
-            for ($index = 0; $index -lt $candidatePaths.Count; $index++) { Write-Host "  [$($index + 1)] $($candidatePaths[$index])" }
-            $PackagePath = Read-CoworkerFilePath -Question $question -Prompt $Prompt -Language $Language -Choices $candidatePaths
+        $release = Select-CoworkerLocalRelease -Location $location -Language $Language -Prompt $Prompt
+    }
+    elseif (Test-Path -LiteralPath $PackagePath -PathType Container) {
+        $release = Select-CoworkerLocalRelease -Location $PackagePath -Language $Language -Prompt $Prompt
+    }
+    else {
+        if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
+            throw "Package ZIP not found: '$PackagePath'."
         }
+        $release = (Get-CoworkerLocalReleaseOptions -Location $PackagePath).Options[0]
     }
-    if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
-        throw "Package ZIP not found: '$PackagePath'."
-    }
-    $sourcePath = [IO.Path]::GetFullPath($PackagePath)
-    $archiveName = Split-Path -Leaf $sourcePath
-    $tag = Get-CoworkerPackageTag -ArchiveName $archiveName
+    $sourcePath = $release.ZipPath
+    $archiveName = $release.ArchiveName
+    $tag = $release.Tag
     Assert-CoworkerSourceLocation -Path $sourcePath -ReplaceableRoots $ReplaceableRoots -Language $Language
 
     $checksumSource = 'explicit'
+    if ([string]::IsNullOrEmpty($ChecksumPath)) {
+        $savedChecksum = Get-CoworkerSavedReleaseChecksum -ZipPath $sourcePath -ArchiveName $archiveName -Tag $tag -SavedReleasesRoot $SavedReleasesRoot
+        if ($savedChecksum) {
+            $ChecksumPath = $savedChecksum
+            $checksumSource = 'saved-release'
+        }
+    }
     if ([string]::IsNullOrEmpty($ChecksumPath)) {
         $sibling = Join-Path (Split-Path -Parent $sourcePath) 'checksums.txt'
         $ChecksumPath = $null
@@ -342,7 +554,7 @@ function Resolve-CoworkerPackageSelection {
             }
         }
         if (-not $ChecksumPath) {
-            $ChecksumPath = Read-CoworkerFilePath -Question (Get-CoworkerMessage -Language $Language -Key 'ChecksumPrompt') -Prompt $Prompt -Language $Language
+            $ChecksumPath = Read-CoworkerLocationPath -Question (Get-CoworkerMessage -Language $Language -Key 'ChecksumPrompt') -Prompt $Prompt -Language $Language -FileOnly
             $checksumSource = 'operator-selected'
         }
     }
@@ -946,7 +1158,7 @@ function New-CoworkerProtectedStagingDirectory {
 }
 
 function New-CoworkerProtectedReleasesRoot {
-    # Saved GitHub pairs live here and are kept after the launcher exits. Nothing is removed from this folder.
+    # Saved GitHub pairs live here. Only Remove-CoworkerSavedReleaseDirectory deletes a saved folder, and only the one for the tag being replaced.
     param([string] $ProgramDataRoot = $env:ProgramData)
     $anchor = [IO.Path]::GetFullPath($ProgramDataRoot)
     if (-not (Test-Path -LiteralPath $anchor -PathType Container)) { throw "ProgramData root '$anchor' is missing." }
@@ -986,6 +1198,137 @@ function Assert-CoworkerSavedPairMatches {
     $savedChecksum = Join-Path $ReleaseDirectory $script:ChecksumFileName
     if ((Get-FileHash -LiteralPath $savedZip -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash) { throw $mismatch }
     if ((Get-FileHash -LiteralPath $savedChecksum -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $ChecksumPath -Algorithm SHA256).Hash) { throw $mismatch }
+}
+
+function Get-CoworkerSanitizedReason {
+    param([AllowNull()] [string] $Reason)
+    return ([regex]::Replace([string] $Reason, '[\p{Cc}\s]+', ' ')).Trim()
+}
+
+# Keyed reasons print the message for the session language. A reason without a key (a raw exception text) prints as it is.
+function Get-CoworkerSavedReasonText {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Check,
+        [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language
+    )
+    if (-not $Check.PSObject.Properties['ReasonKey']) { return Get-CoworkerSanitizedReason -Reason $Check.Reason }
+    $arguments = @($Check.ReasonArguments | ForEach-Object { Get-CoworkerSanitizedReason -Reason ([string]$_) })
+    return Get-CoworkerSanitizedReason -Reason (Get-CoworkerMessage -Language $Language -Key $Check.ReasonKey -Arguments $arguments)
+}
+
+# Checks only the shape of a saved folder. It never throws for a faulty cache: the reason says what is wrong.
+function Test-CoworkerSavedReleaseFolder {
+    param(
+        [Parameter(Mandatory)] [string] $ReleaseDirectory,
+        [Parameter(Mandatory)] [string] $ArchiveName
+    )
+    try {
+        Assert-CoworkerRestrictedDirectory -Path $ReleaseDirectory
+    }
+    catch {
+        return [pscustomobject]@{
+            Valid = $false
+            Reason = $_.Exception.Message
+            ReasonKey = 'SavedReasonNotRestricted'
+            ReasonArguments = @($_.Exception.Message)
+        }
+    }
+    try {
+        $entries = @(Get-ChildItem -LiteralPath $ReleaseDirectory -Force)
+        $names = @($entries | ForEach-Object { $_.Name })
+        if ($entries.Count -ne 2 -or $names -cnotcontains $ArchiveName -or $names -cnotcontains $script:ChecksumFileName) {
+            return [pscustomobject]@{
+                Valid = $false
+                Reason = "the folder must hold exactly $ArchiveName and $($script:ChecksumFileName)"
+                ReasonKey = 'SavedReasonCount'
+                ReasonArguments = @($ArchiveName, $script:ChecksumFileName)
+            }
+        }
+        foreach ($entry in $entries) {
+            if ($entry.PSIsContainer) {
+                return [pscustomobject]@{
+                    Valid = $false
+                    Reason = "subfolder '$($entry.Name)' is not allowed"
+                    ReasonKey = 'SavedReasonSubfolder'
+                    ReasonArguments = @($entry.Name)
+                }
+            }
+            if ($entry.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                return [pscustomobject]@{
+                    Valid = $false
+                    Reason = "entry '$($entry.Name)' is a link or junction"
+                    ReasonKey = 'SavedReasonLink'
+                    ReasonArguments = @($entry.Name)
+                }
+            }
+        }
+        return [pscustomobject]@{ Valid = $true; Reason = '' }
+    }
+    catch {
+        return [pscustomobject]@{
+            Valid = $false
+            Reason = $_.Exception.Message
+            ReasonKey = 'SavedReasonUnreadable'
+            ReasonArguments = @($_.Exception.Message)
+        }
+    }
+}
+
+# A saved pair is valid when its folder passes Test-CoworkerSavedReleaseFolder and its checksums.txt equals the fresh list.
+# Cache faults come back as a reason. A fault in the fresh list is not a cache fault and still throws.
+function Test-CoworkerSavedReleasePair {
+    param(
+        [Parameter(Mandatory)] [string] $ReleaseDirectory,
+        [Parameter(Mandatory)] [string] $ArchiveName,
+        [Parameter(Mandatory)] [string] $ChecksumPath
+    )
+    $folder = Test-CoworkerSavedReleaseFolder -ReleaseDirectory $ReleaseDirectory -ArchiveName $ArchiveName
+    if (-not $folder.Valid) { return $folder }
+    $freshSha256 = (Get-FileHash -LiteralPath $ChecksumPath -Algorithm SHA256).Hash
+    try {
+        $savedSha256 = (Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory $script:ChecksumFileName) -Algorithm SHA256).Hash
+    }
+    catch {
+        return [pscustomobject]@{
+            Valid = $false
+            Reason = $_.Exception.Message
+            ReasonKey = 'SavedReasonUnreadable'
+            ReasonArguments = @($_.Exception.Message)
+        }
+    }
+    if ($savedSha256 -cne $freshSha256) {
+        return [pscustomobject]@{
+            Valid = $false
+            Reason = "$($script:ChecksumFileName) differs from the official checksums.txt"
+            ReasonKey = 'SavedReasonChecksumDiffers'
+            ReasonArguments = @($script:ChecksumFileName)
+        }
+    }
+    return [pscustomobject]@{ Valid = $true; Reason = '' }
+}
+
+# Deletes a real folder and everything in it in one call. .NET removes a reparse point as a link and never enters it,
+# so a link swapped in under the tree during the delete keeps its target content.
+function Remove-CoworkerSavedReleaseTree {
+    param([Parameter(Mandatory)] [string] $Directory)
+    [IO.Directory]::Delete($Directory, $true)
+}
+
+# Removes only releases\<tag>. A link at that path is removed as a link, and a plain file there is removed as a file.
+function Remove-CoworkerSavedReleaseDirectory {
+    param(
+        [Parameter(Mandatory)] [string] $ReleasesRoot,
+        [Parameter(Mandatory)] [string] $Tag
+    )
+    if ($Tag -cnotmatch $script:ReleaseTagPattern) { throw "Refusing to remove a saved folder for '$Tag': not a release tag." }
+    $releaseDirectory = Join-Path $ReleasesRoot $Tag
+    $item = Get-Item -LiteralPath $releaseDirectory -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if (-not $item.PSIsContainer -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        $item.Delete()
+        return
+    }
+    Remove-CoworkerSavedReleaseTree -Directory $releaseDirectory
 }
 
 function Publish-CoworkerReleasePair {
@@ -1078,7 +1421,7 @@ function Invoke-CoworkerDeploymentLauncher {
         [string] $PackagePath,
         [string] $ChecksumPath,
         [string] $ReleaseTag,
-        [string] $SearchDirectory = (Get-Location).Path,
+        [string] $SearchDirectory,
         [string] $Language,
         [scriptblock] $Prompt = { param([string] $Text) Read-Host $Text },
         [scriptblock] $ReleaseLister = $script:DefaultReleaseLister,
@@ -1097,8 +1440,12 @@ function Invoke-CoworkerDeploymentLauncher {
 
     $sourceMode = Resolve-CoworkerSourceMode -PackagePath $PackagePath -ChecksumPath $ChecksumPath -ReleaseTag $ReleaseTag -Language $resolvedLanguage -Prompt $Prompt
     if ($sourceMode -eq 'Local') {
+        # The location question is asked only when no source path and no search folder were given. The default is the saved-release folder.
+        $askLocation = [string]::IsNullOrEmpty($PackagePath) -and [string]::IsNullOrEmpty($ChecksumPath) -and -not $PSBoundParameters.ContainsKey('SearchDirectory')
+        $releasesRoot = Get-CoworkerReleasesRootPath -ProgramDataRoot $ProgramDataRoot
+        if ([string]::IsNullOrEmpty($SearchDirectory)) { $SearchDirectory = $releasesRoot }
         $selection = Resolve-CoworkerPackageSelection -PackagePath $PackagePath -ChecksumPath $ChecksumPath -SearchDirectory $SearchDirectory `
-            -Language $resolvedLanguage -Prompt $Prompt -ReplaceableRoots $ReplaceableRoots
+            -Language $resolvedLanguage -Prompt $Prompt -ReplaceableRoots $ReplaceableRoots -AskLocation:$askLocation -SavedReleasesRoot $releasesRoot
         $tag = $selection.Tag
         $archiveName = $selection.ArchiveName
         Write-Host "Target release: $tag"
@@ -1129,31 +1476,83 @@ function Invoke-CoworkerDeploymentLauncher {
             $zipDownload = Join-Path $downloadRoot $archiveName
             Save-CoworkerReleaseAsset -Tag $tag -Name $script:ChecksumFileName -Destination $checksumDownload `
                 -AssetDownloader $AssetDownloader -Language $resolvedLanguage -RetryDelaySeconds $RetryDelaySeconds
-            Save-CoworkerReleaseAsset -Tag $tag -Name $archiveName -Destination $zipDownload `
-                -AssetDownloader $AssetDownloader -Language $resolvedLanguage -RetryDelaySeconds $RetryDelaySeconds
 
-            # One verification and one extraction. The staged ZIP stays in place for the manager run;
-            # the retained pair is a separate copy outside staging that is only digest-checked, never re-extracted.
-            $protectedZip = $zipDownload
-            $verified = Invoke-CoworkerVerifiedPackage -ZipPath $zipDownload -ChecksumPath $checksumDownload -ArchiveName $archiveName `
-                -Tag $tag -ExtractionRoot (Join-Path $staging 'extracted')
+            # The saved folder is never extracted. A reused ZIP is copied into staging and verified there, so the
+            # copy that runs is the copy that was checked. An invalid folder is removed; a folder that cannot be removed is not saved over.
             $releasesRoot = New-CoworkerProtectedReleasesRoot -ProgramDataRoot $ProgramDataRoot
-            $saved = Publish-CoworkerReleasePair -ReleasesRoot $releasesRoot -Tag $tag -ArchiveName $archiveName `
-                -ZipPath $zipDownload -ChecksumPath $checksumDownload -Language $resolvedLanguage
-            try {
-                Assert-CoworkerSavedPairMatches -ReleaseDirectory $saved.Directory -ArchiveName $archiveName `
-                    -ZipPath $zipDownload -ChecksumPath $checksumDownload -Tag $tag -Language $resolvedLanguage
-                $savedZipSha256 = (Get-FileHash -LiteralPath $saved.ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($savedZipSha256 -cne $verified.Sha256.ToLowerInvariant()) {
-                    throw (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedMismatch' -Arguments @($tag, $saved.Directory))
+            $savedDirectory = Join-Path $releasesRoot $tag
+            $savedStaging = Join-Path $staging 'saved'
+            $extractionRoot = Join-Path $staging 'extracted'
+            $verified = $null
+            $publishPair = $true
+            if ($null -ne (Get-Item -LiteralPath $savedDirectory -Force -ErrorAction SilentlyContinue)) {
+                $check = Test-CoworkerSavedReleasePair -ReleaseDirectory $savedDirectory -ArchiveName $archiveName -ChecksumPath $checksumDownload
+                if ($check.Valid) {
+                    $savedCopy = Join-Path $savedStaging $archiveName
+                    try {
+                        New-Item -ItemType Directory -Path $savedStaging | Out-Null
+                        Copy-Item -LiteralPath (Join-Path $savedDirectory $archiveName) -Destination $savedCopy
+                        $verified = Invoke-CoworkerVerifiedPackage -ZipPath $savedCopy -ChecksumPath $checksumDownload -ArchiveName $archiveName `
+                            -Tag $tag -ExtractionRoot $extractionRoot
+                    }
+                    catch {
+                        $check = [pscustomobject]@{
+                            Valid = $false
+                            Reason = $_.Exception.Message
+                            ReasonKey = 'SavedReasonVerifyFailed'
+                            ReasonArguments = @($_.Exception.Message)
+                        }
+                    }
+                }
+                if ($null -ne $verified) {
+                    $protectedZip = $savedCopy
+                    $sourcePath = Join-Path $savedDirectory $archiveName
+                    $publishPair = $false
+                    Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedReused' -Arguments @($tag, $savedDirectory))
+                }
+                else {
+                    Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedInvalid' `
+                            -Arguments @($tag, $savedDirectory, (Get-CoworkerSavedReasonText -Check $check -Language $resolvedLanguage)))
+                    foreach ($leftover in @($savedStaging, $extractionRoot)) {
+                        if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Recurse -Force }
+                    }
+                    try {
+                        Remove-CoworkerSavedReleaseDirectory -ReleasesRoot $releasesRoot -Tag $tag
+                    }
+                    catch {
+                        Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedNotRemoved' `
+                                -Arguments @($savedDirectory, (Get-CoworkerSanitizedReason -Reason $_.Exception.Message)))
+                        $publishPair = $false
+                    }
                 }
             }
-            catch {
-                if ($saved.CreatedNew) { Remove-Item -LiteralPath $saved.Directory -Recurse -Force }
-                throw
+
+            if ($null -eq $verified) {
+                Save-CoworkerReleaseAsset -Tag $tag -Name $archiveName -Destination $zipDownload `
+                    -AssetDownloader $AssetDownloader -Language $resolvedLanguage -RetryDelaySeconds $RetryDelaySeconds
+                $protectedZip = $zipDownload
+                $sourcePath = $zipDownload
+                $verified = Invoke-CoworkerVerifiedPackage -ZipPath $zipDownload -ChecksumPath $checksumDownload -ArchiveName $archiveName `
+                    -Tag $tag -ExtractionRoot $extractionRoot
+                if ($publishPair) {
+                    $saved = Publish-CoworkerReleasePair -ReleasesRoot $releasesRoot -Tag $tag -ArchiveName $archiveName `
+                        -ZipPath $zipDownload -ChecksumPath $checksumDownload -Language $resolvedLanguage
+                    try {
+                        Assert-CoworkerSavedPairMatches -ReleaseDirectory $saved.Directory -ArchiveName $archiveName `
+                            -ZipPath $zipDownload -ChecksumPath $checksumDownload -Tag $tag -Language $resolvedLanguage
+                        $savedZipSha256 = (Get-FileHash -LiteralPath $saved.ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                        if ($savedZipSha256 -cne $verified.Sha256.ToLowerInvariant()) {
+                            throw (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedMismatch' -Arguments @($tag, $saved.Directory))
+                        }
+                    }
+                    catch {
+                        if ($saved.CreatedNew) { Remove-Item -LiteralPath $saved.Directory -Recurse -Force }
+                        throw
+                    }
+                    Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedPackage' -Arguments @($saved.Directory))
+                    $sourcePath = $saved.ZipPath
+                }
             }
-            Write-Host (Get-CoworkerMessage -Language $resolvedLanguage -Key 'SavedPackage' -Arguments @($saved.Directory))
-            $sourcePath = $saved.ZipPath
         }
 
         $package = [pscustomobject]@{

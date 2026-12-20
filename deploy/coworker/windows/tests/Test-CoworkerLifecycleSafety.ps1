@@ -843,7 +843,7 @@ Check 'previous-binary restore refuses a mismatched recovery copy and leaves the
     finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 Check 'pre-rollback data archive paths are unique per rollback under the given root' {
-    $archiveRoot = Join-Path ([IO.Path]::GetTempPath()) 'pre-rollback-data-test'
+    $archiveRoot = Join-Path ([IO.Path]::GetTempPath()) ('pre-rollback-data-test-' + [guid]::NewGuid().ToString('N'))
     $first = New-CoworkerPreRollbackDataPath -Root $archiveRoot -Stamp '20260101-000000'
     $second = New-CoworkerPreRollbackDataPath -Root $archiveRoot -Stamp '20260101-000000'
     Expect ($first -cne $second) 'archive path reused within the same second'

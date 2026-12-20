@@ -62,15 +62,37 @@ recovery set and current installs remain upgradeable.
     A launcher inside the ZIP is refused, and a legacy 13-file package without the
     controller is refused. Nothing is extracted before the checksum row and the ZIP
     layout pass.
-  - **Saved pair and offline reuse.** A GitHub download that verifies is published to
+  - **Saved pair and reuse.** A GitHub download that verifies is published to
     `ProgramData\CoworkerKeeperDeployment\releases\<tag>\` (the ZIP and its
     `checksums.txt`) before dispatch. The folder is restricted to Administrators and
-    SYSTEM, and it is created with a fresh folder and an atomic rename, so an existing
-    folder is never replaced. An identical saved pair is reused as is. A saved pair
-    that differs, or that has extra files, stops before dispatch and nothing is
-    overwritten. Failed downloads and failed verification leave nothing behind. The
-    saved folder is kept after the launcher exits, so the same pair can run offline:
-    `pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1 -PackagePath <saved zip> -ChecksumPath <saved checksums.txt>`.
+    SYSTEM, and it is created as a fresh folder and moved in with an atomic rename.
+    The saved folder is kept after the launcher exits.
+    - **Reuse.** A GitHub run for a tag that is already saved downloads
+      `checksums.txt` again on every run and does not download the ZIP. The saved
+      folder is reusable only when it passes the restricted-folder check, holds
+      exactly the ZIP and `checksums.txt` (no subfolder, no link), and its
+      `checksums.txt` is byte-identical to the fresh one. The saved ZIP is then copied
+      into staging and verified there like a fresh download (checksum row, archive
+      safety, layout, `KeeperVersion` and WinSW pins) with the fresh checksums, and
+      the launcher prints `SavedReused`. Why refetch: it keeps the official
+      `checksums.txt` as the trust anchor instead of an admin-writable local file,
+      and it catches a re-published release, at the cost of one small request.
+      Why a staged copy: the saved file cannot change between verification and
+      use. GitHub mode therefore needs the network on every run; offline use is
+      local mode (below).
+    - **Replacement.** A saved folder that fails any check, or whose copy fails
+      verification, is reported (`SavedInvalid`), removed without following links
+      (a link at the folder or inside it is removed as a link, its target is never
+      touched), and the ZIP is downloaded, verified and saved in its place. A bad
+      cache never blocks the operator. If the folder cannot be removed
+      (`SavedNotRemoved`), the run uses the fresh download from staging, saves
+      nothing, and tells the operator to delete the folder as administrator.
+    - **Still refused.** A failed `checksums.txt` download (exit 1; the saved pair
+      stays untouched), a fresh ZIP that fails verification, a releases or
+      deployment root that fails its restricted-folder check (they are security
+      boundaries, not cache), and a race where another launcher saves a different
+      pair between the check and the publish (`SavedMismatch`).
+    - **Offline.** Use local mode on the saved folder (see Offline install).
   - **Dispatch.** After every check passes, the launcher dispatches the verified
     `Manage-CoworkerKeeper.ps1` in-process. The package's `ZipPath` is the staged ZIP
     under the staging folder, which stays in place until the manager returns; the
@@ -82,8 +104,23 @@ recovery set and current installs remain upgradeable.
     interactive console; redirected input is refused. The staging folder is
     deleted on exit. The launcher's language prompt selects `fa` (default) or
     `en`; the language comes from the verified package.
-- **Controller scope.** The controller runs one operation per invocation, shows
-  read-only status first, and asks for a separate typed confirmation for every
+- **Controller scope.** The controller is a menu loop. Each iteration re-reads the
+  recorded locations (unless a layout was passed in by a test), checks that no
+  operation lock is held, shows read-only status, rebuilds the menu from that
+  status and reads one choice; it runs until the operator chooses Exit. There is
+  no operation cap. Before every operation the verified package is proved again,
+  because a long session would otherwise run scripts verified hours earlier; a
+  failure, or an operation lock still held afterwards, ends the session. A disabled
+  pick prints its reason and returns to the menu. `c` at the main menu ends the
+  session like Exit, as do 3 consecutive invalid entries (the count resets after
+  a valid number). A cancelled operation counts 0; an exception inside an
+  operation prints the error, returns to the menu and counts 1. The session emits
+  one `ExitCode` in 0..3: the most severe code among the operations that ran,
+  ranked 2 > 3 > 1 > 0 (so a later success never masks an earlier "failed after
+  change"), or 0 when none ran; the `status` action returns 0. A stale-trust
+  state after a restore is not specially handled: status recomputes it from host
+  facts, and a fresh launcher shows the same. The controller asks for a
+  separate typed confirmation for every
   change (`yes` for approvals; `INSTALL`, `UPGRADE`, `ROLLBACK`, `RECOVER`,
   `REMOVE`, `PURGE`, `RECORD`, `UPDATE`, `CREATE`, `RESTORE`, `RESOLVE`,
   `STOPPED`, `STARTED`; `c` cancels). A machine-wide operation lock is held
@@ -141,6 +178,53 @@ recovery set and current installs remain upgradeable.
   live file equals the attempted candidate it writes the swap record, if it
   equals the original it only clears the attempt, and otherwise it changes
   nothing. It never changes the DLL.
+- **Deployment locations.** Three locations are not fixed: the incumbent app
+  folder (holds the incumbent `.env`), the Main database, and the coworker data
+  folder (`ConfigRoot`). The coworker app root and the protected state root
+  `C:\ProgramData\CPAUsageKeeperCoworker` stay machine constants, because the
+  journal, ACL ledger, service path and trust checks bind to them and the state
+  root anchors the record itself.
+  - **Defaults.** Incumbent folder `C:\Program Files\CLIProxyAPI\cpa-usage-keeper`;
+    Main DB `<incumbent WORK_DIR>\app.db`; `ConfigRoot` is
+    `<user profile>\.cpa-usage-keeper-coworker`, with the profile read from the
+    environment (empty profile means no default).
+  - **Asking.** The guided install resolves all three right after the state check,
+    before the first approval and before any write. A valid candidate is accepted
+    without a question. An invalid one is shown with its reason and asked up to 3
+    times; giving up prints every path checked and the fix, then cancels
+    (exit 0, nothing written). An empty incumbent `WORK_DIR` is refused early.
+    The resolved values are re-validated at review and again under the lock; any
+    change in between refuses with exit 1 before a write.
+  - **Rules.** Paths must be fully qualified; UNC, `\\?\` or `\\.\` device
+    prefixes and 8.3 short-name segments are refused, as is any reparse point on
+    the path and any overlap with the coworker's own roots. The `ConfigRoot` leaf
+    is fixed to `.cpa-usage-keeper-coworker` and its parent must be a Windows
+    ProfileList entry: purge deletes `ConfigRoot` recursively and install grants
+    Modify on it, so a free-form folder (for example `Documents`) would be
+    destructive. The Main DB must sit inside the incumbent `WORK_DIR`, and its
+    folder (which receives the service Read grant) must not be a volume root,
+    a profile folder, the Windows folder, Program Files or ProgramData.
+  - **Record.** `Install-CoworkerKeeper.ps1` (its `-IncumbentAppRoot`,
+    `-ConfigRoot` and `-MainSqlitePath` parameters carry the choices) writes
+    `deployment-locations.json` in `C:\ProgramData\CPAUsageKeeperCoworker`, after
+    the path-safety assert and before the operation journal. The record is kept
+    when the install unwinds and on uninstall, like `network-scope.json`, because
+    recovery and removal need the locations of the last attempt. Only Install
+    writes it; nothing rewrites it silently. `CoworkerKeeper.Common.ps1` reads it
+    at dot-source, so every script and the controller (each iteration) use it;
+    the launcher reads it separately to refuse source folders under the recorded
+    `ConfigRoot` and incumbent folder. The protected state folder must be
+    Administrators and SYSTEM only before the record is read. A record that is
+    present but malformed, linked, wrong-owner or fails the rules above stops the
+    script (fail closed); delete it only when no Coworker Keeper is installed.
+  - **Precedence.** Record, then defaults. When a record exists, defaults are not
+    consulted; in the guided install the record values are the first candidates.
+  - **Known limitation.** Scripts from releases older than this change, for
+    example ones restored by a rollback, do not know the record. Upgrade and
+    rollback are disabled in this build, so there is no live exposure.
+  - **No record.** `ConfigRoot` defaults to the current user's profile. An install
+    made from another Windows account than the current one is not found, and
+    uninstall refuses on its receipt check (fail closed).
 - **Network scope.** The guided install asks for one IPv4 host, a CIDR up to
   `/24`, or an `a-b` range of at most 256 addresses, and requires the whole
   range inside one connected subnet on a Private profile. `Any` and larger
@@ -178,10 +262,27 @@ recovery set and current installs remain upgradeable.
   explicit `-ParserPath`.
 - **WinSW.** Install order: explicit `-WinSWPath`, the copy beside the scripts,
   the pinned download. All lanes verify the same pin.
-- **Offline install.** Operator path: place the approved ZIP and its
-  `checksums.txt` beside the trusted launcher, or reuse a saved pair under
-  `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and start the launcher
-  with `-PackagePath` and `-ChecksumPath`; no network access is needed. Scripts,
+- **Offline install.** Operator path: choose source `2` (or pass `-PackagePath`
+  and/or `-ChecksumPath`); no network access is needed. The location question
+  defaults (Enter) to the saved-release folder
+  `ProgramData\CoworkerKeeperDeployment\releases`, computed read-only and never
+  created in local mode. A location is a ZIP or a folder. A folder lists, newest
+  first, the release ZIPs directly inside it plus each direct child folder whose
+  name is a valid release tag and holds that tag's ZIP (one level deep; link
+  children are skipped and never followed). Tags the GitHub picker would hide
+  (malformed, below the floor) are not listed and are counted (`LocalHidden`); the
+  floor applies to a direct ZIP as well. One entry is picked automatically,
+  several give a numbered list or accept another path. A missing or empty default
+  asks for a path instead of failing. `-PackagePath` accepts a file or a folder
+  (a folder skips the location question); `-SearchDirectory` is an internal
+  parameter whose default is the releases root. Checksum source: an explicit
+  `-ChecksumPath` wins; a release inside
+  `releases\<tag>` uses its own `checksums.txt` without the `YES` question only
+  when that folder passes the saved-pair checks (restricted ACL, exactly the two
+  files, no links), because the launcher wrote it there; any other folder, including a
+  copy of a release made elsewhere, still needs a typed `YES` for its sibling
+  `checksums.txt` or a typed checksum path. Verification after selection is
+  identical to a download. Scripts,
   parser and WinSW come from the bundle. Direct path (maintainers): verify and extract the release
   zip, then run `coworker-deploy\Install-CoworkerKeeper.ps1 -KeeperZipPath
   <that zip> -KeeperSha256 <its row in checksums.txt>`. Scripts, parser and WinSW
@@ -210,8 +311,8 @@ Maintainer runbook:
 
 | Script | What it does |
 | --- | --- |
-| `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, published as a separate release asset beside the Windows ZIP and never inside it. Language prompt, source prompt (GitHub release or local files, no default), `-ReleaseTag` direct download, numbered release picker, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), a verified GitHub pair saved under `ProgramData\CoworkerKeeperDeployment\releases\<tag>` (kept), checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
-| `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then one operation per invocation: guided install, install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade and rollback are gated by the empty tested-pair list. Its status states are clean install, retained data, running, stopped, interrupted, mixed and unknown. |
+| `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, published as a separate release asset beside the Windows ZIP and never inside it. Language prompt, source prompt (GitHub release or local files, no default), `-ReleaseTag` direct download, numbered release picker, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), a verified GitHub pair saved under `ProgramData\CoworkerKeeperDeployment\releases\<tag>` (kept, reused on later runs after `checksums.txt` is refetched, replaced when invalid), local mode defaulting to that folder with a version list, source folders refused from the deployment-locations record, checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
+| `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then a menu loop until Exit (exit code = most severe operation code, 2 > 3 > 1 > 0): guided install (resolves the incumbent folder, Main DB and coworker data folder before any approval), install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade and rollback are gated by the empty tested-pair list. Its status states are clean install, retained data, running, stopped, interrupted, mixed and unknown. |
 | `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall exposure, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. |
 | `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then none; reset 86400) and verifies them through `sc.exe qfailure`, ensures firewall coverage (own rule Private only), starts. |
 | `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity and quoted `PathName`, failure-action shape, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also validate that model's item with the same rules as the standalone probe), DB readability, no foreign firewall exposure, ACL ledger present and consistent with the live ACE, firewall coverage. |
@@ -552,5 +653,18 @@ Run on the target host after install, once:
 19. Run the launcher with a ZIP whose checksum row is missing or duplicated, and with a `checksums.txt` beside the ZIP that is not typed `YES`: both must stop before extraction.
 20. Interrupt a plugin `UPDATE` after Coworker is held, or cancel at its start step: `plugin-hold-intent.json` must remain in the app root, the service must stay stopped with start type `Disabled`, and a guided install, removal, upgrade or rollback must be refused. Then run plugin `RECOVER HOLD`: typed `HOLD` completes the stop and disable when the record is still `holding`; with CPA started by hand and a passing pricing check, typed `RESUME` must start Coworker only at that point, and the record must be removed only after the verified run. Interrupt a `CREATE` before its declaration: the declaration must be written only after pricing passes and typed `DECLARE`.
 21. Online, current beta: on a clean host with network access, run the launcher, choose `1`, and pick the current release (`v2.2.3-coworker-beta01` or the newer tag in the picker). Confirm the two downloads come from `https://github.com/SSgumS/cpa-usage-keeper/releases/download/<tag>/`, that the saved pair appears under `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and that the staging folder is gone after exit.
-22. Offline reuse: with network access disabled, run the launcher with `-PackagePath` and `-ChecksumPath` pointing at the saved pair; it must dispatch the same pair without any download.
-23. Refusals: with network access disabled, choose `1` (the launcher stops with the local fallback message and saves nothing), and with a tampered saved ZIP run it again online (it stops with the differs message and leaves the saved files unchanged).
+22. Offline reuse: with network access disabled, run the launcher with `-PackagePath` and `-ChecksumPath` pointing at the saved pair (or `-PackagePath` at the saved folder); it must dispatch the same pair without any download.
+23. Refusals: with network access disabled, choose `1` (the launcher stops with the local fallback message and saves nothing, and an existing saved pair stays untouched). With a tampered saved ZIP run it again online: it prints `SavedInvalid`, replaces the pair with a fresh verified download and dispatches.
+24. A second GitHub run of the same tag prints `SavedReused` and downloads no ZIP.
+25. Put a junction at `releases\<tag>`: the junction is removed, its target and content are untouched, and a fresh real folder is saved.
+26. Grant Users read on a saved folder: the folder is replaced, and the new folder's ACL is Administrators and SYSTEM only.
+27. Make the saved folder undeletable (a deny ACE): `SavedNotRemoved` is shown and the dispatch still happens from staging.
+28. On a clean host with the incumbent installed somewhere other than the default, install stays enabled, the guided flow asks for the incumbent folder before any approval, and `deployment-locations.json` holds the entered path.
+29. After that install, run verify, then remove (without purge) in the same session: both use the recorded locations.
+30. Purge refuses when the record's `IncumbentWorkDir` overlaps the purge target.
+31. Run several operations in one session (status, verify, pricing, Exit): the exit code is the most severe one, 2 > 3 > 1 > 0.
+32. Run as a second administrator account: the existing install from the first account is still found through the record.
+33. Offline, choose source `2` and press Enter at the location question: saved releases are listed newest first, picking one dispatches without a `YES` question, and a release folder copied elsewhere still asks `YES`.
+34. `Directory.Delete(path, recursive)` on a junction must remove the junction and leave its target intact (the saved-folder removal and test cleanup depend on it).
+35. Run the path checks with 8.3 short-name temp fixtures (for example a `C:\Users\RUNNER~1\...` temp path): short-name segments are refused in entered locations, and canonical comparisons still match the long form.
+36. Non-elevated read of the record: from a standard-user session, try to read `C:\ProgramData\CPAUsageKeeperCoworker\deployment-locations.json`. Record the outcome (the folder must be Administrators and SYSTEM only, so the read is expected to be denied), and confirm no script silently falls back to defaults when the record cannot be read.

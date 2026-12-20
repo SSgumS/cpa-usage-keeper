@@ -37,7 +37,18 @@
 
 .PARAMETER MainSqlitePath
     Absolute path of the incumbent keeper app.db (read-only source). Defaults
-    to the standard incumbent location; override only for custom layouts.
+    to app.db in the incumbent WORK_DIR from the incumbent .env; the install
+    stops and asks for this parameter when that WORK_DIR is not set.
+
+.PARAMETER IncumbentAppRoot
+    Incumbent keeper app folder (the one holding .env). Defaults to
+    C:\Program Files\CLIProxyAPI\cpa-usage-keeper. Must be an absolute path
+    with no reparse point. Recorded for every later script.
+
+.PARAMETER ConfigRoot
+    Coworker data folder. Defaults to .cpa-usage-keeper-coworker in the current
+    user's profile. Its leaf must be .cpa-usage-keeper-coworker. Recorded for
+    every later script.
 
 .PARAMETER ManagementKey
     CPA management key (the `secret-key` under `management` in CPA's
@@ -63,7 +74,7 @@
 
 .EXAMPLE
     .\Install-CoworkerKeeper.ps1 `
-        -MainSqlitePath 'C:\Users\saeids\.cpa-usage-keeper\app.db' `
+        -MainSqlitePath "$env:USERPROFILE\.cpa-usage-keeper\app.db" `
         -ApproveIncumbentDirectoryRead
     # Prompts for the management key and login password with hidden input.
 #>
@@ -75,6 +86,8 @@ param(
     [string] $ParserPath,
     [string] $ParserSha256,
     [string] $MainSqlitePath,
+    [string] $IncumbentAppRoot,
+    [string] $ConfigRoot,
     [securestring] $ManagementKey,
     [securestring] $LoginPassword,
     [switch] $ApproveIncumbentDirectoryRead,
@@ -87,6 +100,21 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+# The dot-source above shares this script's scope and replaced the bound $IncumbentAppRoot
+# with the Common value, so the bound values are read from $PSBoundParameters. Unbound
+# values keep the record value or the default.
+if ($PSBoundParameters.ContainsKey('IncumbentAppRoot')) {
+    $script:IncumbentAppRoot = Assert-CoworkerLocationPath -Path $PSBoundParameters['IncumbentAppRoot'] -Label 'IncumbentAppRoot'
+    Assert-CoworkerNoReparsePointOnPath -Path $script:IncumbentAppRoot
+}
+if ($PSBoundParameters.ContainsKey('ConfigRoot')) {
+    $script:CoworkerConfigRoot = Assert-CoworkerLocationPath -Path $PSBoundParameters['ConfigRoot'] -Label 'ConfigRoot'
+    if ([IO.Path]::GetFileName($script:CoworkerConfigRoot) -cne $script:CoworkerConfigRootLeaf) {
+        throw "ConfigRoot must end in $($script:CoworkerConfigRootLeaf): '$script:CoworkerConfigRoot'."
+    }
+    Assert-CoworkerNoReparsePointOnPath -Path $script:CoworkerConfigRoot
+}
+Assert-CoworkerLocationsResolved
 Enter-CoworkerOperationLock
 try {
 
@@ -106,10 +134,6 @@ if (-not $LoginPassword -or $LoginPassword.Length -eq 0) {
 }
 $managementKeyPlain = [System.Net.NetworkCredential]::new('', $ManagementKey).Password
 $loginPasswordPlain = [System.Net.NetworkCredential]::new('', $LoginPassword).Password
-
-if (-not $MainSqlitePath) {
-    $MainSqlitePath = 'C:\Users\saeids\.cpa-usage-keeper\app.db'
-}
 
 # ---------------------------------------------------------------------------
 # Phase 0 — validate everything before any mutation. A failure here must cost
@@ -135,6 +159,38 @@ if ((Test-CoworkerServicePresence) -ne 'Absent') {
 $incumbentEnvPath = Join-Path $script:IncumbentAppRoot '.env'
 if (-not (Test-Path -LiteralPath $incumbentEnvPath -PathType Leaf)) {
     throw "Incumbent env file not found at $incumbentEnvPath — the coworker env is derived from it. Configure the incumbent keeper first."
+}
+
+# Resolve (and, for an explicit -ParserPath, hash-check) the parser BEFORE its
+# first execution; a bad -ParserSha256 also fails here, not after the first
+# mutation.
+Resolve-CoworkerDeployParser -ParserPath $ParserPath -ParserSha256 $ParserSha256 | Out-Null
+
+# Parse the incumbent env up front through the bundled Go parser — an
+# unparseable file must fail before any mutation. The helper uses the real
+# godotenv library, so what is validated here is exactly what the keeper reads.
+$incumbentEntries = Read-DotenvEntries -EnvFilePath $incumbentEnvPath -ParserPath $ParserPath
+Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $incumbentEntries }) -Source $incumbentEnvPath
+
+$incumbentWorkDir = ''
+$incumbentAppPort = ''
+foreach ($key in $incumbentEntries.Keys) {
+    if ($key -ieq 'WORK_DIR') { $incumbentWorkDir = [string]$incumbentEntries[$key] }
+    elseif ($key -ieq 'APP_PORT') { $incumbentAppPort = [string]$incumbentEntries[$key] }
+}
+
+if ($PSBoundParameters.ContainsKey('MainSqlitePath')) {
+    Assert-CoworkerLocationPath -Path $MainSqlitePath -Label 'MainSqlitePath' | Out-Null
+}
+
+# Without -MainSqlitePath the default is app.db in the incumbent WORK_DIR. A relative WORK_DIR
+# is refused here: the shared derivation would resolve it against the current folder.
+if (-not $MainSqlitePath) {
+    if (-not $incumbentWorkDir.Trim()) {
+        throw 'The incumbent .env sets no WORK_DIR, so the Main database default cannot be derived. Pass -MainSqlitePath.'
+    }
+    Assert-CoworkerLocationPath -Path $incumbentWorkDir.Trim() -Label 'WORK_DIR in the incumbent .env' | Out-Null
+    $MainSqlitePath = Get-CoworkerDefaultMainDatabasePath -Entries $incumbentEntries
 }
 if (-not (Test-Path -LiteralPath $MainSqlitePath -PathType Leaf)) {
     throw "Incumbent keeper database not found at $MainSqlitePath"
@@ -202,17 +258,6 @@ if ($loginPasswordPlain.Trim() -ceq 'replace-with-your-login-password') {
     throw 'LoginPassword is the public example value "replace-with-your-login-password" — the keeper trims and rejects it on boot. Supply a real password.'
 }
 
-# Resolve (and, for an explicit -ParserPath, hash-check) the parser BEFORE its
-# first execution; a bad -ParserSha256 also fails here, not after the first
-# mutation.
-Resolve-CoworkerDeployParser -ParserPath $ParserPath -ParserSha256 $ParserSha256 | Out-Null
-
-# Parse the incumbent env up front through the bundled Go parser — an
-# unparseable file must fail before any mutation. The helper uses the real
-# godotenv library, so what is validated here is exactly what the keeper reads.
-$incumbentEntries = Read-DotenvEntries -EnvFilePath $incumbentEnvPath -ParserPath $ParserPath
-Assert-DotenvNoCaseCollisions -Parsed ([pscustomobject]@{ Entries = $incumbentEntries }) -Source $incumbentEnvPath
-
 $foreignListener = Get-NetTCPConnection -LocalPort $script:CoworkerPort -State Listen -ErrorAction SilentlyContinue
 $portInUse = [bool]$foreignListener
 if ($foreignListener) {
@@ -222,12 +267,6 @@ if ($foreignListener) {
 }
 
 Write-Step 'Checking destination paths, profile, port and free space before touching anything'
-$incumbentWorkDir = ''
-$incumbentAppPort = ''
-foreach ($key in $incumbentEntries.Keys) {
-    if ($key -ieq 'WORK_DIR') { $incumbentWorkDir = [string]$incumbentEntries[$key] }
-    elseif ($key -ieq 'APP_PORT') { $incumbentAppPort = [string]$incumbentEntries[$key] }
-}
 $profileList = @()
 $profileListRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 try {
@@ -447,6 +486,19 @@ $payloadTargets = @(
     (Join-Path $script:CoworkerAppRoot 'winsw.xml')
 ) + @($script:CoworkerManagedScriptNames | ForEach-Object { Join-Path $script:CoworkerAppRoot $_ })
 Assert-CoworkerPayloadTargetsSafe -AppRoot $script:CoworkerAppRoot -Targets $payloadTargets
+# The approved locations are recorded before the journal so every later script and any
+# recovery reads the same folders. The record is not reverted if this install unwinds.
+$recordedIncumbentWorkDir = ''
+if ($incumbentWorkDir.Trim()) {
+    $recordedIncumbentWorkDir = Assert-CoworkerLocationPath -Path $incumbentWorkDir.Trim() -Label 'WORK_DIR in the incumbent .env'
+}
+Write-CoworkerDeploymentLocations -Locations @{
+    AppRoot          = $script:CoworkerAppRoot
+    IncumbentAppRoot = $script:IncumbentAppRoot
+    IncumbentWorkDir = $recordedIncumbentWorkDir
+    MainSqlitePath   = $canonMain
+    ConfigRoot       = $script:CoworkerConfigRoot
+}
 Start-CoworkerJournal -Operation 'install'
 try {
     Write-Step 'Creating install roots'

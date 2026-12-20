@@ -258,10 +258,20 @@ Check 'capability-only (no model) accepts an empty-items envelope and rejects a 
 
 # --- Gate scripts against a loopback fixture server -------------------------
 $state = [hashtable]::Synchronized(@{ Status = 200; Reason = 'OK'; Body = '{}'; LastAuth = $null; LastBody = $null; Stop = $false; ContentType = 'application/json' })
-$listener = [System.Net.HttpListener]::new()
-$port = Get-Random -Minimum 20000 -Maximum 40000
-$listener.Prefixes.Add("http://127.0.0.1:$port/")
-$listener.Start()
+# HttpListener cannot bind port 0, so ask the OS for a free port and retry if another process takes it
+# between the probe and Start (suites run concurrently with other test processes).
+$listener = $null
+$port = 0
+for ($attempt = 1; $attempt -le 10 -and $null -eq $listener; $attempt++) {
+    $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $port = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+    $probe.Stop()
+    $candidate = [System.Net.HttpListener]::new()
+    $candidate.Prefixes.Add("http://127.0.0.1:$port/")
+    try { $candidate.Start(); $listener = $candidate } catch { $candidate.Close() }
+}
+if ($null -eq $listener) { throw 'could not bind a loopback fixture port after 10 attempts' }
 $serverShell = [powershell]::Create()
 $serverShell.AddScript({
     param($listener, $state)

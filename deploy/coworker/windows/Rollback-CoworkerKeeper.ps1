@@ -618,6 +618,7 @@ Assert-CoworkerPriorOverrideScope -PriorStartMode $PriorStartMode -PriorDelayedA
 
 Assert-Pwsh7
 Assert-Administrator
+Assert-CoworkerLocationsResolved
 Enter-CoworkerOperationLock
 try {
 

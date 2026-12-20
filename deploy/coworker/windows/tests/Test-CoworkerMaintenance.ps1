@@ -428,9 +428,11 @@ function Invoke-MenuOperation {
         if ($actions[$position].Id -ceq $ActionId) { $index = $position; break }
     }
     if ($index -lt 0) { throw "menu has no action '$ActionId'" }
+    $exitIndex = [array]::IndexOf(@($actions.Id), 'exit')
     $script:mock.Answers.Clear()
     $script:mock.Answers.Enqueue([string]$index)
     foreach ($answer in $Answers) { $script:mock.Answers.Enqueue($answer) }
+    $script:mock.Answers.Enqueue([string]$exitIndex)
     return (Invoke-CoworkerManagerSession -Package $Package -Layout $layout)
 }
 
@@ -915,10 +917,13 @@ Check 'upgrade: failed post-upgrade checks run the approved reversal from the re
 Check 'upgrade: no tested pair blocks before any prompt through the menu' {
     Set-UpgradeScenario
     Set-TestedPairs @()
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @()
-    Expect ($code -eq 1) "exit code $code"
+    $output = & { Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @() } *>&1
+    $code = @($output | Where-Object { $_ -is [int] })
+    Expect ($code.Count -eq 1 -and $code[0] -eq 0) "exit code $code"
+    Expect (($output | Out-String).Contains((Get-CoworkerText -Key 'menu.unavailable' -Arguments @('')).Trim())) 'menu.unavailable not printed for the disabled upgrade'
     Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran without a tested pair'
-    Expect ($script:mock.Prompts.Count -le 1) 'prompted beyond the menu choice without a tested pair'
+    # Two reads are expected: the disabled pick, then Exit when the loop returns to the menu.
+    Expect ($script:mock.Prompts.Count -le 2) 'prompted beyond the menu choice without a tested pair'
 }
 
 Check 'upgrade: a source ZIP that is not the tested pair is refused before the first write' {
@@ -942,8 +947,10 @@ Check 'upgrade: a checksum row that does not match the ZIP is refused before any
 
 Check 'upgrade: an install that is not the approved source release is refused' {
     Set-UpgradeScenario -InstalledPackage $targetPackage
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
+    $output = & { Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE') } *>&1
+    $code = @($output | Where-Object { $_ -is [int] })
+    Expect ($code.Count -eq 1 -and $code[0] -eq 0) "exit code $code"
+    Expect (($output | Out-String).Contains((Get-CoworkerText -Key 'menu.unavailable' -Arguments @('')).Trim())) 'menu.unavailable not printed for the disabled upgrade'
     Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran on an install not proven to be the source'
 }
 

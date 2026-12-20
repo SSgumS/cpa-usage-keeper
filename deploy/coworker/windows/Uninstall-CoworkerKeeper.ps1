@@ -33,6 +33,7 @@ $ErrorActionPreference = 'Stop'
 
 Assert-Pwsh7
 Assert-Administrator
+Assert-CoworkerLocationsResolved
 Enter-CoworkerOperationLock
 try {
 
@@ -198,7 +199,7 @@ if (Test-CoworkerPurgeValidationRequired -PurgeRequested ([bool]$PurgeData) -Rec
     # When the env is missing or unparseable the real incumbent location is
     # unknowable, and guessing defaults while a custom path exists is how
     # incumbent data dies: refuse the purge instead of falling back.
-    $incumbentForbidden = @($script:IncumbentAppRoot, 'C:\Users\saeids\.cpa-usage-keeper')
+    $incumbentForbidden = @(Get-CoworkerIncumbentForbiddenRoots)
     $envPath = Get-CoworkerEnvPath
     if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
         throw "Refusing to purge: coworker env not found at $envPath — the actual incumbent database location cannot be established. Restore the env file or remove the directory manually."
