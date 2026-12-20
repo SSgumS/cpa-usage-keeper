@@ -665,8 +665,8 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             New-Item -ItemType Directory -Path $directoryRecord | Out-Null
             Expect-Refused { Read-CoworkerDeploymentLocations -Path $directoryRecord } 'directory as record'
 
+            # The writer creates this folder with the protected ACL; a plain New-Item folder would inherit one and be refused on Windows.
             $realFolder = Join-Path $locationsFixtureRoot 'record-target'
-            New-Item -ItemType Directory -Path $realFolder | Out-Null
             Write-CoworkerDeploymentLocations -Locations (New-LocationsValues) -Path (Join-Path $realFolder 'deployment-locations.json')
             $linkFolder = Join-Path $locationsFixtureRoot 'record-link'
             New-Item -ItemType SymbolicLink -Path $linkFolder -Target $realFolder | Out-Null
