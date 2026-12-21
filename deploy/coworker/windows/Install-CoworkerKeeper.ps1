@@ -827,7 +827,7 @@ try {
         $snapRoot = Split-Path -Path (@($dbSnapshot)[0].Snapshot) -Parent
         Remove-Item -LiteralPath $snapRoot -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $snapRoot) {
-            Write-Host "WARNING: could not remove the pre-install database snapshot at $snapRoot — it is a plaintext database copy in TEMP; delete it manually." -ForegroundColor Red
+            Write-Host "WARNING: could not remove the pre-install database snapshot at $snapRoot — it is a plaintext database copy under the coworker data folder; delete it manually." -ForegroundColor Red
         }
     }
 }

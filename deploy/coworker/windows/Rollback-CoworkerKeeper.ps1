@@ -619,6 +619,8 @@ Assert-CoworkerPriorOverrideScope -PriorStartMode $PriorStartMode -PriorDelayedA
 Assert-Pwsh7
 Assert-Administrator
 Assert-CoworkerLocationsResolved
+# A standalone rollback refused at the journal gate must not hold a service it never touched.
+$holdOnFailure = $true
 Enter-CoworkerOperationLock
 try {
 
@@ -696,7 +698,9 @@ elseif ($InheritedJournal) {
     }
 }
 else {
+    $holdOnFailure = $false
     Assert-NoCoworkerJournal
+    $holdOnFailure = $true
 }
 # Only a standalone rollback owns the journal it starts. A recovering or
 # inherited journal is never completed or deleted on an unwind path.
@@ -1363,7 +1367,7 @@ Write-Host "Rollback complete. Running version: $restoredVersion — readiness v
 }
 catch {
     # Any failure while a journal is open holds the service: stopped and startup disabled, verified.
-    Invoke-CoworkerRecoveryHold | Out-Null
+    if ($holdOnFailure) { Invoke-CoworkerRecoveryHold | Out-Null }
     throw
 }
 finally {

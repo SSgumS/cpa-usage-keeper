@@ -214,6 +214,9 @@ if ($FunctionsOnly) { return }
 Assert-Pwsh7
 Assert-Administrator
 Assert-CoworkerLocationsResolved
+# A refused run (for example an open journal from another operation) must not stop and disable a
+# service it never touched; only a run past the journal gate may hold it on failure.
+$holdOnFailure = $false
 Enter-CoworkerOperationLock
 try {
 
@@ -221,6 +224,7 @@ try {
 # half-finished state. Refuse before touching anything; only Rollback
 # -RecoverInterrupted may consume it.
 Assert-NoCoworkerJournal
+$holdOnFailure = $true
 
 $targetExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
 if (-not (Test-Path -LiteralPath $targetExe)) {
@@ -839,7 +843,7 @@ Write-Host "Upgrade complete. Recovery point kept at $recoveryDir" -ForegroundCo
 }
 catch {
     # Any unexpected failure while the upgrade journal is open holds the service verified stopped and disabled.
-    Invoke-CoworkerRecoveryHold | Out-Null
+    if ($holdOnFailure) { Invoke-CoworkerRecoveryHold | Out-Null }
     throw
 }
 finally {

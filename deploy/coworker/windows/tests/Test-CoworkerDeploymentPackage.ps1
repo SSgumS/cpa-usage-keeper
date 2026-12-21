@@ -853,6 +853,22 @@ param([pscustomobject] $VerifiedPackage)
         Expect ($selection.ArchiveName -ceq $floorSecondZipName) "chose $($selection.ArchiveName)"
         Expect ($script:promptQuestions[0] -match '[\u0600-\u06FF]') 'Persian selection guidance not shown'
     }
+    Check 'selection: an empty answer picks the newest package' {
+        $folder = New-SelectionFolder -Name 'selection-several-default' `
+            -ZipNames @($floorZipName, $floorSecondZipName) `
+            -ChecksumRows @("$('aa' * 32)  $floorZipName", "$('cc' * 32)  $floorSecondZipName")
+        Set-PromptAnswers @('', 'YES')
+        $selection = Resolve-CoworkerPackageSelection -SearchDirectory $folder -Language 'en' -Prompt $scriptedPrompt
+        Expect ($selection.ArchiveName -ceq $floorSecondZipName) "an empty answer chose $($selection.ArchiveName)"
+    }
+    Check 'selection: an overflowing or Persian-digit number is re-asked, never a cast crash' {
+        $folder = New-SelectionFolder -Name 'selection-bad-number' `
+            -ZipNames @($floorZipName, $floorSecondZipName) `
+            -ChecksumRows @("$('aa' * 32)  $floorZipName", "$('cc' * 32)  $floorSecondZipName")
+        Set-PromptAnswers @('99999999999', [string][char]0x06F2, '1', 'YES')
+        $selection = Resolve-CoworkerPackageSelection -SearchDirectory $folder -Language 'en' -Prompt $scriptedPrompt
+        Expect ($null -ne $selection.ArchiveName) 'no package was selected after the invalid numbers'
+    }
     Check 'selection: an empty folder lists no numbered choices before asking for a path' {
         $folder = New-SelectionFolder -Name 'selection-no-zip' -ZipNames @() -ChecksumRows @()
         Set-PromptAnswers @('')
@@ -972,7 +988,7 @@ param([pscustomobject] $VerifiedPackage)
         $sorted = @(Get-CoworkerSortedReleaseCandidates -Releases $releases | ForEach-Object { $_.Tag })
         Expect (($sorted -join ',') -ceq 'v2.10.0-coworker-beta01,v2.9.0-coworker-beta05,v2.2.3-coworker-beta01') "candidates were $($sorted -join ',')"
     }
-    Check 'release picker: a number chooses from the newest-first list, and invalid answers get three tries with no default' {
+    Check 'release picker: a number chooses from the newest-first list, an empty answer picks the newest, and invalid answers get three tries' {
         $releases = @(
             (New-FakeRelease -Tag 'v2.9.0-coworker-beta05' -AssetNames (Get-PairNames 'v2.9.0-coworker-beta05'))
             (New-FakeRelease -Tag 'v2.10.0-coworker-beta01' -AssetNames (Get-PairNames 'v2.10.0-coworker-beta01'))
@@ -980,13 +996,18 @@ param([pscustomobject] $VerifiedPackage)
         Set-PromptAnswers @('1')
         $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
         Expect ($chosen -ceq 'v2.10.0-coworker-beta01') "number 1 chose $chosen"
-        Set-PromptAnswers @('', 'x', '9')
+        Set-PromptAnswers @('')
+        $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
+        Expect ($chosen -ceq 'v2.10.0-coworker-beta01') "an empty answer chose $chosen, not the newest"
+        Expect ((Get-CoworkerMessage -Language 'en' -Key 'ReleasePicker') -match 'Enter = 1') 'the English picker prompt does not name the default'
+        Expect ((Get-CoworkerMessage -Language 'fa' -Key 'ReleasePicker') -match 'Enter = 1') 'the Persian picker prompt does not name the default'
+        Set-PromptAnswers @('x', 'y', '9')
         $message = Get-Refusal { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
         Expect ($message -match 'after 3 attempts') "invalid answers gave: $message"
         Expect ($script:promptQuestions.Count -eq 3) "expected three picker prompts, got $($script:promptQuestions.Count)"
-        Set-PromptAnswers @('', '2')
+        Set-PromptAnswers @('x', '2')
         $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
-        Expect ($chosen -ceq 'v2.9.0-coworker-beta05') 'an empty answer must not select a default'
+        Expect ($chosen -ceq 'v2.9.0-coworker-beta05') 'a retry after an invalid answer did not take number 2'
     }
     Check 'release picker: a release list delivered as one nested array is flattened, as Invoke-RestMethod delivers it' {
         $releases = @(
