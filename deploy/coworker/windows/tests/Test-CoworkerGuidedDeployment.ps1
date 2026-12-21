@@ -382,6 +382,8 @@ Check 'layout: Import then Get-CoworkerDefaultLayout reflects a newly written re
         # The real ProfileList never lists a temp folder, so writing and importing the record would both be refused without this stand-in.
         $profileParent = Split-Path -Parent $configRoot
         ${function:Get-CoworkerProfileListPaths} = { @($profileParent) }.GetNewClosure()
+        # The runner's temp folder is writable by its own user, so the real app-folder ACL check would refuse every fixture; decision logic stays real.
+        ${function:Get-CoworkerAppRootAclFacts} = { param([string] $Path) @([pscustomobject]@{ Path = $Path; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
         Write-CoworkerDeploymentLocations -Locations @{
             AppRoot          = $script:CoworkerAppRoot
             IncumbentAppRoot = $incumbent
@@ -517,6 +519,8 @@ function Get-CoworkerForeignExposure {
 }
 function Get-CoworkerAvailableFreeBytes { param([string] $Path) return [long]$script:mock.FreeBytes }
 function Get-CoworkerProfileListPaths { return @($script:mock.ProfileParent) }
+# The runner's temp folder is writable by its own user, so the real app-folder ACL check would refuse every fixture; decision logic stays real.
+function Get-CoworkerAppRootAclFacts { param([string] $Path) return @([pscustomobject]@{ Path = $Path; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
 function Test-CoworkerPortListener { param([int] $Port) return [bool]$script:mock.PortInUse }
 function Read-DotenvEntries {
     param([string] $EnvFilePath, [string] $ParserPath)

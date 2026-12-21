@@ -607,6 +607,8 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         # The real ProfileList never lists a temp folder, so Windows would refuse every record written with the fixture's ConfigRoot.
         $fixtureProfileEntry = Join-Path $locationsFixtureRoot 'profile'
         ${function:Get-CoworkerProfileListPaths} = { @($fixtureProfileEntry) }.GetNewClosure()
+        # The runner's temp folder is writable by its own user, so the real app-folder ACL check would refuse every fixture; decision logic stays real.
+        ${function:Get-CoworkerAppRootAclFacts} = { param([string] $Path) @([pscustomobject]@{ Path = $Path; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
         try { & $Body }
         finally {
             $script:CoworkerAppRoot = $originalLocationsState.AppRoot
