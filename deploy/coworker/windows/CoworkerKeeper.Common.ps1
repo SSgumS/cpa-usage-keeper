@@ -619,7 +619,7 @@ function Exit-CoworkerOperationLock {
 # Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
 # WinSWSha256 lines below (release-policy.yml, release-binaries.yml): keep each as
 # a single `$script:Name = 'value'` line.
-$script:KeeperVersion = 'v2.2.3-coworker-beta03'
+$script:KeeperVersion = 'v2.2.3-coworker-beta04'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
 # Credit Manager is an independently released CPA plugin: Keeper pins no plugin
@@ -831,8 +831,10 @@ $script:WinSWDownloadUrl = "https://github.com/winsw/winsw/releases/download/$($
 # Firewall remote scope for the coworker inbound rule. 'Any' means the whole
 # LAN can reach the service (the rule is Private-profile only, so public
 # networks stay closed). Tighten to a single subnet like '192.168.1.0/24' if
-# the LAN should not see it. A single string only — an array would silently
-# break the probe/matching logic, so multi-scope is deliberately unsupported.
+# the LAN should not see it. A guided install stores a comma-separated list of
+# IPv4 hosts, CIDRs or a-b ranges here (canonical form, see
+# ConvertTo-CoworkerNetworkScope). Always a single string: the firewall cmdlets
+# receive it split into tokens by Get-CoworkerScopeTokens.
 $script:CoworkerAllowedRemoteAddress = 'Any'
 
 # Validates the declared scope once at dot-source time: everything downstream
@@ -840,7 +842,7 @@ $script:CoworkerAllowedRemoteAddress = 'Any'
 # malformed one must fail HERE — before any mutation — not inside the firewall
 # probe where it would silently read as uncovered or uncoverable.
 if ($script:CoworkerAllowedRemoteAddress -isnot [string] -or [string]::IsNullOrWhiteSpace($script:CoworkerAllowedRemoteAddress)) {
-    throw 'CoworkerAllowedRemoteAddress must be a single non-empty string — either ''Any'' or one subnet/host like ''192.168.1.0/24''. Multi-scope lists are unsupported.'
+    throw 'CoworkerAllowedRemoteAddress must be a single non-empty string — either ''Any'' or a comma-separated list of IPv4 hosts, CIDR blocks or a-b ranges like ''192.168.1.0/24,192.168.22.0/24''.'
 }
 # Grammar validation happens at the END of this file, after ConvertTo-IPv4Range
 # is defined — dot-sourcing executes top to bottom, so calling it here would
@@ -1937,6 +1939,19 @@ function ConvertTo-IPv4Range {
         $start = $ip - ($ip % $blockSize)
         return @{ Start = $start; End = $start + $blockSize - 1 }
     }
+    # Windows may report a subnet in mask form (192.168.1.0/255.255.255.0).
+    # Only contiguous masks are subnets; anything else is unparseable.
+    if ($t -match '^(\d{1,3}\.){3}\d{1,3}/(\d{1,3}\.){3}\d{1,3}$') {
+        $parts = $t -split '/'
+        $ip = & $toUint $parts[0]
+        $mask = & $toUint $parts[1]
+        if ($null -eq $ip -or $null -eq $mask) { return $null }
+        $hostBits = 4294967295 - $mask
+        if ((([uint64]$hostBits + 1) -band [uint64]$hostBits) -ne 0) { return $null }
+        $blockSize = $hostBits + 1
+        $start = $ip - ($ip % $blockSize)
+        return @{ Start = $start; End = $start + $blockSize - 1 }
+    }
     if ($t -match '^(\d{1,3}\.){3}\d{1,3}-(\d{1,3}\.){3}\d{1,3}$') {
         $ends = $t -split '-'
         $s = & $toUint $ends[0]
@@ -2072,14 +2087,24 @@ function Test-FirewallRuleCoversPort {
         # least one rule element. Anything unparseable (IPv6, LocalSubnet,
         # keywords) is not coverage — creating a redundant narrow rule is the
         # harmless failure direction.
-        $scopeRange = ConvertTo-IPv4Range -Token $RemoteScope
-        if ($null -eq $scopeRange) { return $false }
+        $scopeRanges = ConvertTo-CoworkerScopeRanges -Scope $RemoteScope
+        if ($null -eq $scopeRanges) { return $false }
+        $ruleRanges = [System.Collections.Generic.List[object]]::new()
         foreach ($token in $remoteTokens) {
-            $range = ConvertTo-IPv4Range -Token "$token"
-            if ($null -eq $range) { continue }
-            if ($scopeRange.Start -ge $range.Start -and $scopeRange.End -le $range.End) { return $true }
+            foreach ($piece in ("$token" -split ',')) {
+                $range = ConvertTo-IPv4Range -Token $piece
+                if ($null -ne $range) { $ruleRanges.Add($range) }
+            }
         }
-        return $false
+        $merged = @(Merge-CoworkerIPv4Ranges -Ranges $ruleRanges.ToArray())
+        foreach ($scopeRange in $scopeRanges) {
+            $inside = $false
+            foreach ($range in $merged) {
+                if ($scopeRange.Start -ge $range.Start -and $scopeRange.End -le $range.End) { $inside = $true; break }
+            }
+            if (-not $inside) { return $false }
+        }
+        return $true
     }
     catch {
         return $false
@@ -2146,15 +2171,19 @@ function Test-FirewallRuleOverlapsScope {
         }
         $remoteTokens = if ($addrFilter -and $addrFilter.RemoteAddress) { @($addrFilter.RemoteAddress) } else { @('Any') }
         if ($remoteTokens -contains 'Any') { return $true }
-        $scopeRange = if ($RemoteScope -eq 'Any') { @{ Start = [double]0; End = [double]4294967295 } } else { ConvertTo-IPv4Range -Token $RemoteScope }
-        if ($null -eq $scopeRange) { return $true }  # unparseable scope — uncertainty means blocked
+        $scopeRanges = ConvertTo-CoworkerScopeRanges -Scope $RemoteScope
+        if ($null -eq $scopeRanges) { return $true }  # unparseable scope — uncertainty means blocked
         foreach ($token in $remoteTokens) {
-            $range = ConvertTo-IPv4Range -Token "$token"
-            # ANY unparseable token is unresolved scope the block may cover —
-            # skipping it and judging only the parseable remainder undercounts
-            # the block.
-            if ($null -eq $range) { return $true }
-            if ($scopeRange.Start -le $range.End -and $scopeRange.End -ge $range.Start) { return $true }
+            foreach ($piece in ("$token" -split ',')) {
+                $range = ConvertTo-IPv4Range -Token $piece
+                # ANY unparseable token is unresolved scope the block may cover —
+                # skipping it and judging only the parseable remainder undercounts
+                # the block.
+                if ($null -eq $range) { return $true }
+                foreach ($scopeRange in $scopeRanges) {
+                    if ($scopeRange.Start -le $range.End -and $scopeRange.End -ge $range.Start) { return $true }
+                }
+            }
         }
         return $false
     }
@@ -2725,12 +2754,7 @@ function Test-CoworkerForeignExposure {
         [string] $ServiceName = $script:CoworkerServiceName
     )
     $hits = [System.Collections.Generic.List[object]]::new()
-    $allowedRange = if ($AllowedRemoteAddress -eq 'Any') {
-        @{ Start = [double]0; End = [double]4294967295 }
-    }
-    else {
-        ConvertTo-IPv4Range -Token $AllowedRemoteAddress
-    }
+    $allowedRanges = ConvertTo-CoworkerScopeRanges -Scope $AllowedRemoteAddress
     foreach ($rule in @($Rules)) {
         if ($null -eq $rule) { continue }
         $name = [string]$rule.Name
@@ -2805,7 +2829,7 @@ function Test-CoworkerForeignExposure {
         if ($remoteTokens.Count -eq 0 -or (@($remoteTokens) | ForEach-Object { "$_" }) -join '' -eq '') {
             $reasons.Add('remote scope is missing or unparseable')
         }
-        elseif ($null -eq $allowedRange) {
+        elseif ($null -eq $allowedRanges) {
             $reasons.Add('allowed remote scope is unparseable')
         }
         else {
@@ -2815,7 +2839,11 @@ function Test-CoworkerForeignExposure {
                     if (-not $pt) { $reasons.Add('remote scope is empty or unparseable'); break }
                     $range = ConvertTo-IPv4Range -Token $pt
                     if ($null -eq $range) { $reasons.Add("remote scope '$pt' is unparseable"); break }
-                    if ($range.Start -lt $allowedRange.Start -or $range.End -gt $allowedRange.End) {
+                    $withinAllowed = $false
+                    foreach ($allowedRange in $allowedRanges) {
+                        if ($range.Start -ge $allowedRange.Start -and $range.End -le $allowedRange.End) { $withinAllowed = $true; break }
+                    }
+                    if (-not $withinAllowed) {
                         $reasons.Add("remote scope '$pt' is wider than $AllowedRemoteAddress")
                         break
                     }
@@ -3088,7 +3116,6 @@ $script:CoworkerProtectedStateRoot = 'C:\ProgramData\CPAUsageKeeperCoworker'
 $script:CoworkerNetworkScopePath = "$($script:CoworkerProtectedStateRoot)\network-scope.json"
 $script:CoworkerOwnershipReceiptPath = "$($script:CoworkerProtectedStateRoot)\install-receipt.json"
 $script:CoworkerDeploymentLocationsPath = "$($script:CoworkerProtectedStateRoot)\deployment-locations.json"
-$script:CoworkerMaxApprovedScopeAddresses = 256
 $script:CoworkerOwnerName = 'Manage-CoworkerKeeper'
 # Keys the derive step overrides and the coworker-only keys it adds. The
 # install script builds its hashtables from these names; a static contract test
@@ -3113,71 +3140,149 @@ function ConvertTo-CoworkerIPv4Text {
     return '{0}.{1}.{2}.{3}' -f (($n -shr 24) -band 255), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255)
 }
 
-# Accepts exactly one IPv4 host, one CIDR block, or one explicit a-b range.
-# Canonical text keeps the operator's form so the firewall rule's reported
-# RemoteAddress compares equal to it. Refuses Any and anything wider than the
-# approved address budget.
-function ConvertTo-CoworkerNetworkScope {
-    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Text)
-    $trimmed = $Text.Trim()
-    if ($trimmed -eq '' -or $trimmed -ieq 'Any' -or $trimmed -eq '*') {
-        throw "Scope '$trimmed' is refused: give one IPv4 host, one CIDR block, or one a-b range."
+# Approved scope grammar: a comma-separated list of IPv4 hosts, CIDR blocks and
+# a-b ranges, plus the keyword 'private' for all RFC1918 space. Every entry must
+# lie entirely inside RFC1918; public space, Any and empty input are refused.
+# Entries are merged into a sorted set, so the canonical text depends only on
+# the address set, never on how the operator spelled it.
+$script:CoworkerPrivateScopeKeyword = 'private'
+$script:CoworkerPrivateIPv4Blocks = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+$script:CoworkerLegacyScopeMaxAddresses = 256
+
+function Merge-CoworkerIPv4Ranges {
+    param([AllowEmptyCollection()] [object[]] $Ranges = @())
+    $sorted = @($Ranges | Sort-Object -Property @{ Expression = { [double]$_.Start } }, @{ Expression = { [double]$_.End } })
+    $merged = [System.Collections.Generic.List[object]]::new()
+    foreach ($range in $sorted) {
+        if ($merged.Count -gt 0 -and [double]$range.Start -le ([double]$merged[$merged.Count - 1].End + 1)) {
+            if ([double]$range.End -gt [double]$merged[$merged.Count - 1].End) {
+                $merged[$merged.Count - 1] = @{ Start = [double]$merged[$merged.Count - 1].Start; End = [double]$range.End }
+            }
+        }
+        else {
+            $merged.Add(@{ Start = [double]$range.Start; End = [double]$range.End })
+        }
     }
-    $range = ConvertTo-IPv4Range -Token $trimmed
-    if ($null -eq $range) {
-        throw "Scope '$trimmed' is not one IPv4 host, CIDR block, or a-b range."
+    return $merged.ToArray()
+}
+
+# Bare address for one host, base/prefix for an aligned power-of-two block,
+# otherwise a-b.
+function ConvertTo-CoworkerRangeText {
+    param([Parameter(Mandatory)] [double] $Start, [Parameter(Mandatory)] [double] $End)
+    $size = $End - $Start + 1
+    if ($size -eq 1) { return ConvertTo-CoworkerIPv4Text $Start }
+    # Exact doubling, not Log: floating-point Log is not exact for every power of two.
+    $prefixBits = 32
+    $block = [double]1
+    while ($block -lt $size) { $block *= 2; $prefixBits-- }
+    if ($block -eq $size -and ($Start % $size) -eq 0) {
+        return "$(ConvertTo-CoworkerIPv4Text $Start)/$prefixBits"
     }
-    $count = [double]($range.End - $range.Start + 1)
-    if ($count -gt $script:CoworkerMaxApprovedScopeAddresses) {
-        throw "Scope '$trimmed' covers $count addresses; the approved limit is $($script:CoworkerMaxApprovedScopeAddresses)."
+    return "$(ConvertTo-CoworkerIPv4Text $Start)-$(ConvertTo-CoworkerIPv4Text $End)"
+}
+
+function Test-CoworkerRangeIsPrivate {
+    param([Parameter(Mandatory)] [double] $Start, [Parameter(Mandatory)] [double] $End)
+    foreach ($block in $script:CoworkerPrivateIPv4Blocks) {
+        $blockRange = ConvertTo-IPv4Range -Token $block
+        if ($Start -ge $blockRange.Start -and $End -le $blockRange.End) { return $true }
     }
-    $canonical = if ($trimmed -match '/') {
-        $prefixBits = 32
-        $blockAddresses = [double]1
-        while ($blockAddresses -lt $count) { $blockAddresses *= 2; $prefixBits-- }
-        "$(ConvertTo-CoworkerIPv4Text $range.Start)/$prefixBits"
-    }
-    elseif ($trimmed -match '-') {
-        "$(ConvertTo-CoworkerIPv4Text $range.Start)-$(ConvertTo-CoworkerIPv4Text $range.End)"
-    }
-    else {
-        ConvertTo-CoworkerIPv4Text $range.Start
-    }
+    return $false
+}
+
+function New-CoworkerNetworkScopeObject {
+    param([Parameter(Mandatory)] [object[]] $Ranges)
+    $merged = @(Merge-CoworkerIPv4Ranges -Ranges $Ranges)
+    $texts = @($merged | ForEach-Object { ConvertTo-CoworkerRangeText -Start $_.Start -End $_.End })
+    $count = [double]0
+    foreach ($range in $merged) { $count += ($range.End - $range.Start + 1) }
     return [pscustomobject]@{
-        Canonical = $canonical
-        First     = ConvertTo-CoworkerIPv4Text $range.Start
-        Last      = ConvertTo-CoworkerIPv4Text $range.End
-        Count     = [int]$count
-        Start     = [double]$range.Start
-        End       = [double]$range.End
+        Canonical  = ($texts -join ',')
+        Tokens     = [string[]]$texts
+        Ranges     = $merged
+        RangeCount = $merged.Count
+        Count      = [long]$count
+        First      = ConvertTo-CoworkerIPv4Text $merged[0].Start
+        Last       = ConvertTo-CoworkerIPv4Text $merged[$merged.Count - 1].End
+        Start      = [double]$merged[0].Start
+        End        = [double]$merged[$merged.Count - 1].End
     }
 }
 
-# Adapters: objects with IPAddress, PrefixLength and Category ('Private' or other).
-# The scope passes only when BOTH ends fall inside one connected subnet whose
-# network profile is Private.
-function Test-CoworkerScopeInConnectedPrivateSubnet {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Scope,
-        [AllowEmptyCollection()] [object[]] $Adapters = @()
-    )
-    foreach ($adapter in @($Adapters)) {
-        if ("$($adapter.Category)" -cne 'Private') { continue }
-        $address = ConvertTo-IPv4Range -Token ([string]$adapter.IPAddress)
-        $prefix = [int]$adapter.PrefixLength
-        if ($null -eq $address -or $prefix -lt 0 -or $prefix -gt 32) { continue }
-        $blockSize = [math]::Pow(2, 32 - $prefix)
-        $subnetStart = $address.Start - ($address.Start % $blockSize)
-        $subnetEnd = $subnetStart + $blockSize - 1
-        if ($Scope.Start -ge $subnetStart -and $Scope.End -le $subnetEnd) {
-            return [pscustomobject]@{ Ok = $true; Subnet = "$(ConvertTo-CoworkerIPv4Text $subnetStart)/$prefix"; Reason = '' }
+# Parses one list entry without the private-space floor. Used by the strict
+# parser (which adds the floor) and by legacy-file reads.
+function ConvertTo-CoworkerScopeEntry {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Text)
+    $trimmed = $Text.Trim()
+    if ($trimmed -eq '' -or $trimmed -ieq 'Any' -or $trimmed -eq '*') {
+        throw "Scope '$trimmed' is refused: give IPv4 hosts, CIDR blocks or a-b ranges inside private space, or 'private'."
+    }
+    $range = ConvertTo-IPv4Range -Token $trimmed
+    if ($null -eq $range) {
+        throw "Scope '$trimmed' is not an IPv4 host, CIDR block, or a-b range."
+    }
+    return @{ Start = [double]$range.Start; End = [double]$range.End }
+}
+
+function ConvertTo-CoworkerNetworkScope {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Text)
+    $entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($piece in ($Text -split ',')) {
+        $trimmed = $piece.Trim()
+        if ($trimmed -ieq $script:CoworkerPrivateScopeKeyword) {
+            foreach ($block in $script:CoworkerPrivateIPv4Blocks) { $entries.Add((ConvertTo-CoworkerScopeEntry -Text $block)) }
+            continue
         }
+        $entry = ConvertTo-CoworkerScopeEntry -Text $trimmed
+        if (-not (Test-CoworkerRangeIsPrivate -Start $entry.Start -End $entry.End)) {
+            throw "Scope entry '$trimmed' is refused: only addresses inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16 are allowed."
+        }
+        $entries.Add($entry)
     }
-    return [pscustomobject]@{
-        Ok     = $false
-        Subnet = ''
-        Reason = "Scope $($Scope.Canonical) is not inside one directly connected Private-profile subnet on this host."
+    return New-CoworkerNetworkScopeObject -Ranges $entries.ToArray()
+}
+
+# Evaluator view of a scope string: 'Any' is the whole IPv4 space; a list is its
+# merged ranges. No private floor, so foreign rules and legacy state evaluate
+# exactly. Returns $null when any piece is unparseable.
+function ConvertTo-CoworkerScopeRanges {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Scope)
+    if ($Scope.Trim() -eq 'Any') { return , @(@{ Start = [double]0; End = [double]4294967295 }) }
+    $ranges = [System.Collections.Generic.List[object]]::new()
+    foreach ($piece in ($Scope -split ',')) {
+        if (-not $piece.Trim()) { return $null }
+        $range = ConvertTo-IPv4Range -Token $piece
+        if ($null -eq $range) { return $null }
+        $ranges.Add($range)
     }
+    return , @(Merge-CoworkerIPv4Ranges -Ranges $ranges.ToArray())
+}
+
+# Firewall cmdlets take one address per array element.
+function Get-CoworkerScopeTokens {
+    param([Parameter(Mandatory)] [string] $Scope)
+    if ($Scope.Trim() -eq 'Any') { return [string[]]@('Any') }
+    return [string[]]@($Scope -split ',' | ForEach-Object { $_.Trim() })
+}
+
+# Compares the live rule's remote tokens to the approved scope as address sets:
+# Windows may reorder tokens, report subnets in mask form, or merge ranges.
+function Test-CoworkerRemoteAddressSetEqual {
+    param(
+        [AllowEmptyCollection()] [object[]] $Actual = @(),
+        [Parameter(Mandatory)] [string] $Expected
+    )
+    $liveTokens = @($Actual | Where-Object { $null -ne $_ } | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($liveTokens.Count -eq 0) { return $false }
+    if ($Expected.Trim() -eq 'Any') { return ($liveTokens.Count -eq 1 -and $liveTokens[0] -ceq 'Any') }
+    if ($liveTokens -contains 'Any') { return $false }
+    $expectedRanges = ConvertTo-CoworkerScopeRanges -Scope $Expected
+    $liveRanges = ConvertTo-CoworkerScopeRanges -Scope ($liveTokens -join ',')
+    if ($null -eq $expectedRanges -or $null -eq $liveRanges) { return $false }
+    $expectedText = (@($expectedRanges | ForEach-Object { ConvertTo-CoworkerRangeText -Start $_.Start -End $_.End })) -join ','
+    $liveText = (@($liveRanges | ForEach-Object { ConvertTo-CoworkerRangeText -Start $_.Start -End $_.End })) -join ','
+    return ($expectedText -ceq $liveText)
 }
 
 function Get-CoworkerConnectedIPv4Adapters {
@@ -3210,11 +3315,27 @@ function Read-CoworkerProtectedNetworkScope {
     catch {
         throw "Protected network scope $Path is not valid JSON. Refusing to guess the approved exposure."
     }
-    if ($document.Schema -ne 1 -or $document.Scope -isnot [string]) {
+    if (($document.Schema -isnot [int] -and $document.Schema -isnot [long]) -or $document.Schema -notin @(1, 2) -or $document.Scope -isnot [string]) {
         throw "Protected network scope $Path has an unsupported shape. Refusing to guess the approved exposure."
     }
-    $parsed = ConvertTo-CoworkerNetworkScope -Text $document.Scope
-    if ($parsed.Canonical -cne $document.Scope) {
+    if ($document.Schema -eq 1) {
+        # Schema 1 is one entry of at most 256 addresses and may predate the
+        # private-space floor; it is read as written so every script still loads.
+        if ($document.Scope.Contains(',')) {
+            throw "Protected network scope $Path has an unsupported shape. Refusing to guess the approved exposure."
+        }
+        $entry = ConvertTo-CoworkerScopeEntry -Text $document.Scope
+        if (($entry.End - $entry.Start + 1) -gt $script:CoworkerLegacyScopeMaxAddresses) {
+            throw "Protected network scope $Path has an unsupported shape. Refusing to guess the approved exposure."
+        }
+        $parsed = New-CoworkerNetworkScopeObject -Ranges @($entry)
+    }
+    else {
+        $parsed = ConvertTo-CoworkerNetworkScope -Text $document.Scope
+    }
+    # Schema 1 files written by older releases keep an aligned a-b range as a-b.
+    $legacyText = if ($document.Schema -eq 1 -and $document.Scope.Contains('-')) { "$($parsed.First)-$($parsed.Last)" } else { $parsed.Canonical }
+    if ($parsed.Canonical -cne $document.Scope -and $legacyText -cne $document.Scope) {
         throw "Protected network scope $Path is not in canonical form. Re-approve the scope."
     }
     return $parsed
@@ -3225,9 +3346,18 @@ function Save-CoworkerProtectedNetworkScope {
         [Parameter(Mandatory)] [pscustomobject] $Scope,
         [string] $Path = $script:CoworkerNetworkScopePath
     )
-    $parsed = ConvertTo-CoworkerNetworkScope -Text $Scope.Canonical
+    $ranges = ConvertTo-CoworkerScopeRanges -Scope $Scope.Canonical
+    if ($null -eq $ranges -or $Scope.Canonical.Trim() -eq 'Any') {
+        throw "Scope '$($Scope.Canonical)' cannot be saved as an approved network scope."
+    }
+    $parsed = New-CoworkerNetworkScopeObject -Ranges $ranges
+    if ($parsed.Canonical -cne $Scope.Canonical) {
+        throw "Scope '$($Scope.Canonical)' is not in canonical form."
+    }
+    # Single small scopes keep schema 1 so an older release can still read them.
+    $schema = if ($parsed.RangeCount -eq 1 -and $parsed.Count -le $script:CoworkerLegacyScopeMaxAddresses) { 1 } else { 2 }
     New-CoworkerProtectedDirectory -Path (Split-Path -Path $Path -Parent) | Out-Null
-    $json = [ordered]@{ Schema = 1; Scope = $parsed.Canonical } | ConvertTo-Json -Compress
+    $json = [ordered]@{ Schema = $schema; Scope = $parsed.Canonical } | ConvertTo-Json -Compress
     Write-CoworkerProtectedText -Path $Path -Text $json
 }
 
@@ -3628,9 +3758,9 @@ function Assert-CoworkerLocationsResolved {
 # Called once at dot-source end — the grammar check needs ConvertTo-IPv4Range,
 # which is defined above, so it cannot run earlier in this file.
 if ($script:CoworkerAllowedRemoteAddress -ne 'Any') {
-    $scopeProbe = ConvertTo-IPv4Range -Token $script:CoworkerAllowedRemoteAddress
+    $scopeProbe = ConvertTo-CoworkerScopeRanges -Scope $script:CoworkerAllowedRemoteAddress
     if ($null -eq $scopeProbe) {
-        throw "CoworkerAllowedRemoteAddress '$($script:CoworkerAllowedRemoteAddress)' is not a parseable IPv4 address, range, or CIDR — only 'Any' or a valid IPv4 spelling is supported."
+        throw "CoworkerAllowedRemoteAddress '$($script:CoworkerAllowedRemoteAddress)' is not a parseable IPv4 address, range, or CIDR list — only 'Any' or comma-separated valid IPv4 spellings are supported."
     }
 }
 

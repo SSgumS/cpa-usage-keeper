@@ -193,11 +193,27 @@ recovery set and current installs remain upgradeable.
     `<user profile>\.cpa-usage-keeper-coworker`, with the profile read from the
     environment (empty profile means no default).
   - **Asking.** The guided install resolves all four right after the state check,
-    before the first approval and before any write. A valid candidate is accepted
-    without a question. An invalid one is shown with its reason and asked up to 3
+    before the first approval and before any write. A valid candidate is taken
+    without a question at this step. An invalid one is shown with its reason and asked up to 3
     times; giving up prints every path checked and the fix, then cancels
     (exit 0, nothing written). An empty incumbent `WORK_DIR` is refused early.
-    The resolved values are re-validated at review and again under the lock; any
+  - **Confirming.** All four are then listed numbered with their source (default,
+    saved record or entered), so no folder is used unseen. The operator types
+    `yes` to accept, a number to change that folder, or `c` to cancel; 3 other
+    answers in a row cancel. A change is checked by its own rules and then
+    against the other three folders (the same check review runs), is asked up
+    to 3 times, and giving up cancels (exit 0, nothing written). Typing `c` at
+    a folder's path prompt cancels the whole install, not just that change. A new
+    incumbent folder re-derives, from itself, the app folder and the Main DB that
+    are still marked default; a saved or entered app folder, and the data folder, must still
+    fit the new incumbent folder and its `WORK_DIR` or the incumbent is asked
+    again, and a saved or entered Main DB is kept only if it still passes every
+    Main DB rule for the new incumbent (inside its `WORK_DIR`, outside the
+    coworker folders, not in a protected folder), otherwise the new default replaces it. A new
+    default that does not fit is shown with its reason and asked for. The list is printed again
+    after each change, and the install state is recomputed from the accepted
+    app and data folders before the preview.
+    The accepted values are re-validated at review and again under the lock; any
     change in between refuses with exit 1 before a write.
   - **Rules.** Paths must be fully qualified; UNC, `\\?\` or `\\.\` device
     prefixes and 8.3 short-name segments are refused, as is any reparse point on
@@ -240,14 +256,24 @@ recovery set and current installs remain upgradeable.
   - **No record.** `ConfigRoot` defaults to the current user's profile. An install
     made from another Windows account than the current one is not found, and
     uninstall refuses on its receipt check (fail closed).
-- **Network scope.** The guided install asks for one IPv4 host, a CIDR up to
-  `/24`, or an `a-b` range of at most 256 addresses, and requires the whole
-  range inside one connected subnet on a Private profile. `Any` and larger
-  scopes are refused. The approved scope is saved as protected, nonsecret
-  configuration in `network-scope.json` under the protected state root, and
-  every consumer (registration, probes, gates, upgrade, rollback) reads that
-  record. Adoption of an existing owned rule is a separate menu action that
-  records the scope without touching the firewall.
+- **Network scope.** The guided install asks for a comma-separated list of
+  IPv4 hosts, CIDR blocks and `a-b` ranges, or the keyword `private` for all
+  RFC1918 space (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). There is no
+  size cap and no connected-subnet requirement, but every entry must lie
+  entirely inside RFC1918; public space, link-local, loopback, `100.64.0.0/10`,
+  `Any`, `*` and empty input are refused. Entries are merged into a sorted
+  set, so the canonical text depends only on the address set. The firewall
+  rule receives one remote-address token per range, and a live rule is compared
+  by address set, not by string, so order, mask form (`/255.255.255.0`) and
+  merged ranges do not cause drift. The approved scope is saved as protected,
+  nonsecret configuration in `network-scope.json` under the protected state
+  root: a single scope of at most 256 addresses is written as schema 1 (still
+  readable by older releases), anything wider or multi-range as schema 2, which
+  an older release refuses to load (re-approve a single small scope before
+  rolling back to one). Schema 1 files keep loading as written, even if they
+  predate the private-space rule. Every consumer (registration, probes, gates,
+  upgrade, rollback) reads that record. Adoption of an existing owned rule is a
+  separate menu action that records the scope without touching the firewall.
 - **Direct scripts.** The scripts under `windows/` keep their parameter
   interfaces and exit codes. They do not show the guided review and do not ask
   for a network scope. Without a recorded approved scope, the direct install
@@ -519,7 +545,8 @@ settle after recovery.
 - **Firewall exposure stop.** A shared exposure probe lists enabled inbound
   Allow rules not owned by the installer that match TCP 8319 and either
   include a non-Private profile or a remote scope outside
-  `CoworkerAllowedRemoteAddress`; an unparseable scope counts as exposure.
+  `CoworkerAllowedRemoteAddress` (judged against the merged allowed ranges); an
+  unparseable scope counts as exposure.
   Installer preflight and the deployment gate stop on any hit and never
   modify the foreign rule. The installer-owned rule is Private only.
 - **Upgrade and rollback journals.** Upgrade and Rollback write a durable
@@ -664,7 +691,7 @@ Run on the target host after install, once:
 15. Uninstall after an admin edits the inherited incumbent-directory ACE: the ledger entry must not be removed when the live ACE no longer matches; the difference must be reported and the ledger kept.
 16. Login with a never-online-validated key while credit-manager is unreachable: it must be rejected; a key validated online before the outage must still log in; revocation after recovery must remove its verifier and sessions at the first healthy refresh.
 17. Cancel at each guided prompt (`c`, or a wrong typed word such as `Yes` for `yes`): the controller must report no deployment change, and the status afterwards must match the status before.
-18. Enter `Any`, a range above 256 addresses, or an address outside a connected Private subnet at the scope prompt: each must be refused, and the foreign-exposure check must run before any change.
+18. Enter `Any`, `*`, an empty answer, a public address, or a `169.254.x`, `127.x` or `100.64.x` entry at the scope prompt: each must be refused, while a comma-separated list of private ranges such as `192.168.2.0/24,192.168.22.0/24` and the keyword `private` must be accepted (the rule then shows one remote-address entry per range), and the foreign-exposure check must run before any change.
 19. Run the launcher with a ZIP whose checksum row is missing or duplicated, and with a `checksums.txt` beside the ZIP that is not typed `YES`: both must stop before extraction.
 20. Interrupt a plugin `UPDATE` after Coworker is held, or cancel at its start step: `plugin-hold-intent.json` must remain in the app root, the service must stay stopped with start type `Disabled`, and a guided install, removal, upgrade or rollback must be refused. Then run plugin `RECOVER HOLD`: typed `HOLD` completes the stop and disable when the record is still `holding`; with CPA started by hand and a passing pricing check, typed `RESUME` must start Coworker only at that point, and the record must be removed only after the verified run. Interrupt a `CREATE` before its declaration: the declaration must be written only after pricing passes and typed `DECLARE`.
 21. Online, current beta: on a clean host with network access, run the launcher, choose `1`, and pick the current release (`v2.2.3-coworker-beta01` or the newer tag in the picker). Confirm the two downloads come from `https://github.com/SSgumS/cpa-usage-keeper/releases/download/<tag>/`, that the saved pair appears under `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and that the staging folder is gone after exit.
@@ -683,3 +710,4 @@ Run on the target host after install, once:
 34. `Directory.Delete(path, recursive)` on a junction must remove the junction and leave its target intact (the saved-folder removal and test cleanup depend on it).
 35. Run the path checks with 8.3 short-name temp fixtures (for example a `C:\Users\RUNNER~1\...` temp path): short-name segments are refused in entered locations, and canonical comparisons still match the long form.
 36. Non-elevated read of the record: from a standard-user session, try to read `C:\ProgramData\CPAUsageKeeperCoworker\deployment-locations.json`. Record the outcome (the folder must be Administrators and SYSTEM only, so the read is expected to be denied), and confirm no script silently falls back to defaults when the record cannot be read.
+37. On a clean host where every default is valid, the guided install lists the four folders numbered with their source and asks `yes`, a number, or `c` before the preview. Change the app folder by number: the list is printed again with the new path marked entered, and after the install `deployment-locations.json` holds that path.

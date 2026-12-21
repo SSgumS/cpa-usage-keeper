@@ -207,20 +207,87 @@ Check 'scope grammar: host, CIDR canonical, a-b range accepted within budget' {
     Expect ($range.Canonical -ceq '192.168.10.10-192.168.10.40' -and $range.Count -eq 31) 'range'
 }
 
-Check 'scope grammar: Any, wildcard, empty, oversized, malformed refused' {
-    foreach ($bad in @('Any', 'any', '*', '', '0.0.0.0/0', '192.168.0.0/23', '10.0.0.1-10.0.2.0', '192.168.10.300', 'example.com')) {
+Check 'scope grammar: Any, wildcard, empty, public, malformed and out-of-private-range entries refused' {
+    foreach ($bad in @('Any', 'any', '*', '', '0.0.0.0/0', '8.8.8.8', '169.254.1.1', '127.0.0.1', '100.64.0.1', '172.32.0.1',
+            '192.168.10.300', '10.0.0.0/255.0.255.0', 'example.com', 'LocalSubnet', '192.168.1.0/24,8.8.8.8', '192.168.1.0/24,',
+            'a,,b', '192.168.0.0/15', '172.15.255.255-172.16.0.5', '10.255.255.255-11.0.0.0')) {
         Expect-Throw { ConvertTo-CoworkerNetworkScope -Text $bad } '' | Out-Null
     }
 }
 
-Check 'subnet check: inside connected Private subnet passes; Public, outside or straddling fails' {
-    $adapters = @([pscustomobject]@{ IPAddress = '192.168.10.5'; PrefixLength = 24; Category = 'Private' })
-    Expect (Test-CoworkerScopeInConnectedPrivateSubnet -Scope (ConvertTo-CoworkerNetworkScope -Text '192.168.10.20') -Adapters $adapters).Ok 'inside subnet refused'
-    Expect (-not (Test-CoworkerScopeInConnectedPrivateSubnet -Scope (ConvertTo-CoworkerNetworkScope -Text '192.168.11.20') -Adapters $adapters).Ok) 'outside subnet accepted'
-    $publicAdapter = @([pscustomobject]@{ IPAddress = '192.168.10.5'; PrefixLength = 24; Category = 'Public' })
-    Expect (-not (Test-CoworkerScopeInConnectedPrivateSubnet -Scope (ConvertTo-CoworkerNetworkScope -Text '192.168.10.20') -Adapters $publicAdapter).Ok) 'public profile accepted'
-    $straddle = ConvertTo-CoworkerNetworkScope -Text '192.168.10.250-192.168.11.5'
-    Expect (-not (Test-CoworkerScopeInConnectedPrivateSubnet -Scope $straddle -Adapters $adapters).Ok) 'straddling range accepted'
+Check 'scope grammar: comma lists, private keyword, merging and mask form' {
+    $two = ConvertTo-CoworkerNetworkScope -Text '192.168.2.0/24,192.168.22.0/24'
+    Expect ($two.Canonical -ceq '192.168.2.0/24,192.168.22.0/24' -and $two.RangeCount -eq 2 -and $two.Count -eq 512) 'two subnets'
+    $all = '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'
+    foreach ($text in @('private', ' PRIVATE ', 'private,192.168.5.0/24')) {
+        $p = ConvertTo-CoworkerNetworkScope -Text $text
+        Expect ($p.Canonical -ceq $all -and $p.Count -eq 17891328) "private keyword: $text"
+    }
+    $mixed = ConvertTo-CoworkerNetworkScope -Text ' 192.168.1.5, 10.1.0.0/16 ,172.16.0.1-172.16.0.9'
+    Expect ($mixed.Canonical -ceq '10.1.0.0/16,172.16.0.1-172.16.0.9,192.168.1.5') "mixed: $($mixed.Canonical)"
+    Expect ((ConvertTo-CoworkerNetworkScope -Text '192.168.1.0/24,192.168.1.10').Canonical -ceq '192.168.1.0/24') 'contained entry'
+    Expect ((ConvertTo-CoworkerNetworkScope -Text '192.168.0.0/24,192.168.1.0/24').Canonical -ceq '192.168.0.0/23') 'adjacent blocks'
+    Expect ((ConvertTo-CoworkerNetworkScope -Text '192.168.1.0/24,192.168.2.0/24').Canonical -ceq '192.168.1.0-192.168.2.255') 'adjacent unaligned'
+    Expect ((ConvertTo-CoworkerNetworkScope -Text '192.168.1.0/255.255.255.0').Canonical -ceq '192.168.1.0/24') 'mask form'
+    foreach ($size in 1..24) {
+        $text = ConvertTo-CoworkerRangeText -Start 167772160 -End (167772160 + [math]::Pow(2, $size) - 1)
+        Expect ($text -ceq "10.0.0.0/$(32 - $size)") "aligned block 2^$size written as $text"
+    }
+    Expect ((ConvertTo-CoworkerScopeRanges -Scope '192.168.1.0/24,') -eq $null) 'trailing comma should be unparseable'
+}
+
+Check 'remote address set comparison absorbs order, mask form and merged ranges' {
+    $expected = '192.168.2.0/24,192.168.22.0/24'
+    Expect (Test-CoworkerRemoteAddressSetEqual -Actual @('192.168.22.0/24', '192.168.2.0/24') -Expected $expected) 'reordered'
+    Expect (Test-CoworkerRemoteAddressSetEqual -Actual @('192.168.2.0/255.255.255.0', '192.168.22.0/255.255.255.0') -Expected $expected) 'mask form'
+    Expect (Test-CoworkerRemoteAddressSetEqual -Actual @('192.168.0.0/24', '192.168.1.0/24') -Expected '192.168.0.0/23') 'merged'
+    Expect (Test-CoworkerRemoteAddressSetEqual -Actual @('Any') -Expected 'Any') 'Any'
+    Expect (-not (Test-CoworkerRemoteAddressSetEqual -Actual @('192.168.2.0/24') -Expected $expected)) 'missing token equal'
+    Expect (-not (Test-CoworkerRemoteAddressSetEqual -Actual @('192.168.2.0/24', '192.168.22.0/24', '10.0.0.1') -Expected $expected)) 'extra token equal'
+    Expect (-not (Test-CoworkerRemoteAddressSetEqual -Actual @('Any') -Expected $expected)) 'Any vs list'
+    Expect (-not (Test-CoworkerRemoteAddressSetEqual -Actual @('192.168.2.0/24') -Expected 'Any')) 'list vs Any'
+    Expect (-not (Test-CoworkerRemoteAddressSetEqual -Actual @('LocalSubnet') -Expected $expected)) 'keyword'
+    Expect (-not (Test-CoworkerRemoteAddressSetEqual -Actual @() -Expected $expected)) 'empty'
+    $tokens = @(Get-CoworkerScopeTokens -Scope $expected)
+    Expect ($tokens.Count -eq 2 -and $tokens[0] -ceq '192.168.2.0/24' -and @(Get-CoworkerScopeTokens -Scope 'Any')[0] -ceq 'Any') 'tokens'
+}
+
+Check 'foreign exposure evaluates against the allowed range set' {
+    $allowed = '192.168.2.0/24,192.168.22.0/24'
+    $rule = { param($remote) [pscustomobject]@{ Name = 'foreign'; Direction = 'Inbound'; Action = 'Allow'; Enabled = $true; Protocol = 'TCP'; LocalPort = '8080'; Profile = 'Private'; RemoteAddress = $remote } }
+    foreach ($case in @(
+            @{ Remote = @('192.168.22.0/28'); Exposed = $false },
+            @{ Remote = @('192.168.2.0/255.255.255.0'); Exposed = $false },
+            @{ Remote = @('192.168.0.0/16'); Exposed = $true },
+            @{ Remote = @('192.168.2.0-192.168.22.255'); Exposed = $true },
+            @{ Remote = @('LocalSubnet'); Exposed = $true })) {
+        $result = Test-CoworkerForeignExposure -Rules @(& $rule $case.Remote) -Port 8080 -AllowedRemoteAddress $allowed -KeeperProgramPath 'C:\keeper\cpa-usage-keeper.exe'
+        Expect ($result.Exposed -eq $case.Exposed) "remote $($case.Remote): exposed=$($result.Exposed)"
+    }
+}
+
+Check 'protected scope file: multi-range and legacy schemas' {
+    $dir = Join-Path $tempRoot 'protected-scope-multi'
+    $path = Join-Path $dir 'network-scope.json'
+    Save-CoworkerProtectedNetworkScope -Scope (ConvertTo-CoworkerNetworkScope -Text '192.168.2.0/24,192.168.22.0/24') -Path $path
+    Expect ((Get-Content -LiteralPath $path -Raw) -match '"Schema":2') 'multi-range should use schema 2'
+    Expect ((Read-CoworkerProtectedNetworkScope -Path $path).Canonical -ceq '192.168.2.0/24,192.168.22.0/24') 'multi round trip'
+    Save-CoworkerProtectedNetworkScope -Scope (ConvertTo-CoworkerNetworkScope -Text '192.168.10.0/24') -Path $path
+    Expect ((Get-Content -LiteralPath $path -Raw) -match '"Schema":1') 'small single scope should keep schema 1'
+    Save-CoworkerProtectedNetworkScope -Scope (ConvertTo-CoworkerNetworkScope -Text 'private') -Path $path
+    Expect ((Get-Content -LiteralPath $path -Raw) -match '"Schema":2') 'private should use schema 2'
+    [IO.File]::WriteAllText($path, '{"Schema":1,"Scope":"100.64.0.5"}')
+    Expect ((Read-CoworkerProtectedNetworkScope -Path $path).Canonical -ceq '100.64.0.5') 'legacy non-private schema 1 must still load'
+    [IO.File]::WriteAllText($path, '{"Schema":1,"Scope":"192.168.1.0/24,192.168.2.0/24"}')
+    Expect-Throw { Read-CoworkerProtectedNetworkScope -Path $path } 'unsupported shape'
+    [IO.File]::WriteAllText($path, '{"Schema":2,"Scope":"8.8.8.8"}')
+    Expect-Throw { Read-CoworkerProtectedNetworkScope -Path $path } 'refused'
+    [IO.File]::WriteAllText($path, '{"Schema":2,"Scope":"192.168.22.0/24,192.168.2.0/24"}')
+    Expect-Throw { Read-CoworkerProtectedNetworkScope -Path $path } 'canonical'
+    [IO.File]::WriteAllText($path, '{"Schema":"2","Scope":"192.168.2.0/24"}')
+    Expect-Throw { Read-CoworkerProtectedNetworkScope -Path $path } 'unsupported shape'
+    [IO.File]::WriteAllText($path, '{"Schema":3,"Scope":"192.168.2.0/24"}')
+    Expect-Throw { Read-CoworkerProtectedNetworkScope -Path $path } 'unsupported shape'
 }
 
 Check 'protected scope file: save, read back canonical; malformed, non-canonical, Any refused' {
@@ -646,6 +713,8 @@ function Set-InstalledFixture {
 
 # Review answers in order. Overrides are keyed by the 15-slot numbering below (index 14 is the final
 # typed confirmation). Slot 1 is dropped before returning, because a valid Main database default is not asked.
+# The folder confirmation answer is prepended outside the numbering, so returned index N is slot N
+# for N >= 2 and the returned array has 15 entries: accept, continue, then slots 2..14.
 function New-ReviewSteps {
     param($Fixture, [hashtable] $Overrides = @{})
     $backup = New-SqliteFixture -Path (Join-Path $Fixture.Root 'backup/app-backup.db') -Tail 'backup'
@@ -672,6 +741,7 @@ function New-ReviewSteps {
     foreach ($index in $Overrides.Keys) { $steps[[int]$index] = $Overrides[$index] }
     $answers = [System.Collections.Generic.List[object]]::new($steps)
     $answers.RemoveAt(1)
+    $answers.Insert(0, $script:locationsAccept)
     return , $answers.ToArray()
 }
 
@@ -698,6 +768,9 @@ function Set-SessionAnswers {
 
 # With no registered extensions, install is menu index 1.
 $script:menuInstall = '1'
+
+# Answer to the folder confirmation that keeps the listed folders.
+$script:locationsAccept = 'yes'
 
 # ---------------------------------------------------------------------------
 # Location validators: a refusal names the rule it broke; an acceptance returns the canonical path.
@@ -902,14 +975,15 @@ Check 'reason text: every location reason and label key has English and Persian 
         'loc.reason.configOverlapsProtected',
         'loc.reason.appRootName', 'loc.reason.appRootInProfile', 'loc.reason.appRootAcl', 'loc.reason.appOverlapsIncumbent',
         'loc.reason.appOverlapsProtected', 'loc.reason.appNotFolder', 'loc.labelAppRoot', 'loc.appRootPrompt', 'loc.fixAppRoot', 'loc.heading',
-        'loc.reasonLabel.incumbent', 'loc.reasonLabel.workDir', 'loc.reasonLabel.mainDb', 'loc.reasonLabel.configRoot'
+        'loc.reasonLabel.incumbent', 'loc.reasonLabel.workDir', 'loc.reasonLabel.mainDb', 'loc.reasonLabel.configRoot',
+        'loc.confirmNote', 'loc.confirmPrompt', 'loc.confirmInvalid'
     )
     foreach ($key in $reasonKeys) {
         Expect ($script:CoworkerTextCatalog.ContainsKey($key)) "catalog has no $key"
         Expect ([string]$script:CoworkerTextCatalog[$key]['en'] -ne '') "$key has no English text"
         Expect ([regex]::IsMatch([string]$script:CoworkerTextCatalog[$key]['fa'], '[\u0600-\u06FF]')) "$key has no Persian text"
     }
-    foreach ($key in @('loc.reason.appRootAcl', 'loc.reason.appRootName', 'guided.create')) {
+    foreach ($key in @('loc.reason.appRootAcl', 'loc.reason.appRootName', 'guided.create', 'loc.summary', 'loc.confirmPrompt', 'loc.confirmInvalid')) {
         $placeholders = { param($language) @([regex]::Matches([string]$script:CoworkerTextCatalog[$key][$language], '\{\d\}') | ForEach-Object Value | Sort-Object -Unique) -join ',' }
         Expect ((& $placeholders 'en') -ceq (& $placeholders 'fa')) "$key placeholders differ between English and Persian"
     }
@@ -1031,7 +1105,7 @@ Check 'locations: every location prompt comes before the first approval, and non
     $fixture.Layout.IncumbentAppRoot = Join-Path $fixture.Root 'incumbent-missing'
     $fixture.Layout.IncumbentEnvPath = Join-Path $fixture.Layout.IncumbentAppRoot '.env'
     $fixture.Layout.ConfigRoot = Join-Path $fixture.Root 'profile/cpa-data'
-    Set-Answers -Items @($validIncumbent, $validConfigRoot, 'yes', 'c')
+    Set-Answers -Items @($validIncumbent, $validConfigRoot, $script:locationsAccept, 'yes', 'c')
     $output = & { Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout } *>&1
     $codes = @($output | Where-Object { $_ -is [int] })
     Expect ($codes.Count -eq 1 -and $codes[0] -eq 0) "exit $($codes -join ',')"
@@ -1045,6 +1119,8 @@ Check 'locations: every location prompt comes before the first approval, and non
     Expect ($approvalIndex -ge 0) 'the continue approval was not asked'
     Expect (@($prompts[0..($approvalIndex - 1)] | Where-Object { $_ -in $locationPrompts }).Count -eq 2) 'both location prompts must precede the approval'
     Expect (@($prompts[$approvalIndex..($prompts.Count - 1)] | Where-Object { $_ -in $locationPrompts }).Count -eq 0) 'a location prompt followed the approval'
+    $confirmIndex = [array]::IndexOf($prompts, (Get-CoworkerText -Key 'loc.confirmPrompt' -Arguments @(4)))
+    Expect ($confirmIndex -eq ($approvalIndex - 1)) "the folder confirmation must follow both location prompts and precede the approval (index $confirmIndex)"
 }
 
 Check 'locations: a valid ConfigRoot answer recomputes the install state, so retained data is offered' {
@@ -1053,7 +1129,7 @@ Check 'locations: a valid ConfigRoot answer recomputes the install state, so ret
     New-Item -ItemType Directory -Path $validConfigRoot -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $validConfigRoot 'old-settings.env'), 'OLD=1')
     $fixture.Layout.ConfigRoot = Join-Path $fixture.Root 'profile/cpa-data'
-    Set-Answers -Items @($validConfigRoot, 'yes', 'c')
+    Set-Answers -Items @($validConfigRoot, $script:locationsAccept, 'yes', 'c')
     $output = & { Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout } *>&1
     $text = $output | Out-String
     $codes = @($output | Where-Object { $_ -is [int] })
@@ -1062,6 +1138,411 @@ Check 'locations: a valid ConfigRoot answer recomputes the install state, so ret
     $retainedQuestion = Get-CoworkerText -Key 'guided.retainedQ'
     Expect (@($script:mock.Prompts | Where-Object { $_.StartsWith($retainedQuestion, [StringComparison]::Ordinal) }).Count -eq 1) 'retained consent not asked after the state was recomputed'
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'installer called after cancel'
+}
+
+# ---------------------------------------------------------------------------
+# Folder confirmation: every folder is listed numbered and confirmed; any of them can be changed by number.
+
+# Runs the guided install directly in an English session and keeps its text and exit codes.
+function Invoke-GuidedInstallEnglish {
+    param($Fixture)
+    $previousLanguage = $script:CoworkerActiveLanguage
+    $script:CoworkerActiveLanguage = 'en'
+    try { $output = & { Invoke-CoworkerGuidedInstall -Package $Fixture.Package -Generation $script:mock.Generation -Layout $Fixture.Layout } *>&1 }
+    finally { $script:CoworkerActiveLanguage = $previousLanguage }
+    return [pscustomobject]@{ Text = ($output | Out-String); Codes = @($output | Where-Object { $_ -is [int] }) }
+}
+
+# Runs a whole session with an English package, so the printed text is English.
+function Invoke-GuidedSessionEnglish {
+    param($Fixture)
+    $package = $Fixture.Package | Select-Object * -ExcludeProperty Language
+    $output = & { Invoke-CoworkerManagerSession -Package $package -Layout $Fixture.Layout } *>&1
+    return [pscustomobject]@{ Text = ($output | Out-String); Codes = @($output | Where-Object { $_ -is [int] }) }
+}
+
+function Get-PromptCount {
+    param([string] $Key, [object[]] $Arguments = @())
+    $prompt = Get-CoworkerText -Key $Key -Arguments $Arguments -Language 'en'
+    return @($script:mock.Prompts | Where-Object { $_ -ceq $prompt }).Count
+}
+
+function Expect-NoInstallChange {
+    param([string] $Context)
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) "${Context}: installer called"
+    Expect ($script:mock.Receipts.Count -eq 0) "${Context}: receipt written"
+    Expect ($script:mock.SavedScopes.Count -eq 0) "${Context}: scope saved"
+    Expect ($script:mock.LockEnters -eq 0) "${Context}: operation lock taken"
+}
+
+function Expect-CanceledBeforePreview {
+    param($Run, [string] $Context)
+    Expect ($Run.Codes.Count -eq 1 -and $Run.Codes[0] -eq 0) "${Context}: exit $($Run.Codes -join ',')"
+    Expect ($Run.Text.Contains((Get-CoworkerText -Key 'op.canceled' -Language 'en'))) "${Context}: cancel not printed"
+    $continue = Get-CoworkerText -Key 'guided.continue' -Language 'en'
+    Expect (@($script:mock.Prompts | Where-Object { $_.StartsWith($continue, [StringComparison]::Ordinal) }).Count -eq 0) "${Context}: the preview approval was asked"
+    Expect-NoInstallChange -Context $Context
+}
+
+Check 'folders: with every default valid, the four folders are listed numbered and confirmed once before the preview approval' {
+    $fixture = New-HappyFixture -Name 'folders-accept'
+    # The fixture app folder is made the machine default, so all four folders come from defaults.
+    $savedDefaultAppRoot = $script:CoworkerDefaultAppRoot
+    $script:CoworkerDefaultAppRoot = $fixture.Layout.AppRoot
+    try {
+        Set-Answers -Items @($script:locationsAccept, 'c')
+        $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    }
+    finally { $script:CoworkerDefaultAppRoot = $savedDefaultAppRoot }
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    $lines = @($run.Text -split '\r?\n')
+    foreach ($row in @('1) Main Keeper folder (incumbent):', '2) Main database (app.db):', '3) Coworker data folder:', '4) Coworker app folder:')) {
+        $line = @($lines | Where-Object { $_.StartsWith($row, [StringComparison]::Ordinal) })[0]
+        Expect (([string]$line).TrimEnd().EndsWith('(default)')) "row not marked default: $line"
+    }
+    foreach ($key in @('loc.incumbentPrompt', 'loc.mainDbPrompt', 'loc.configRootPrompt', 'loc.appRootPrompt')) {
+        Expect ((Get-PromptCount -Key $key) -eq 0) "$key was asked although its default is valid"
+    }
+    $prompts = @($script:mock.Prompts)
+    Expect ($prompts.Count -eq 2) "asked $($prompts.Count) times"
+    Expect ($prompts[0] -ceq (Get-CoworkerText -Key 'loc.confirmPrompt' -Arguments @(4) -Language 'en')) "first prompt was '$($prompts[0])'"
+    Expect ($prompts[1].StartsWith((Get-CoworkerText -Key 'guided.continue' -Language 'en'), [StringComparison]::Ordinal)) 'the preview approval did not follow the confirmation'
+    foreach ($row in @('1) Main Keeper folder (incumbent):', '2) Main database (app.db):', '3) Coworker data folder:', '4) Coworker app folder:')) {
+        Expect ($run.Text.Contains($row)) "numbered row missing: $row"
+    }
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.confirmNote' -Language 'en'))) 'confirmation note not printed'
+    Expect ($run.Text.Contains('(default)')) 'default source not shown'
+    Expect-NoInstallChange -Context 'accept'
+}
+
+Check 'folders: changing the app folder by number reprints the list and installs into the new folder' {
+    $fixture = New-HappyFixture -Name 'folders-change-app'
+    $alt = Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker'
+    $canonicalAlt = ConvertTo-CoworkerManagerPath -Path $alt
+    Set-SessionAnswers -Items (@($script:menuInstall, '4', $alt) + (New-ReviewSteps -Fixture $fixture))
+    $layoutBefore = $fixture.Layout | ConvertTo-Json -Compress
+    $run = Invoke-GuidedSessionEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ','); output: $($run.Text)"
+    Expect (($fixture.Layout | ConvertTo-Json -Compress) -ceq $layoutBefore) 'the guided run changed the layout it was given'
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.AppRoot -ceq $canonicalAlt) "installer AppRoot was '$($global:CoworkerStubInstallCalls[0].Parameters.AppRoot)'"
+    $headings = [regex]::Matches($run.Text, [regex]::Escape((Get-CoworkerText -Key 'loc.heading' -Language 'en'))).Count
+    Expect ($headings -eq 2) "folder list printed $headings times"
+    Expect ($run.Text.Contains("4) Coworker app folder: $canonicalAlt (entered)")) 'changed app folder not shown as entered'
+    Expect ($run.Text.Contains("new coworker app folder $canonicalAlt")) 'install preview does not name the changed app folder'
+}
+
+Check 'folders: an invalid replacement is refused with its reason and asked again' {
+    $fixture = New-HappyFixture -Name 'folders-invalid-app'
+    $alt = Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker'
+    Set-Answers -Items @('4', 'relative\cpa-usage-keeper-coworker', (Join-Path $fixture.Root 'alt/wrong-name'), $alt, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ([regex]::Matches($run.Text, 'Refused: ').Count -eq 2) "refusals printed: $([regex]::Matches($run.Text, 'Refused: ').Count)"
+    Expect ($run.Text -match 'absolute|fully qualified') 'relative path reason not printed'
+    Expect ($run.Text -match 'must be named') 'wrong name reason not printed'
+    Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 3) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
+    Expect ($run.Text.Contains("4) Coworker app folder: $(ConvertTo-CoworkerManagerPath -Path $alt) (entered)")) 'accepted replacement not listed'
+    Expect-NoInstallChange -Context 'invalid replacement'
+}
+
+Check 'folders: a change that overlaps another folder is refused and asked again' {
+    $fixture = New-HappyFixture -Name 'folders-overlap'
+    $alt = Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker'
+    Set-Answers -Items @('4', (Join-Path $fixture.Work 'cpa-usage-keeper-coworker'), $alt, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "app overlap: exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.reason.appOverlapsIncumbent' -Language 'en'))) 'app folder inside WORK_DIR not refused'
+    Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 2) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
+
+    # A new incumbent whose WORK_DIR holds the current coworker folders is refused by the app-folder rule in Get-CoworkerIncumbentChange.
+    $fixture = New-HappyFixture -Name 'folders-overlap-incumbent'
+    $wide = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent-wide') -WorkDir $fixture.Root
+    Set-Answers -Items @('1', $wide, $fixture.Layout.IncumbentAppRoot, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "incumbent overlap: exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains('Refused: ' + (Get-CoworkerText -Key 'loc.reason.appOverlapsIncumbent' -Language 'en'))) 'incumbent whose WORK_DIR holds the coworker app folder not refused with the app-folder overlap reason'
+    Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 2) "incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
+    Expect-NoInstallChange -Context 'overlap'
+}
+
+Check 'folders: a new incumbent whose WORK_DIR holds the data folder is refused before any app folder or Main database question' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-config-overlap'
+    # WORK_DIR is the profile folder that holds the data folder; it has no app.db, so nothing after the refusal may run.
+    $profileWork = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent-profile-work') -WorkDir (Split-Path -Parent $fixture.Layout.ConfigRoot)
+    Set-Answers -Items @('1', $profileWork, $fixture.Layout.IncumbentAppRoot, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains('Refused: ' + (Get-CoworkerText -Key 'loc.reason.configOverlapsWorkDir' -Language 'en'))) 'data folder inside the new WORK_DIR not refused with its reason'
+    Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 2) "incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
+    Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 0) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
+    Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 0) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
+    Expect (-not $run.Text.Contains('Main database (app.db): the default is not valid')) 'the Main database default was checked after the refusal'
+    Expect-NoInstallChange -Context 'data folder overlap'
+}
+
+Check 'folders: a changed path with a KEY=value-shaped segment is printed sanitized in the list' {
+    $fixture = New-HappyFixture -Name 'folders-sanitized-row'
+    $tokenPath = Join-Path $fixture.Root 'TOKEN=abc/cpa-usage-keeper-coworker'
+    Set-Answers -Items @('4', $tokenPath, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    $rows = @(($run.Text -split '\r?\n') | Where-Object { $_.StartsWith('4) Coworker app folder:', [StringComparison]::Ordinal) })
+    Expect ($rows.Count -eq 2) "app folder row printed $($rows.Count) times"
+    Expect ($rows[-1].Contains('TOKEN=[redacted]') -and $rows[-1].EndsWith('(entered)')) "reprinted row not sanitized: $($rows[-1])"
+    Expect (-not $run.Text.Contains('TOKEN=abc')) 'the raw KEY=value segment was printed'
+    Expect-CanceledBeforePreview -Run $run -Context 'sanitized row'
+}
+
+Check 'folders: giving up on an incumbent change cancels with 0 before any change' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-give-up'
+    Set-Answers -Items @('1', 'relative\a', 'relative\b', 'relative\c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.fixIncumbent' -Language 'en'))) 'fix not printed'
+    Expect ($run.Text.Contains('relative\c')) 'last checked path not printed'
+    Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 3) "incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
+    Expect (-not (Test-Path -LiteralPath $fixture.Layout.ConfigRoot)) 'coworker data folder created'
+    Expect (-not (Test-Path -LiteralPath $fixture.Layout.AppRoot)) 'coworker app folder created'
+    Expect-CanceledBeforePreview -Run $run -Context 'incumbent give-up'
+}
+
+Check 'folders: changing the incumbent folder re-derives the Main database from its WORK_DIR' {
+    $fixture = New-HappyFixture -Name 'folders-change-incumbent'
+    $work2 = Join-Path $fixture.Root 'work2'
+    $database2 = New-SqliteFixture -Path (Join-Path $work2 'app.db') -Tail 'main2'
+    $incumbent2 = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent2') -WorkDir $work2
+    Set-SessionAnswers -Items (@($script:menuInstall, '1', $incumbent2) + (New-ReviewSteps -Fixture $fixture))
+    $run = Invoke-GuidedSessionEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ','); output: $($run.Text)"
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    $arguments = $global:CoworkerStubInstallCalls[0].Parameters
+    Expect ($arguments.IncumbentAppRoot -ceq (ConvertTo-CoworkerManagerPath -Path $incumbent2)) "installer IncumbentAppRoot was '$($arguments.IncumbentAppRoot)'"
+    $canonicalDatabase2 = ConvertTo-CoworkerManagerPath -Path $database2
+    Expect ($arguments.MainSqlitePath -ceq $canonicalDatabase2) "installer MainSqlitePath was '$($arguments.MainSqlitePath)'"
+    Expect ($run.Text.Contains("2) Main database (app.db): $canonicalDatabase2 (default)")) 'reprinted list does not show the re-derived Main database'
+}
+
+Check 'folders: a refusal from the four-folder check is printed and asks the same folder again' {
+    $reasonKey = 'loc.reason.configOverlapsAppRoot'
+    $originalAssert = (Get-Item -Path 'function:Assert-CoworkerInstallLocations').ScriptBlock
+    Set-Item -Path 'function:Assert-CoworkerInstallLocations' -Value {
+        param($Layout, $MainDatabasePath, $IncumbentWorkDir, $ParserPath)
+        $global:CoworkerWholeSetCalls++
+        if ($global:CoworkerWholeSetCalls -eq 1) {
+            throw (New-CoworkerReasonException -Key 'loc.reason.configOverlapsAppRoot' -Message 'The coworker data folder overlaps the coworker app folder.')
+        }
+    }
+    try {
+        $cases = @(
+            @{ Number = '4'; PromptKey = 'loc.appRootPrompt'; Answer = { param($fixture) Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker' } }
+            @{ Number = '3'; PromptKey = 'loc.configRootPrompt'; Answer = { param($fixture) $fixture.Layout.ConfigRoot } }
+            @{ Number = '2'; PromptKey = 'loc.mainDbPrompt'; Answer = { param($fixture) $fixture.MainDatabase } }
+            @{ Number = '1'; PromptKey = 'loc.incumbentPrompt'; Answer = { param($fixture) $fixture.Layout.IncumbentAppRoot } }
+        )
+        foreach ($case in $cases) {
+            $fixture = New-HappyFixture -Name "folders-whole-set-$($case.Number)"
+            $global:CoworkerWholeSetCalls = 0
+            $answer = & $case.Answer $fixture
+            Set-Answers -Items @($case.Number, $answer, $answer, $script:locationsAccept, 'c')
+            $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+            Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "$($case.PromptKey): exit $($run.Codes -join ',')"
+            Expect ($run.Text.Contains('Refused: ' + (Get-CoworkerText -Key $reasonKey -Language 'en'))) "$($case.PromptKey): the four-folder refusal was not printed"
+            Expect ((Get-PromptCount -Key $case.PromptKey) -eq 2) "$($case.PromptKey): asked $(Get-PromptCount -Key $case.PromptKey) times"
+            Expect-NoInstallChange -Context $case.PromptKey
+        }
+    }
+    finally {
+        Set-Item -Path 'function:Assert-CoworkerInstallLocations' -Value $originalAssert
+        Remove-Variable -Name CoworkerWholeSetCalls -Scope Global -ErrorAction SilentlyContinue
+    }
+}
+
+Check 'folders: an incumbent change keeps an entered Main database that still fits the new WORK_DIR' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-keeps-main'
+    $other = New-SqliteFixture -Path (Join-Path $fixture.Work 'other.db') -Tail 'other'
+    $incumbent2 = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent2') -WorkDir $fixture.Work
+    Set-Answers -Items @('2', $other, '1', $incumbent2, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    $row = "2) Main database (app.db): $(ConvertTo-CoworkerManagerPath -Path $other) (entered)"
+    Expect ([regex]::Matches($run.Text, [regex]::Escape($row)).Count -eq 2) 'entered Main database not kept after the incumbent change'
+    Expect ($run.Text.Contains("1) Main Keeper folder (incumbent): $(ConvertTo-CoworkerManagerPath -Path $incumbent2) (entered)")) 'new incumbent not listed'
+    Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 1) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
+}
+
+Check 'folders: an incumbent change derives a default Main database again even when the old one lies inside the new WORK_DIR' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-rederives-main'
+    $shared = Join-Path $fixture.Root 'shared'
+    $inner = Join-Path $shared 'inner'
+    $innerDatabase = New-SqliteFixture -Path (Join-Path $inner 'app.db') -Tail 'inner'
+    $sharedDatabase = New-SqliteFixture -Path (Join-Path $shared 'app.db') -Tail 'shared'
+    [IO.File]::WriteAllLines($fixture.EnvPath, @("WORK_DIR=$($inner -replace '\\', '/')", 'APP_PORT=8317'))
+    $incumbent2 = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent2') -WorkDir $shared
+    Set-Answers -Items @('1', $incumbent2, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains("2) Main database (app.db): $(ConvertTo-CoworkerManagerPath -Path $innerDatabase) (default)")) 'old default not listed first'
+    Expect ($run.Text.Contains("2) Main database (app.db): $(ConvertTo-CoworkerManagerPath -Path $sharedDatabase) (default)")) 'Main database not derived again from the new WORK_DIR'
+    Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 0) 'Main database asked although the new default is valid'
+}
+
+Check 'folders: an incumbent change whose new default Main database is invalid says so and asks for it' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-main-invalid'
+    $work3Database = New-SqliteFixture -Path (Join-Path $fixture.Root 'work3/other.db') -Tail 'work3'
+    $incumbent3 = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent3') -WorkDir (Join-Path $fixture.Root 'work3')
+    Set-Answers -Items @('1', $incumbent3, $work3Database, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains('Main database (app.db): the default is not valid:')) 'invalid new default not reported'
+    Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 1) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
+    Expect ($run.Text.Contains("2) Main database (app.db): $(ConvertTo-CoworkerManagerPath -Path $work3Database) (entered)")) 'entered Main database not listed'
+}
+
+Check 'folders: an incumbent change replaces an entered Main database that no longer fits with the new default' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-replaces-main'
+    $other = New-SqliteFixture -Path (Join-Path $fixture.Work 'other.db') -Tail 'other'
+    $work2Database = New-SqliteFixture -Path (Join-Path $fixture.Root 'work2/app.db') -Tail 'work2'
+    $incumbent2 = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent2') -WorkDir (Join-Path $fixture.Root 'work2')
+    Set-Answers -Items @('2', $other, '1', $incumbent2, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains("2) Main database (app.db): $(ConvertTo-CoworkerManagerPath -Path $work2Database) (default)")) 'entered Main database outside the new WORK_DIR not replaced by the new default'
+    Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 1) "incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
+    Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 1) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
+}
+
+Check 'folders: a default app folder is derived again from the new incumbent, never checked against the old default; the input is unchanged' {
+    $fixture = New-HappyFixture -Name 'folders-incumbent-default-app'
+    $previousLanguage = $script:CoworkerActiveLanguage
+    $script:CoworkerActiveLanguage = 'en'
+    $originalDefault = (Get-Item -Path 'function:Get-CoworkerDefaultAppRootFor').ScriptBlock
+    # Derives from its argument, so a default taken from the old incumbent would land in the wrong folder.
+    Set-Item -Path 'function:Get-CoworkerDefaultAppRootFor' -Value {
+        param([string] $IncumbentAppRoot)
+        Join-Path (Split-Path -Parent $IncumbentAppRoot) 'cpa-usage-keeper-coworker'
+    }
+    try {
+        # The old incumbent sits in <root>/a/keeper, so its default app folder <root>/a/cpa-usage-keeper-coworker
+        # lies inside the new incumbent <root>/a; the new default <root>/cpa-usage-keeper-coworker fits.
+        $parentIncumbent = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'a') -WorkDir $fixture.Work
+        $nestedIncumbent = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'a/keeper') -WorkDir $fixture.Work
+        $sideIncumbent = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'side/incumbent2') -WorkDir $fixture.Work
+        $inWorkIncumbent = New-IncumbentEnvFolder -Path (Join-Path $fixture.Work 'incumbent-in-work') -WorkDir $fixture.Work
+        $alt = Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker'
+        $cases = @(
+            @{ Name = 'nested'; From = $nestedIncumbent; Answers = @($parentIncumbent); AppRoot = (Join-Path $fixture.Root 'cpa-usage-keeper-coworker'); Source = 'default'; AppPrompts = 0 }
+            @{ Name = 'side'; From = $fixture.Layout.IncumbentAppRoot; Answers = @($sideIncumbent); AppRoot = (Join-Path $fixture.Root 'side/cpa-usage-keeper-coworker'); Source = 'default'; AppPrompts = 0 }
+            @{ Name = 'invalid'; From = $fixture.Layout.IncumbentAppRoot; Answers = @($inWorkIncumbent, $alt); AppRoot = $alt; Source = 'entered'; AppPrompts = 1 }
+        )
+        foreach ($case in $cases) {
+            $layout = $fixture.Layout | Select-Object *
+            $layout.IncumbentAppRoot = $case.From
+            $layout.IncumbentEnvPath = Join-Path $case.From '.env'
+            $layout.AppRoot = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot $case.From
+            $script:mock.Prompts.Clear()
+            $resolution = Invoke-LocationResolution -Layout $layout -Generation $script:mock.Generation
+            Expect ($null -eq $resolution.Error) "$($case.Name): resolution failed: $($resolution.Error.Exception.Message)"
+            $resolution.Result.Sources['appRoot'] = 'default'
+            $before = @($resolution.Result.Layout, $resolution.Result.Sources, $resolution.Result.MainDatabase) | ConvertTo-Json -Compress -Depth 4
+            Set-Answers -Items $case.Answers
+            $script:updated = $null
+            $text = (& { $script:updated = Update-CoworkerInstallLocation -Locations $resolution.Result -Id 'incumbent' -Generation $script:mock.Generation } *>&1 | Out-String)
+            Expect ($null -ne $script:updated) "$($case.Name): change failed: $text"
+            Expect ($script:updated.Layout.AppRoot -ceq (ConvertTo-CoworkerManagerPath -Path $case.AppRoot)) "$($case.Name): app folder was '$($script:updated.Layout.AppRoot)'"
+            Expect ($script:updated.Sources['appRoot'] -ceq $case.Source) "$($case.Name): app folder source was '$($script:updated.Sources['appRoot'])'"
+            Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 1) "$($case.Name): incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
+            Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq $case.AppPrompts) "$($case.Name): app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
+            if ($case.AppPrompts) { Expect ($text.Contains('Coworker app folder: the default is not valid:')) "$($case.Name): invalid new default app folder not reported" }
+            $after = @($resolution.Result.Layout, $resolution.Result.Sources, $resolution.Result.MainDatabase) | ConvertTo-Json -Compress -Depth 4
+            Expect ($after -ceq $before) "$($case.Name): the input locations were changed"
+        }
+    }
+    finally {
+        Set-Item -Path 'function:Get-CoworkerDefaultAppRootFor' -Value $originalDefault
+        $script:CoworkerActiveLanguage = $previousLanguage
+    }
+}
+
+Check 'folders: an app folder changed to one that holds an install is refused by the recomputed state (exit 1)' {
+    $fixture = New-HappyFixture -Name 'folders-app-holds-install'
+    $alt = Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker'
+    New-Item -ItemType Directory -Path $alt -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $alt $script:ManagerKeeperBinaryName), 'synthetic installed keeper')
+    Set-Answers -Items @('4', $alt, $script:locationsAccept)
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 1) "exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains('Install is refused in state')) 'state refusal not printed'
+    $continue = Get-CoworkerText -Key 'guided.continue' -Language 'en'
+    Expect (@($script:mock.Prompts | Where-Object { $_.StartsWith($continue, [StringComparison]::Ordinal) }).Count -eq 0) 'the preview approval was asked'
+    Expect-NoInstallChange -Context 'app folder holding an install'
+}
+
+Check 'folders: changing the Main database refuses one outside WORK_DIR, then installs the accepted one' {
+    $fixture = New-HappyFixture -Name 'folders-change-main'
+    $outside = New-SqliteFixture -Path (Join-Path $fixture.Root 'elsewhere/app.db')
+    $other = New-SqliteFixture -Path (Join-Path $fixture.Work 'other.db') -Tail 'other'
+    Set-SessionAnswers -Items (@($script:menuInstall, '2', $outside, $other) + (New-ReviewSteps -Fixture $fixture))
+    $run = Invoke-GuidedSessionEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ','); output: $($run.Text)"
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.reason.mainOutsideWorkDir' -Language 'en'))) 'Main database outside WORK_DIR not refused'
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $other)) 'changed Main database not passed to the installer'
+}
+
+Check 'folders: changing the data folder recomputes the install state, so its retained data is offered' {
+    $fixture = New-HappyFixture -Name 'folders-change-config'
+    $profile2 = Join-Path $fixture.Root 'profile2'
+    $config2 = Join-Path $profile2 '.cpa-usage-keeper-coworker'
+    New-Item -ItemType Directory -Path $config2 -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $config2 'old-settings.env'), 'OLD=1')
+    $originalProfiles = (Get-Item -Path 'function:Get-CoworkerProfileListPaths').ScriptBlock
+    Set-Item -Path 'function:Get-CoworkerProfileListPaths' -Value ([scriptblock]::Create("return @('$($script:mock.ProfileParent)', '$profile2')"))
+    try {
+        Set-Answers -Items @('3', $config2, $script:locationsAccept, 'yes', 'c')
+        $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    }
+    finally { Set-Item -Path 'function:Get-CoworkerProfileListPaths' -Value $originalProfiles }
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ','); output: $($run.Text)"
+    Expect ($run.Text.Contains('old-settings.env')) 'retained data of the changed data folder not shown'
+    $retainedQuestion = Get-CoworkerText -Key 'guided.retainedQ' -Language 'en'
+    Expect (@($script:mock.Prompts | Where-Object { $_.StartsWith($retainedQuestion, [StringComparison]::Ordinal) }).Count -eq 1) 'retained consent not asked after the change'
+    Expect-NoInstallChange -Context 'data folder change'
+}
+
+Check 'folders: giving up on a change names the checked paths and the fix, then cancels with 0 before any change' {
+    $fixture = New-HappyFixture -Name 'folders-give-up'
+    Set-Answers -Items @('4', 'relative\a', 'relative\b', 'relative\c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.fixAppRoot' -Language 'en'))) 'fix not printed'
+    Expect ($run.Text.Contains('relative\c')) 'last checked path not printed'
+    Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 3) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
+    Expect-CanceledBeforePreview -Run $run -Context 'give-up'
+}
+
+Check 'folders: three invalid confirmation answers cancel with 0; c cancels at once' {
+    $fixture = New-HappyFixture -Name 'folders-invalid-confirm'
+    Set-Answers -Items @('Yes', '5', '0')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    $invalid = [regex]::Matches($run.Text, [regex]::Escape((Get-CoworkerText -Key 'loc.confirmInvalid' -Arguments @(4) -Language 'en'))).Count
+    Expect ($invalid -eq 3) "invalid answer message printed $invalid times"
+    Expect-CanceledBeforePreview -Run $run -Context 'invalid answers'
+
+    $fixture = New-HappyFixture -Name 'folders-cancel-confirm'
+    Set-Answers -Items @('c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ((Get-PromptCount -Key 'loc.confirmPrompt' -Arguments @(4)) -eq 1) 'confirmation not asked exactly once'
+    Expect-CanceledBeforePreview -Run $run -Context 'cancel'
+}
+
+Check 'folders: a Persian session asks the confirmation in Persian' {
+    $fixture = New-HappyFixture -Name 'folders-persian'
+    $previousLanguage = $script:CoworkerActiveLanguage
+    $script:CoworkerActiveLanguage = 'fa'
+    try {
+        Set-Answers -Items @($script:locationsAccept, 'c')
+        Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout 6>$null 3>$null | Out-Null
+    }
+    finally { $script:CoworkerActiveLanguage = $previousLanguage }
+    Expect ($script:mock.Prompts[0] -ceq (Get-CoworkerText -Key 'loc.confirmPrompt' -Arguments @(4) -Language 'fa')) "first prompt was '$($script:mock.Prompts[0])'"
 }
 
 Check 'status is read-only: no file, directory, lock or prompt side effects' {
@@ -1387,7 +1868,7 @@ Check 'locations drift: incumbent .env deleted between review and INSTALL -> exi
 Check 'malformed scope answers re-ask and a valid one is accepted' {
     $fixture = New-HappyFixture -Name 'malformed-scope'
     $steps = New-ReviewSteps -Fixture $fixture
-    $items = @($steps[0..2]) + @('Any', '0.0.0.0/0', '192.168.10.0/16') + @($steps[3..13])
+    $items = @($steps[0..3]) + @('Any', '0.0.0.0/0', '8.8.8.8', '192.168.10.0/24,8.8.8.8') + @($steps[4..14])
     Set-SessionAnswers -Items (@($script:menuInstall) + $items)
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
@@ -1477,7 +1958,7 @@ Check 'retained data: menu offers the retained install; declined consent changes
     $install = Get-CoworkerMenuActions -Status $status | Where-Object Id -eq 'install'
     Expect ($install.Enabled -and $install.Label -ceq (Get-CoworkerText -Key 'menu.installRetained')) 'retained install not offered'
     $steps = New-ReviewSteps -Fixture $fixture
-    Set-Answers -Items (@($steps[0], 'c'))
+    Set-Answers -Items (@($steps[0], $steps[1], 'c'))
     $code = Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0 -and $script:mock.Receipts.Count -eq 0) 'change after declined retained consent'
@@ -1488,7 +1969,7 @@ Check 'retained data: consent names the retained files, then the install complet
     New-Item -ItemType Directory -Path $fixture.Layout.ConfigRoot -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'old-settings.env'), 'OLD=1')
     $steps = New-ReviewSteps -Fixture $fixture
-    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], 'yes') + @($steps[1..13]))
+    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], $steps[1], 'yes') + @($steps[2..14]))
     $output = & { Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout } *>&1
     $text = $output | Out-String
     $codes = @($output | Where-Object { $_ -is [int] })
@@ -1502,7 +1983,7 @@ Check 'retained data that changes after review stops the install (exit 1)' {
     New-Item -ItemType Directory -Path $fixture.Layout.ConfigRoot -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'old-settings.env'), 'OLD=1')
     $steps = New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = { [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'late.env'), 'LATE=1'); 'INSTALL' } }
-    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], 'yes') + @($steps[1..13]))
+    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], $steps[1], 'yes') + @($steps[2..14]))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 1) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after retained data changed'
@@ -1511,7 +1992,7 @@ Check 'retained data that changes after review stops the install (exit 1)' {
 Check 'login password entered twice: mismatch re-asks both entries; the confirmed value is the one installed' {
     $fixture = New-HappyFixture -Name 'password-retype'
     $steps = New-ReviewSteps -Fixture $fixture
-    $items = @($steps[0..10]) + @('CANARY-LOGIN-9c1e', 'typo-not-same', 'CANARY-LOGIN-9c1e', 'CANARY-LOGIN-9c1e') + @($steps[13])
+    $items = @($steps[0..11]) + @('CANARY-LOGIN-9c1e', 'typo-not-same', 'CANARY-LOGIN-9c1e', 'CANARY-LOGIN-9c1e') + @($steps[14])
     Set-SessionAnswers -Items (@($script:menuInstall) + $items)
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
@@ -1523,7 +2004,7 @@ Check 'login password entered twice: mismatch re-asks both entries; the confirme
 Check 'login password that never matches three times cancels with 0 and installs nothing' {
     $fixture = New-HappyFixture -Name 'password-never'
     $steps = New-ReviewSteps -Fixture $fixture
-    $items = @($steps[0..10]) + @('a1', 'a2', 'b1', 'b2', 'c1', 'c2')
+    $items = @($steps[0..11]) + @('a1', 'a2', 'b1', 'b2', 'c1', 'c2')
     Set-SessionAnswers -Items (@($script:menuInstall) + $items)
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
@@ -1572,6 +2053,25 @@ Check 'effective policy: no Private fallback when no profile is active; an overl
     Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') 'owned allow not covering scope'
     $script:mock.FirewallRules = @((New-FirewallRuleFixture), (New-FirewallRuleFixture -Name 'Foreign-Block' -Action 'Block' -RemoteAddress @('Any')))
     Expect (-not (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20')) 'overlapping block did not void coverage'
+}
+
+Check 'effective policy: a multi-range scope is covered only when every range is allowed and none is blocked' {
+    $script:mock.Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'Private' })
+    $two = '192.168.2.0/24,192.168.22.0/24'
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -RemoteAddress @('192.168.2.0/255.255.255.0', '192.168.22.0/255.255.255.0'))
+    Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope $two) 'mask-form two-range rule did not cover'
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -RemoteAddress @('192.168.2.0/24'))
+    Expect (-not (Test-CoworkerPortCovered -Port 8319 -RemoteScope $two)) 'one-range rule covered two ranges'
+    $script:mock.FirewallRules = @((New-FirewallRuleFixture -RemoteAddress @('192.168.2.0/24', '192.168.22.0/24')), (New-FirewallRuleFixture -Name 'Foreign-Block' -Action 'Block' -RemoteAddress @('192.168.22.128/25')))
+    Expect (-not (Test-CoworkerPortCovered -Port 8319 -RemoteScope $two)) 'block on the second range did not void coverage'
+}
+
+Check 'adoption: owned rule with several private tokens is adopted; public or Any tokens are refused' {
+    $snapshot = { param($tokens) [pscustomobject]@{ Owned = $true; RemoteAddress = $tokens } }
+    $ok = Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('192.168.22.0/24', '192.168.2.0/24')) -PortCovered $true -ForeignExposed $false
+    Expect ($ok.Ok -and $ok.Scope.Canonical -ceq '192.168.2.0/24,192.168.22.0/24') 'multi-token private rule not adopted'
+    Expect (-not (Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('192.168.2.0/24', '8.8.8.8')) -PortCovered $true -ForeignExposed $false).Ok) 'public token adopted'
+    Expect (-not (Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('Any')) -PortCovered $true -ForeignExposed $false).Ok) 'Any adopted'
 }
 
 Check 'adoption refused when effective policy does not cover the scope or foreign exposure exists' {
@@ -1879,7 +2379,7 @@ Check 'install preview: the heading frames the list as a preview, labels read as
 Check 'install preview: printed in order folder heading, folder rows, preview heading, action rows, closing line' {
     $fixture = New-HappyFixture -Name 'preview-order'
     $englishPackage = $fixture.Package | Select-Object * -ExcludeProperty Language
-    Set-SessionAnswers -Items @($script:menuInstall, 'c', 'c')
+    Set-SessionAnswers -Items @($script:menuInstall, $script:locationsAccept, 'c', 'c')
     $text = ((& { Invoke-CoworkerManagerSession -Package $englishPackage -Layout $fixture.Layout } *>&1) | Out-String)
     $positions = foreach ($marker in @('Folders chosen for this install', 'Main Keeper folder (incumbent):', 'Coworker app folder:', 'Install preview:', 'Stays as is', 'Will create', 'Will grant', 'Will open', 'Will not do', 'This is a preview only')) {
         $index = $text.IndexOf($marker, [StringComparison]::Ordinal)

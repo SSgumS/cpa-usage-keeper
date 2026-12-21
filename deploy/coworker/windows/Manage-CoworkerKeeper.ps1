@@ -176,7 +176,10 @@ $script:CoworkerTextCatalog = @{
     'loc.sourceDefault' = @{ fa = 'پیش‌فرض'; en = 'default' }
     'loc.sourceEntered' = @{ fa = 'واردشده'; en = 'entered' }
     'loc.heading'      = @{ fa = 'پوشه‌هایی که برای این نصب انتخاب شد:'; en = 'Folders chosen for this install:' }
-    'loc.summary'      = @{ fa = '{0}: {1} ({2})'; en = '{0}: {1} ({2})' }
+    'loc.summary'      = @{ fa = '{0}) {1}: {2} ({3})'; en = '{0}) {1}: {2} ({3})' }
+    'loc.confirmNote'  = @{ fa = 'هر پوشه را بررسی کنید. پوشه‌های «پیش‌فرض» یا «ثبت‌شده» پرسیده نشدند؛ اکنون می‌توانید هر کدام را تغییر دهید.'; en = 'Check each folder. Folders marked default or saved record were not asked about; change any of them now.' }
+    'loc.confirmPrompt' = @{ fa = 'برای استفاده از این پوشه‌ها «yes»، برای تغییر یک پوشه شمارهٔ آن (1 تا {0}) و برای لغو «c» را تایپ کنید'; en = "Type 'yes' to use these folders, a number from 1 to {0} to change that folder, or 'c' to cancel" }
+    'loc.confirmInvalid' = @{ fa = 'فقط «yes»، شمارهٔ یک پوشه از 1 تا {0}، یا «c» برای لغو پذیرفته می‌شود.'; en = "Type exactly 'yes', a folder number from 1 to {0}, or 'c' to cancel." }
     'loc.defaultInvalid' = @{ fa = '{0}: مسیر پیش‌فرض معتبر نیست: {1}. دلیل: {2}'; en = '{0}: the default is not valid: {1}. Reason: {2}' }
     'loc.incumbentPrompt' = @{ fa = 'مسیر پوشهٔ کیپر اصلی (پوشه‌ای که .env دارد)'; en = 'Incumbent keeper folder (the folder that holds .env)' }
     'loc.mainDbPrompt' = @{ fa = 'مسیر کامل app.db کیپر اصلی (داخل WORK_DIR)'; en = 'Full path of the incumbent app.db (inside WORK_DIR)' }
@@ -222,8 +225,8 @@ $script:CoworkerTextCatalog = @{
     'guided.readQ'     = @{ fa = 'Read را روی همهٔ فایل‌های بالا تأیید می‌کنید؟'; en = 'Approve Read on all direct files listed above?' }
     'guided.readChanged' = @{ fa = 'فهرست یا ACL پوشهٔ دیتابیس Main بعد از نمایش و تأیید تغییر کرده است. هیچ تغییری داده نشد. نصب را دوباره برای بررسی وضعیت فعلی اجرا کنید.'; en = 'The Main database folder listing or ACL changed after it was shown and approved. Nothing was changed. Run the guided install again to review the current state.' }
     'guided.inheritQ'  = @{ fa = 'تنظیمات وراثتی، از جمله ریسک‌های بالا، را تأیید می‌کنید؟'; en = 'Approve inherited settings, including any listed RISK lines?' }
-    'guided.scopePrompt' = @{ fa = 'محدودهٔ IPv4 مجاز: یک میزبان، CIDR تا /24، یا بازهٔ a-b تا ۲۵۶ آدرس'; en = 'Allowed IPv4 scope: one host, CIDR up to /24, or a-b up to 256 addresses' }
-    'guided.scopeOk'   = @{ fa = 'محدودهٔ {0}: اولین {1}، آخرین {2}، {3} آدرس، داخل زیرشبکهٔ Private {4}.'; en = 'Scope {0}: first {1}, last {2}, {3} address(es), inside Private subnet {4}.' }
+    'guided.scopePrompt' = @{ fa = 'منابع IPv4 مجاز، جداشده با کاما: میزبان، CIDR یا بازهٔ a-b داخل فضای خصوصی (10.0.0.0/8، 172.16.0.0/12، 192.168.0.0/16)، یا private برای همهٔ آدرس‌های خصوصی'; en = 'Allowed IPv4 sources, comma-separated: hosts, CIDRs or a-b ranges inside private space (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), or private for all private addresses' }
+    'guided.scopeOk'   = @{ fa = 'محدودهٔ {0}: {1} بازه، {2} آدرس، همه داخل فضای آدرس خصوصی.'; en = 'Scope {0}: {1} range(s), {2} address(es), all inside private address space.' }
     'guided.scopeNone' = @{ fa = 'محدودهٔ قابل‌قبولی وارد نشد.'; en = 'No acceptable network scope was entered.' }
     'guided.scopeQ'    = @{ fa = 'TCP {0} روی پروفایل Private با محدودهٔ {1} و HTTP بدون رمزنگاری را تأیید می‌کنید؟'; en = 'Approve TCP {0} on the Private profile, scope {1}, unencrypted HTTP?' }
     'guided.exposure'  = @{ fa = 'نصب رد شد: دسترسی فایروال موجود روی TCP {0} گسترده‌تر از {1} است: {2}. هیچ تغییری داده نشد.'; en = 'Install refused: existing firewall access on TCP {0} is wider than {1}: {2}. Nothing was changed.' }
@@ -245,7 +248,7 @@ $script:CoworkerTextCatalog = @{
     'pricing.warn'     = @{ fa = '  هشدار  {0}'; en = '  WARN  {0}' }
     'pricing.blocked'  = @{ fa = 'بررسی قیمت ناموفق بود. هیچ تغییری داده نشد.'; en = 'Pricing check failed. Nothing was changed.' }
     'review.heading'   = @{ fa = 'اثرانگشت بررسی: {0}'; en = 'Review fingerprint: {0}' }
-    'review.summary'   = @{ fa = 'بسته {0}، محدوده {1} (اولین {2}، آخرین {3}، {4} آدرس)، مدل {5}.'; en = 'Package {0}, scope {1} (first {2}, last {3}, {4} address(es)), model {5}.' }
+    'review.summary'   = @{ fa = 'بسته {0}، محدوده {1} ({2} بازه، {3} آدرس)، مدل {4}.'; en = 'Package {0}, scope {1} ({2} range(s), {3} address(es)), model {4}.' }
     'review.db'        = @{ fa = 'app.db اصلی: {0}؛ نسخهٔ پشتیبان: {1}.'; en = 'Main database {0}; backup {1}.' }
     'review.installQ'  = @{ fa = 'برای تغییر این سیستم INSTALL را تایپ کنید، یا برای لغو «c»'; en = "Type INSTALL to change this host now, or 'c' to cancel" }
     'review.installBad' = @{ fa = 'تأیید نهایی «INSTALL» نبود.'; en = "Final confirmation was not 'INSTALL'." }
@@ -269,14 +272,13 @@ $script:CoworkerTextCatalog = @{
     'verify.automatedNo' = @{ fa = 'برخی بررسی‌های خودکار نگذشتند. خطوط FAIL را ببینید؛ keeper آماده اعلام نمی‌شود.'; en = 'Automated checks did not all pass. Read the FAIL lines; the keeper is not declared ready.' }
     'pending.header'   = @{ fa = 'در انتظار: این ابزار این موارد را تأیید نمی‌کند:'; en = 'PENDING: this tool does not verify these external checks:' }
     'pending.items'    = @{ fa = 'دسترسی از میزبان دیگر درون شبکه؛ رد شدن از بیرون شبکه؛ جداسازی حساب در دو مرورگر؛ بازبینی پنهان‌سازی اطلاعات؛ ابطال اعتبار؛ همگام‌سازی واقعی و شواهد هزینه'; en = 'inside-network reachability from another host; outside-network refusal; two-browser account isolation; secret redaction review; credential revocation; actual sync and cost evidence' }
-    'adopt.summary'    = @{ fa = 'قانون فایروال موجود فقط {0} را برای پروفایل Private باز می‌کند: اولین {1}، آخرین {2}، {3} آدرس. با تأیید، همین محدوده ثبت می‌شود؛ هیچ قانون فایروالی تغییر نمی‌کند.'; en = 'The existing owned firewall rule allows {0} on the Private profile: first {1}, last {2}, {3} address(es). Adopting records this scope as approved; no firewall rule changes.' }
+    'adopt.summary'    = @{ fa = 'قانون فایروال موجود فقط {0} را برای پروفایل Private باز می‌کند: {1} بازه، {2} آدرس. با تأیید، همین محدوده ثبت می‌شود؛ هیچ قانون فایروالی تغییر نمی‌کند.'; en = 'The existing owned firewall rule allows {0} on the Private profile: {1} range(s), {2} address(es). Adopting records this scope as approved; no firewall rule changes.' }
     'adopt.question'   = @{ fa = 'این محدوده ثبت شود؟'; en = 'Adopt this scope?' }
     'adopt.done'       = @{ fa = 'محدودهٔ {0} ثبت شد.'; en = 'Adopted network scope {0}.' }
     'adopt.changed'    = @{ fa = 'قانون یا محدودهٔ موجود بعد از بررسی تغییر کرد. هیچ تغییری داده نشد.'; en = 'The rule or scope changed after review. Nothing was changed.' }
     'adopt.reason'     = @{ fa = 'پذیرش ممکن نیست: {0}'; en = 'Adoption is not possible: {0}' }
     'adopt.noRule'     = @{ fa = 'قانون فایروال مالک این نصب وجود ندارد.'; en = 'The owned firewall rule does not exist.' }
     'adopt.notOwned'   = @{ fa = 'قانون هم‌نام مالک این نصب نیست (Allow، Inbound، TCP، پورت دقیق و پروفایل Private لازم است).'; en = 'The same-name rule is not owned by this install (needs exact Allow, Inbound, TCP, port and Private profile).' }
-    'adopt.multiple'   = @{ fa = 'قانون مالک بیش از یک آدرس راه دور دارد.'; en = 'The owned rule lists more than one remote address.' }
     'adopt.notCovered' = @{ fa = 'سیاست مؤثر فایروال این محدوده را برای پورت تأیید نمی‌کند (ممکن است Block یا قاعدهٔ دیگری در کار باشد).'; en = 'Effective firewall policy does not cover this scope on the port (a Block or other rule may apply).' }
     'adopt.foreign'    = @{ fa = 'دسترسی خارجی یا گسترده‌تر روی همین پورت وجود دارد.'; en = 'Foreign or wider access exists on the same port.' }
     'guided.fingerprintNote' = @{ fa = 'اثرانگشت شامل وضعیت SCM، ACL پوشه‌ها، زیرشبکه‌های Private و داده‌های باقی‌مانده است.'; en = 'The fingerprint covers SCM state, folder ACLs, connected Private subnets and retained data.' }
@@ -821,28 +823,23 @@ function Get-CoworkerOwnedFirewallSnapshot {
 
 # Pure: an existing install may only adopt the owned rule's scope when the real
 # ownership predicate holds, the effective policy covers exactly that scope on the
-# port, nothing wider is exposed, and the scope sits in a connected Private subnet.
+# port, nothing wider is exposed, and every remote token lies inside RFC1918
+# (the strict scope parser).
 function Get-CoworkerAdoptionCandidate {
     param(
         [AllowNull()] [pscustomobject] $Snapshot,
-        [AllowEmptyCollection()] [object[]] $Adapters = @(),
         [bool] $PortCovered = $false,
         [bool] $ForeignExposed = $true
     )
     $refuse = { param($Key) [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = $Key } }
     if ($null -eq $Snapshot) { return & $refuse 'adopt.noRule' }
     if (-not $Snapshot.Owned) { return & $refuse 'adopt.notOwned' }
-    $tokens = @($Snapshot.RemoteAddress)
-    if ($tokens.Count -ne 1) { return & $refuse 'adopt.multiple' }
+    $tokens = @($Snapshot.RemoteAddress | ForEach-Object { "$_" })
     try {
-        $scope = ConvertTo-CoworkerNetworkScope -Text ([string]$tokens[0])
+        $scope = ConvertTo-CoworkerNetworkScope -Text ($tokens -join ',')
     }
     catch {
         return [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = ''; Reason = $_.Exception.Message }
-    }
-    $subnet = Test-CoworkerScopeInConnectedPrivateSubnet -Scope $scope -Adapters $Adapters
-    if (-not $subnet.Ok) {
-        return [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = ''; Reason = $subnet.Reason }
     }
     if (-not $PortCovered) { return & $refuse 'adopt.notCovered' }
     if ($ForeignExposed) { return & $refuse 'adopt.foreign' }
@@ -863,13 +860,11 @@ function Get-CoworkerAdoptionCandidateForLayout {
     if ($null -eq $snapshot -or -not $snapshot.Owned) {
         return Get-CoworkerAdoptionCandidate -Snapshot $snapshot
     }
-    $adapters = @(Get-CoworkerConnectedIPv4Adapters)
-    $tokens = @($snapshot.RemoteAddress)
-    if ($tokens.Count -ne 1) { return Get-CoworkerAdoptionCandidate -Snapshot $snapshot -Adapters $adapters }
-    try { $scope = ConvertTo-CoworkerNetworkScope -Text ([string]$tokens[0]) }
+    $tokens = @($snapshot.RemoteAddress | ForEach-Object { "$_" })
+    try { $scope = ConvertTo-CoworkerNetworkScope -Text ($tokens -join ',') }
     catch { return [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = ''; Reason = $_.Exception.Message } }
     $evidence = Get-CoworkerAdoptionEvidence -Layout $Layout -ScopeCanonical $scope.Canonical
-    return Get-CoworkerAdoptionCandidate -Snapshot $snapshot -Adapters $adapters `
+    return Get-CoworkerAdoptionCandidate -Snapshot $snapshot `
         -PortCovered $evidence.PortCovered -ForeignExposed $evidence.ForeignExposed
 }
 
@@ -1121,19 +1116,17 @@ function Write-CoworkerMenu {
 }
 
 # ---------------------------------------------------------------------------
-# Network scope prompt: one host, one CIDR, or one a-b range (<=256), inside one
-# connected Private subnet. The first, last and count are shown before approval.
+# Network scope prompt: comma-separated hosts, CIDRs or a-b ranges, or the
+# keyword private, every entry inside RFC1918 space. The merged canonical scope,
+# range count and address count are shown before approval.
 # ---------------------------------------------------------------------------
 
 function Read-CoworkerNetworkScope {
-    param([Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Adapters)
     for ($attempt = 1; $attempt -le $script:ManagerMaxScopeAttempts; $attempt++) {
         $text = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'guided.scopePrompt')
         try {
             $scope = ConvertTo-CoworkerNetworkScope -Text $text
-            $subnet = Test-CoworkerScopeInConnectedPrivateSubnet -Scope $scope -Adapters $Adapters
-            if (-not $subnet.Ok) { throw $subnet.Reason }
-            Write-Host (Get-CoworkerText -Key 'guided.scopeOk' -Arguments @($scope.Canonical, $scope.First, $scope.Last, $scope.Count, $subnet.Subnet))
+            Write-Host (Get-CoworkerText -Key 'guided.scopeOk' -Arguments @($scope.Canonical, $scope.RangeCount, $scope.Count))
             return $scope
         }
         catch {
@@ -1815,7 +1808,7 @@ function Invoke-CoworkerScopeAdoptionOperation {
         [Parameter(Mandatory)] [pscustomobject] $Candidate
     )
     $scope = $Candidate.Scope
-    Write-Host (Get-CoworkerText -Key 'adopt.summary' -Arguments @($scope.Canonical, $scope.First, $scope.Last, $scope.Count))
+    Write-Host (Get-CoworkerText -Key 'adopt.summary' -Arguments @($scope.Canonical, $scope.RangeCount, $scope.Count))
     try {
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'adopt.question')
     }
@@ -2895,11 +2888,18 @@ function Restore-CoworkerPreviousScope {
     }
 }
 
-# One location, resolved in order. A valid candidate is accepted without a prompt. Otherwise the operator
-# is asked up to $script:ManagerMaxPromptAttempts times, and a refusal prints its sanitized reason. Running
-# out of attempts prints every checked path with the fix, then cancels. The default candidate is derived from
-# the incumbent .env WORK_DIR, so it is printed only after Get-CoworkerSanitizedText (secret-shaped text is
-# redacted and control characters are replaced); validator reasons and checked paths take the same route.
+# Prompt keys of each location, by the Id that the summary rows and the confirmation use.
+$script:CoworkerLocationKeys = @{
+    incumbent  = @{ Label = 'loc.labelIncumbent'; Prompt = 'loc.incumbentPrompt'; Fix = 'loc.fixIncumbent' }
+    mainDb     = @{ Label = 'loc.labelMainDb'; Prompt = 'loc.mainDbPrompt'; Fix = 'loc.fixMainDb' }
+    configRoot = @{ Label = 'loc.labelConfigRoot'; Prompt = 'loc.configRootPrompt'; Fix = 'loc.fixConfigRoot' }
+    appRoot    = @{ Label = 'loc.labelAppRoot'; Prompt = 'loc.appRootPrompt'; Fix = 'loc.fixAppRoot' }
+}
+
+# One location, resolved in order. A valid candidate is accepted without a prompt; otherwise its reason is
+# printed and Read-CoworkerLocationAnswer asks for it. The default candidate is derived from the incumbent
+# .env WORK_DIR, so it is printed only after Get-CoworkerSanitizedText (secret-shaped text is redacted and
+# control characters are replaced); validator reasons and checked paths take the same route.
 function Resolve-CoworkerLocationValue {
     param(
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $Candidate,
@@ -2909,16 +2909,28 @@ function Resolve-CoworkerLocationValue {
         [Parameter(Mandatory)] [string] $FixKey,
         [Parameter(Mandatory)] [scriptblock] $Validate
     )
-    $label = Get-CoworkerText -Key $LabelKey
-    $checked = [System.Collections.Generic.List[string]]::new()
-    $checked.Add($Candidate)
     try {
         return [pscustomobject]@{ Value = (& $Validate $Candidate); Source = $CandidateSource }
     }
     catch {
         $shown = if ($Candidate) { Get-CoworkerSanitizedText -Text $Candidate } else { Get-CoworkerText -Key 'loc.none' }
-        Write-CoworkerText -Key 'loc.defaultInvalid' -Arguments @($label, $shown, (Get-CoworkerSanitizedText -Text (Get-CoworkerReasonText -Exception $_.Exception))) -Color 'Yellow'
+        Write-CoworkerText -Key 'loc.defaultInvalid' -Arguments @((Get-CoworkerText -Key $LabelKey), $shown, (Get-CoworkerSanitizedText -Text (Get-CoworkerReasonText -Exception $_.Exception))) -Color 'Yellow'
     }
+    return Read-CoworkerLocationAnswer -LabelKey $LabelKey -PromptKey $PromptKey -FixKey $FixKey -Validate $Validate -AlreadyChecked @($Candidate)
+}
+
+# Asks for one location up to $script:ManagerMaxPromptAttempts times; a refusal prints its sanitized reason.
+# Running out of attempts prints every checked path (AlreadyChecked first) with the fix, then cancels.
+function Read-CoworkerLocationAnswer {
+    param(
+        [Parameter(Mandatory)] [string] $LabelKey,
+        [Parameter(Mandatory)] [string] $PromptKey,
+        [Parameter(Mandatory)] [string] $FixKey,
+        [Parameter(Mandatory)] [scriptblock] $Validate,
+        [string[]] $AlreadyChecked = @()
+    )
+    $checked = [System.Collections.Generic.List[string]]::new()
+    foreach ($previous in $AlreadyChecked) { $checked.Add($previous) }
     for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts; $attempt++) {
         $answer = Read-CoworkerLine -Prompt (Get-CoworkerText -Key $PromptKey)
         $checked.Add($answer)
@@ -2929,15 +2941,42 @@ function Resolve-CoworkerLocationValue {
             Write-CoworkerText -Key 'loc.refused' -Arguments @((Get-CoworkerSanitizedText -Text (Get-CoworkerReasonText -Exception $_.Exception))) -Color 'Yellow'
         }
     }
+    $label = Get-CoworkerText -Key $LabelKey
     $paths = @($checked | Where-Object { $_ })
     $pathText = if ($paths.Count) { Get-CoworkerSanitizedText -Text ($paths -join ', ') } else { Get-CoworkerText -Key 'loc.none' }
     Write-CoworkerText -Key 'loc.gaveUp' -Arguments @($label, $pathText, (Get-CoworkerText -Key $FixKey)) -Color 'Red'
     throw [System.OperationCanceledException]::new($label)
 }
 
+# Summary rows in the fixed order that numbers them at the confirmation: incumbent folder, Main database,
+# data folder, app folder. Sources holds the raw record/default/entered value of each location by Id.
+function New-CoworkerLocationSummary {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [string] $MainDatabase,
+        [Parameter(Mandatory)] [hashtable] $Sources
+    )
+    $sourceKeys = @{ record = 'loc.sourceRecord'; default = 'loc.sourceDefault'; entered = 'loc.sourceEntered' }
+    $paths = [ordered]@{
+        incumbent  = [string]$Layout.IncumbentAppRoot
+        mainDb     = $MainDatabase
+        configRoot = [string]$Layout.ConfigRoot
+        appRoot    = [string]$Layout.AppRoot
+    }
+    return @(foreach ($id in $paths.Keys) {
+            [pscustomobject]@{
+                Id     = $id
+                Label  = (Get-CoworkerText -Key $script:CoworkerLocationKeys[$id].Label)
+                Path   = $paths[$id]
+                Source = (Get-CoworkerText -Key $sourceKeys[$Sources[$id]])
+            }
+        })
+}
+
 # Resolves the incumbent folder, then the coworker app folder, then the Main database inside its WORK_DIR,
-# then the coworker data folder. Each validator sees the layout as resolved so far. Returns the resolved layout, the Main
-# database, the WORK_DIR, whether ConfigRoot changed (the caller recomputes status), and summary rows.
+# then the coworker data folder. Each validator sees the layout as resolved so far. Returns the resolved
+# layout, the Main database, the incumbent inspection and WORK_DIR, the source of each location, and the
+# summary rows that Confirm-CoworkerInstallLocations numbers.
 function Resolve-CoworkerInstallLocations {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Layout,
@@ -2945,7 +2984,6 @@ function Resolve-CoworkerInstallLocations {
     )
     $parserPath = Get-CoworkerBundledParserPath -Generation $Generation
     $recordedSource = if ($script:CoworkerLocationsFromRecord) { 'record' } else { 'default' }
-    $sourceKeys = @{ record = 'loc.sourceRecord'; default = 'loc.sourceDefault'; entered = 'loc.sourceEntered' }
     $resolved = $Layout | Select-Object *
 
     $incumbent = Resolve-CoworkerLocationValue -Candidate ([string]$resolved.IncumbentAppRoot) -CandidateSource $recordedSource `
@@ -2977,19 +3015,221 @@ function Resolve-CoworkerInstallLocations {
         -Validate { param($Path) Assert-CoworkerConfigRootChoice -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir }
     $resolved.ConfigRoot = $configRoot.Value
 
-    $summary = @(
-        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelIncumbent'); Path = $incumbent.Value.Path; Source = (Get-CoworkerText -Key $sourceKeys[$incumbent.Source]) }
-        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelMainDb'); Path = $mainDatabase.Value; Source = (Get-CoworkerText -Key $sourceKeys[$mainDatabase.Source]) }
-        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelConfigRoot'); Path = $configRoot.Value; Source = (Get-CoworkerText -Key $sourceKeys[$configRoot.Source]) }
-        [pscustomobject]@{ Label = (Get-CoworkerText -Key 'loc.labelAppRoot'); Path = $appRoot.Value; Source = (Get-CoworkerText -Key $sourceKeys[$appRoot.Source]) }
-    )
+    $sources = @{ incumbent = $incumbent.Source; mainDb = $mainDatabase.Source; configRoot = $configRoot.Source; appRoot = $appRoot.Source }
     return [pscustomobject]@{
-        Layout            = $resolved
-        AppRootChanged    = -not [string]::Equals([string]$resolved.AppRoot, [string]$Layout.AppRoot, [StringComparison]::OrdinalIgnoreCase)
-        ConfigRootChanged = -not [string]::Equals([string]$resolved.ConfigRoot, [string]$Layout.ConfigRoot, [StringComparison]::OrdinalIgnoreCase)
-        MainDatabase      = [string]$mainDatabase.Value
-        IncumbentWorkDir  = [string]$inspection.IncumbentWorkDir
-        Summary           = $summary
+        Layout           = $resolved
+        MainDatabase     = [string]$mainDatabase.Value
+        IncumbentWorkDir = [string]$inspection.IncumbentWorkDir
+        Inspection       = $inspection
+        Sources          = $sources
+        Summary          = (New-CoworkerLocationSummary -Layout $resolved -MainDatabase ([string]$mainDatabase.Value) -Sources $sources)
+    }
+}
+
+function Write-CoworkerLocationSummary {
+    param([Parameter(Mandatory)] [object[]] $Summary)
+    Write-CoworkerText -Key 'loc.heading'
+    for ($index = 0; $index -lt $Summary.Count; $index++) {
+        $row = $Summary[$index]
+        Write-CoworkerText -Key 'loc.summary' -Arguments @(($index + 1), $row.Label, (Get-CoworkerSanitizedText -Text $row.Path), $row.Source)
+    }
+    Write-CoworkerText -Key 'loc.confirmNote'
+}
+
+# What a new incumbent folder does to the folders that depend on it. A default app folder or Main database is
+# derived again for the new incumbent, so no folder keeps a default label it no longer has. A record or entered
+# app folder must still fit, or the incumbent is refused and asked again. A record or entered Main database is
+# kept while it fits the new WORK_DIR, otherwise the new default replaces it. A new default that does not fit
+# is not a refusal: the caller shows it with its reason and asks for it. When every folder fits, the
+# four-folder check runs here as well, so its refusal also asks for the incumbent again.
+function Get-CoworkerIncumbentChange {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Locations,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
+        [Parameter(Mandatory)] [string] $ParserPath
+    )
+    $appSource = [string]$Locations.Sources['appRoot']
+    # A default app folder is derived again from the new incumbent below, so the old one must not refuse it;
+    # the new default is checked against the incumbent there and by the four-folder check.
+    $choiceLayout = $Locations.Layout | Select-Object *
+    if ($appSource -ceq 'default') { $choiceLayout.AppRoot = '' }
+    $choice = Assert-CoworkerIncumbentFolderChoice -Path $Path -Layout $choiceLayout -ParserPath $ParserPath
+    $layout = $Locations.Layout | Select-Object *
+    $layout.IncumbentAppRoot = $choice.Path
+    $layout.IncumbentEnvPath = Join-Path $choice.Path '.env'
+    $workDir = [string]$choice.Inspection.IncumbentWorkDir
+
+    $appFits = $true
+    if ($appSource -ceq 'default') {
+        $appCandidate = [string](Get-CoworkerDefaultAppRootFor -IncumbentAppRoot $choice.Path)
+        try { $appCandidate = Assert-CoworkerAppRootChoice -Path $appCandidate -Layout $layout -IncumbentWorkDir $workDir }
+        catch { $appFits = $false }
+    }
+    else {
+        $appCandidate = Assert-CoworkerAppRootChoice -Path ([string]$Locations.Layout.AppRoot) -Layout $layout -IncumbentWorkDir $workDir
+    }
+    # A default app folder that does not fit is left out of the overlap checks; it is asked for afterwards.
+    $layout.AppRoot = if ($appFits) { $appCandidate } else { '' }
+    Assert-CoworkerConfigRootChoice -Path ([string]$layout.ConfigRoot) -Layout $layout -IncumbentWorkDir $workDir | Out-Null
+
+    $mainSource = [string]$Locations.Sources['mainDb']
+    $mainCandidate = [string]$choice.Inspection.DefaultDatabasePath
+    if ($mainSource -cne 'default') {
+        try { $mainCandidate = Assert-CoworkerMainDatabaseLocation -Path ([string]$Locations.MainDatabase) -Layout $layout -IncumbentWorkDir $workDir }
+        catch { $mainSource = 'default' }
+    }
+    $mainFits = $true
+    try { Assert-CoworkerMainDatabaseLocation -Path $mainCandidate -Layout $layout -IncumbentWorkDir $workDir | Out-Null }
+    catch { $mainFits = $false }
+    if ($appFits -and $mainFits) {
+        Assert-CoworkerInstallLocations -Layout $layout -MainDatabasePath $mainCandidate -IncumbentWorkDir $workDir -ParserPath $ParserPath
+    }
+    $layout.AppRoot = $appCandidate
+    return [pscustomobject]@{
+        Layout        = $layout
+        Inspection    = $choice.Inspection
+        WorkDir       = $workDir
+        AppCandidate  = $appCandidate
+        AppSource     = $appSource
+        MainCandidate = $mainCandidate
+        MainSource    = $mainSource
+    }
+}
+
+# Changes one location picked at the confirmation. The answer must pass its own rule and then the same
+# four-folder check that review and the lock run, against the other current folders, so a cross-folder
+# conflict is refused here and asked again instead of failing later. A new incumbent folder moves WORK_DIR
+# and the defaults derived from it; Get-CoworkerIncumbentChange decides what follows it. Returns new
+# locations; the input is unchanged.
+function Update-CoworkerInstallLocation {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Locations,
+        [Parameter(Mandatory)] [ValidateSet('incumbent', 'mainDb', 'configRoot', 'appRoot')] [string] $Id,
+        [Parameter(Mandatory)] [pscustomobject] $Generation
+    )
+    $parserPath = Get-CoworkerBundledParserPath -Generation $Generation
+    $keys = $script:CoworkerLocationKeys[$Id]
+    $layout = $Locations.Layout | Select-Object *
+    $mainDatabase = [string]$Locations.MainDatabase
+    $workDir = [string]$Locations.IncumbentWorkDir
+    $inspection = $Locations.Inspection
+    $sources = $Locations.Sources.Clone()
+
+    switch ($Id) {
+        'appRoot' {
+            $answer = Read-CoworkerLocationAnswer -LabelKey $keys.Label -PromptKey $keys.Prompt -FixKey $keys.Fix -Validate {
+                param($Path)
+                $value = Assert-CoworkerAppRootChoice -Path $Path -Layout $Locations.Layout -IncumbentWorkDir $Locations.IncumbentWorkDir
+                $probe = $Locations.Layout | Select-Object *
+                $probe.AppRoot = $value
+                Assert-CoworkerInstallLocations -Layout $probe -MainDatabasePath $Locations.MainDatabase -IncumbentWorkDir $Locations.IncumbentWorkDir -ParserPath $parserPath
+                $value
+            }
+            $layout.AppRoot = $answer.Value
+        }
+        'configRoot' {
+            $answer = Read-CoworkerLocationAnswer -LabelKey $keys.Label -PromptKey $keys.Prompt -FixKey $keys.Fix -Validate {
+                param($Path)
+                $value = Assert-CoworkerConfigRootChoice -Path $Path -Layout $Locations.Layout -IncumbentWorkDir $Locations.IncumbentWorkDir
+                $probe = $Locations.Layout | Select-Object *
+                $probe.ConfigRoot = $value
+                Assert-CoworkerInstallLocations -Layout $probe -MainDatabasePath $Locations.MainDatabase -IncumbentWorkDir $Locations.IncumbentWorkDir -ParserPath $parserPath
+                $value
+            }
+            $layout.ConfigRoot = $answer.Value
+        }
+        'mainDb' {
+            $answer = Read-CoworkerLocationAnswer -LabelKey $keys.Label -PromptKey $keys.Prompt -FixKey $keys.Fix -Validate {
+                param($Path)
+                $value = Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $Locations.Layout -IncumbentWorkDir $Locations.IncumbentWorkDir
+                Assert-CoworkerInstallLocations -Layout $Locations.Layout -MainDatabasePath $value -IncumbentWorkDir $Locations.IncumbentWorkDir -ParserPath $parserPath
+                $value
+            }
+            $mainDatabase = [string]$answer.Value
+        }
+        'incumbent' {
+            $answer = Read-CoworkerLocationAnswer -LabelKey $keys.Label -PromptKey $keys.Prompt -FixKey $keys.Fix -Validate {
+                param($Path)
+                Get-CoworkerIncumbentChange -Locations $Locations -Path $Path -ParserPath $parserPath
+            }
+            $change = $answer.Value
+            $layout = $change.Layout
+            $inspection = $change.Inspection
+            $workDir = $change.WorkDir
+
+            # The candidates below were checked inside the incumbent validator; one that did not fit there
+            # is shown with its reason here and asked for, the same way the first resolution does it.
+            $appKeys = $script:CoworkerLocationKeys['appRoot']
+            $appRoot = Resolve-CoworkerLocationValue -Candidate $change.AppCandidate -CandidateSource $change.AppSource `
+                -LabelKey $appKeys.Label -PromptKey $appKeys.Prompt -FixKey $appKeys.Fix -Validate {
+                param($Path)
+                $value = Assert-CoworkerAppRootChoice -Path $Path -Layout $layout -IncumbentWorkDir $workDir
+                $probe = $layout | Select-Object *
+                $probe.AppRoot = $value
+                Assert-CoworkerConfigRootChoice -Path $probe.ConfigRoot -Layout $probe -IncumbentWorkDir $workDir | Out-Null
+                $value
+            }
+            $layout.AppRoot = $appRoot.Value
+            $sources['appRoot'] = $appRoot.Source
+
+            $mainKeys = $script:CoworkerLocationKeys['mainDb']
+            $database = Resolve-CoworkerLocationValue -Candidate $change.MainCandidate -CandidateSource $change.MainSource `
+                -LabelKey $mainKeys.Label -PromptKey $mainKeys.Prompt -FixKey $mainKeys.Fix -Validate {
+                param($Path)
+                $value = Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $layout -IncumbentWorkDir $workDir
+                Assert-CoworkerInstallLocations -Layout $layout -MainDatabasePath $value -IncumbentWorkDir $workDir -ParserPath $parserPath
+                $value
+            }
+            $mainDatabase = [string]$database.Value
+            $sources['mainDb'] = $database.Source
+
+            # Guard only: every value above already passed this check, so a refusal here means a folder
+            # changed on disk meanwhile and the install stops.
+            Assert-CoworkerInstallLocations -Layout $layout -MainDatabasePath $mainDatabase -IncumbentWorkDir $workDir -ParserPath $parserPath
+        }
+    }
+    $sources[$Id] = 'entered'
+    return [pscustomobject]@{
+        Layout           = $layout
+        MainDatabase     = $mainDatabase
+        IncumbentWorkDir = $workDir
+        Inspection       = $inspection
+        Sources          = $sources
+        Summary          = (New-CoworkerLocationSummary -Layout $layout -MainDatabase $mainDatabase -Sources $sources)
+    }
+}
+
+# Lists the four folders numbered and asks the operator to accept them or change one by number, so a folder
+# taken from a default or the record is confirmed, never used unseen. Typed 'yes' accepts; any other answer
+# re-asks, and too many in a row cancel, so an ambiguous answer never counts as consent. Changes are not
+# capped: each one needs a valid typed path. Returns the accepted locations.
+function Confirm-CoworkerInstallLocations {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Locations,
+        [Parameter(Mandatory)] [pscustomobject] $Generation
+    )
+    $current = $Locations
+    $invalidAnswers = 0
+    $showList = $true
+    while ($true) {
+        if ($showList) {
+            Write-CoworkerLocationSummary -Summary $current.Summary
+            $showList = $false
+        }
+        $count = @($current.Summary).Count
+        $answer = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'loc.confirmPrompt' -Arguments @($count))
+        if ($answer -ceq 'yes') { return $current }
+        if ($answer -cin @(1..$count | ForEach-Object { [string]$_ })) {
+            $current = Update-CoworkerInstallLocation -Locations $current -Id $current.Summary[[int]$answer - 1].Id -Generation $Generation
+            $invalidAnswers = 0
+            $showList = $true
+            continue
+        }
+        Write-CoworkerText -Key 'loc.confirmInvalid' -Arguments @($count) -Color 'Yellow'
+        $invalidAnswers++
+        if ($invalidAnswers -ge $script:ManagerMaxPromptAttempts) {
+            throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'prompt.noApproval'))
+        }
     }
 }
 
@@ -3008,17 +3248,18 @@ function Invoke-CoworkerGuidedInstall {
         Assert-CoworkerInteractiveConsole
 
         $locations = Resolve-CoworkerInstallLocations -Layout $Layout -Generation $Generation
+        $locations = Confirm-CoworkerInstallLocations -Locations $locations -Generation $Generation
+        # The state was read for the layout passed in; the confirmed folders decide it from here on.
+        $statusLayout = $Layout
         $Layout = $locations.Layout
-        if ($locations.ConfigRootChanged -or $locations.AppRootChanged) {
+        $appRootChanged = -not [string]::Equals([string]$Layout.AppRoot, [string]$statusLayout.AppRoot, [StringComparison]::OrdinalIgnoreCase)
+        $configRootChanged = -not [string]::Equals([string]$Layout.ConfigRoot, [string]$statusLayout.ConfigRoot, [StringComparison]::OrdinalIgnoreCase)
+        if ($appRootChanged -or $configRootChanged) {
             $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
             if ($status.State -notin @('CleanInstall', 'RetainedData')) {
                 Write-CoworkerText -Key 'op.refusedState' -Arguments @($status.State) -Color 'Red'
                 return 1
             }
-        }
-        Write-CoworkerText -Key 'loc.heading'
-        foreach ($row in $locations.Summary) {
-            Write-CoworkerText -Key 'loc.summary' -Arguments @($row.Label, $row.Path, $row.Source)
         }
 
         Write-Host ''
@@ -3057,7 +3298,7 @@ function Invoke-CoworkerGuidedInstall {
         Assert-CoworkerInstallDestination -Layout $Layout -MainDatabasePath $mainDatabase `
             -IncumbentWorkDir $inspection.IncumbentWorkDir -IncumbentAppPort $inspection.IncumbentAppPort
 
-        $scope = Read-CoworkerNetworkScope -Adapters (Get-CoworkerConnectedIPv4Adapters)
+        $scope = Read-CoworkerNetworkScope
         $exposure = Get-CoworkerForeignExposure -Port $Layout.Port -AllowedRemoteAddress $scope.Canonical
         if ($exposure.Exposed) {
             $details = (@($exposure.Hits) | ForEach-Object { "$($_.Name): $($_.Reason)" }) -join ' | '
@@ -3109,7 +3350,7 @@ function Invoke-CoworkerGuidedInstall {
         Write-Host ''
         Write-CoworkerText -Key 'review.heading' -Arguments @($fingerprint) -Color 'Cyan'
         Write-CoworkerText -Key 'guided.fingerprintNote'
-        Write-CoworkerText -Key 'review.summary' -Arguments @($Package.Tag, $scope.Canonical, $scope.First, $scope.Last, $scope.Count, $pricingModel)
+        Write-CoworkerText -Key 'review.summary' -Arguments @($Package.Tag, $scope.Canonical, $scope.RangeCount, $scope.Count, $pricingModel)
         Write-CoworkerText -Key 'review.db' -Arguments @($mainDatabase, $mainBackup)
         $typed = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'review.installQ')
         if ($typed -cne 'INSTALL') { throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'review.installBad')) }

@@ -497,6 +497,12 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($source -match 'Assert-CoworkerRegisteredService -ExpectedPathName \$binPath') 'PathName/StartName not verified'
         Expect ($source -match 'Assert-CoworkerNoForeignExposure') 'exposure probe missing'
     }
+    Check 'Register: firewall scope is compared as an address set and passed as token arrays' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Register-CoworkerKeeperService.ps1') -Raw
+        Expect ($source -match 'Test-CoworkerRemoteAddressSetEqual') 'set comparison missing'
+        Expect ($source -match '-RemoteAddress \(Get-CoworkerScopeTokens') 'token array missing'
+        Expect ($source -notmatch '-RemoteAddress \$script:CoworkerAllowedRemoteAddress') 'joined string still passed to the firewall'
+    }
     Check 'Install: secrets, preflight and approval all precede the journal' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
         $journalAt = $source.IndexOf("Start-CoworkerJournal -Operation 'install'")

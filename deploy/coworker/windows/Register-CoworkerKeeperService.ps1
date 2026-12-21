@@ -345,7 +345,6 @@ try {
     $ourRuleOwned = $false
     if ($ourRule) {
         $addrFilter = $ourRule | Get-NetFirewallAddressFilter
-        $actualRemote = @($addrFilter.RemoteAddress) -join ','
         $portFilter = $ourRule | Get-NetFirewallPortFilter
         # One shared predicate across Register and Uninstall — a divergence
         # means one script reconciles a rule the other refuses to remove.
@@ -362,7 +361,7 @@ try {
             $ourRule.Action -eq 'Allow' -and
             $ourRule.Enabled -eq 'True' -and
             $ourRule.Profile -eq 'Private' -and
-            $actualRemote -eq $script:CoworkerAllowedRemoteAddress -and
+            (Test-CoworkerRemoteAddressSetEqual -Actual @($addrFilter.RemoteAddress) -Expected $script:CoworkerAllowedRemoteAddress) -and
             ((@($portFilter.LocalPort) -join ',') -eq "$($script:CoworkerPort)")
         )
     }
@@ -416,7 +415,7 @@ try {
             $TransactionState['FwSnapshot'] = $script:ruleSnapshot
         }
         $ourRule | Set-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -Profile Private `
-            -Protocol TCP -LocalPort $script:CoworkerPort -RemoteAddress $script:CoworkerAllowedRemoteAddress `
+            -Protocol TCP -LocalPort $script:CoworkerPort -RemoteAddress (Get-CoworkerScopeTokens -Scope $script:CoworkerAllowedRemoteAddress) `
             -RemotePort Any -LocalAddress Any `
             -ErrorAction Stop | Out-Null
         if (-not (Test-CoworkerPortCovered)) {
@@ -435,7 +434,7 @@ try {
         # install.
         $script:createdFirewallRule = New-NetFirewallRule -Name $ruleName -DisplayName 'CPA Usage Keeper Coworker' `
             -Direction Inbound -Protocol TCP -LocalPort $script:CoworkerPort `
-            -RemoteAddress $script:CoworkerAllowedRemoteAddress `
+            -RemoteAddress (Get-CoworkerScopeTokens -Scope $script:CoworkerAllowedRemoteAddress) `
             -Action Allow -Profile Private -ErrorAction Stop
         # Creation is a FACT this invocation can prove — record it in-process,
         # never inferred afterwards from a name probe.
