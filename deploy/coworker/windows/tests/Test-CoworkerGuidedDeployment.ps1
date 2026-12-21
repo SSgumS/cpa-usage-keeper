@@ -66,7 +66,7 @@ function New-SqliteFixture {
 function New-TestLayout {
     param([string] $Root)
     return [pscustomobject]@{
-        AppRoot          = (Join-Path $Root 'app')
+        AppRoot          = (Join-Path $Root 'cpa-usage-keeper-coworker')
         ConfigRoot       = (Join-Path (Join-Path $Root 'profile') '.cpa-usage-keeper-coworker')
         IncumbentAppRoot = (Join-Path $Root 'incumbent')
         IncumbentEnvPath = (Join-Path (Join-Path $Root 'incumbent') '.env')
@@ -133,6 +133,7 @@ function New-TestPackage {
     $script:WinSWSha256 = $winswHash
     return [pscustomobject]@{
         Tag              = 'v2.2.2-coworker-beta01'
+        Language         = 'fa'
         Sha256           = ('b' * 64)
         SourcePath       = (Join-Path $Root 'downloads/cpa.zip')
         ZipPath          = (Join-Path $staging 'cpa.zip')
@@ -279,8 +280,8 @@ Check 'sanitizer: literal secrets and secret-shaped KEY=value redacted; ordinary
     Expect ((Get-CoworkerSanitizedText -Text '' -Secrets @('x')) -eq '') 'empty text'
 }
 
-Check 'language: missing package language is fa; en accepted; others refused; fallback and unknown key rules hold' {
-    Expect ((Resolve-CoworkerLanguage -Package ([pscustomobject]@{ Tag = 'x' })) -ceq 'fa') 'default not fa'
+Check 'language: missing package language is en; en accepted; others refused; fallback and unknown key rules hold' {
+    Expect ((Resolve-CoworkerLanguage -Package ([pscustomobject]@{ Tag = 'x' })) -ceq 'en') 'default not en'
     Expect ((Resolve-CoworkerLanguage -Package ([pscustomobject]@{ Language = 'en' })) -ceq 'en') 'en refused'
     Expect-Throw { Resolve-CoworkerLanguage -Package ([pscustomobject]@{ Language = 'de' }) } 'not supported'
     Expect-Throw { Resolve-CoworkerLanguage -Package ([pscustomobject]@{ Language = 'EN' }) } 'not supported'
@@ -372,7 +373,7 @@ Check 'layout: Import then Get-CoworkerDefaultLayout reflects a newly written re
     $savedAppRoot = $script:CoworkerAppRoot
     $savedRecordPath = $script:CoworkerDeploymentLocationsPath
     $recordRoot = Join-Path $tempRoot 'layout-record'
-    $script:CoworkerAppRoot = Join-Path $recordRoot 'app'
+    $script:CoworkerAppRoot = Join-Path $recordRoot 'cpa-usage-keeper-coworker'
     $script:CoworkerDeploymentLocationsPath = Join-Path $recordRoot 'state' 'deployment-locations.json'
     try {
         $incumbent = Join-Path $recordRoot 'incumbent'
@@ -895,12 +896,18 @@ Check 'reason text: every location reason and label key has English and Persian 
         'loc.reason.configRootNotProfile', 'loc.reason.configRootParentMissing', 'loc.reason.configRootNotFolder',
         'loc.reason.configOverlapsAppRoot', 'loc.reason.configOverlapsIncumbentApp', 'loc.reason.configOverlapsWorkDir',
         'loc.reason.configOverlapsProtected',
+        'loc.reason.appRootName', 'loc.reason.appRootInProfile', 'loc.reason.appRootAcl', 'loc.reason.appOverlapsIncumbent',
+        'loc.reason.appOverlapsProtected', 'loc.reason.appNotFolder', 'loc.labelAppRoot', 'loc.appRootPrompt', 'loc.fixAppRoot', 'loc.heading',
         'loc.reasonLabel.incumbent', 'loc.reasonLabel.workDir', 'loc.reasonLabel.mainDb', 'loc.reasonLabel.configRoot'
     )
     foreach ($key in $reasonKeys) {
         Expect ($script:CoworkerTextCatalog.ContainsKey($key)) "catalog has no $key"
         Expect ([string]$script:CoworkerTextCatalog[$key]['en'] -ne '') "$key has no English text"
         Expect ([regex]::IsMatch([string]$script:CoworkerTextCatalog[$key]['fa'], '[\u0600-\u06FF]')) "$key has no Persian text"
+    }
+    foreach ($key in @('loc.reason.appRootAcl', 'loc.reason.appRootName', 'guided.create')) {
+        $placeholders = { param($language) @([regex]::Matches([string]$script:CoworkerTextCatalog[$key][$language], '\{\d\}') | ForEach-Object Value | Sort-Object -Unique) -join ',' }
+        Expect ((& $placeholders 'en') -ceq (& $placeholders 'fa')) "$key placeholders differ between English and Persian"
     }
 }
 
@@ -1120,6 +1127,7 @@ Check 'guided happy path via the menu: install under lock, receipts, verified ar
     Expect ($arguments.ApproveIncumbentDirectoryRead -eq $true) 'directory read was not approved to install'
     Expect ($arguments.PricingModel -ceq 'low') 'pricing model not passed'
     Expect ($arguments.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $fixture.MainDatabase)) 'Main database path not passed'
+    Expect ($arguments.AppRoot -ceq $fixture.Layout.AppRoot) 'coworker app folder not passed to the installer'
     Expect ($arguments.ManagementKey -is [securestring] -and $arguments.LoginPassword -is [securestring]) 'secrets not passed as SecureString'
     Expect ($call.LockDepth -ge 1) 'install ran outside the operation lock'
     Expect ($script:mock.LockDepth -eq 0) 'lock not released'
@@ -1802,7 +1810,7 @@ Check 'session: a bundle file tampered between two operations stops before the s
 Check 'session: an unreadable locations record found between operations keeps the more severe code (2) and stops' {
     $fixture = New-HappyFixture -Name 'loop-malformed-record'
     $savedState = @{
-        RecordPath = $script:CoworkerDeploymentLocationsPath; AppRoot = $script:CoworkerAppRoot
+        RecordPath = $script:CoworkerDeploymentLocationsPath; AppRoot = $script:CoworkerAppRoot; DefaultAppRoot = $script:CoworkerDefaultAppRoot
         DefaultConfigRoot = $script:CoworkerDefaultConfigRoot; DefaultIncumbentAppRoot = $script:CoworkerDefaultIncumbentAppRoot
     }
     try {
@@ -1810,6 +1818,7 @@ Check 'session: an unreadable locations record found between operations keeps th
         # so the defaults point at this fixture's temp folders (Linux cannot resolve C:\ paths).
         $script:CoworkerDeploymentLocationsPath = Join-Path $fixture.Root 'deployment-locations.json'
         $script:CoworkerAppRoot = $fixture.Layout.AppRoot
+        $script:CoworkerDefaultAppRoot = $fixture.Layout.AppRoot
         $script:CoworkerDefaultConfigRoot = $fixture.Layout.ConfigRoot
         $script:CoworkerDefaultIncumbentAppRoot = $fixture.Layout.IncumbentAppRoot
         $script:corruptRecordPath = $script:CoworkerDeploymentLocationsPath
@@ -1824,6 +1833,7 @@ Check 'session: an unreadable locations record found between operations keeps th
     finally {
         $script:CoworkerDeploymentLocationsPath = $savedState.RecordPath
         $script:CoworkerAppRoot = $savedState.AppRoot
+        $script:CoworkerDefaultAppRoot = $savedState.DefaultAppRoot
         $script:CoworkerDefaultConfigRoot = $savedState.DefaultConfigRoot
         $script:CoworkerDefaultIncumbentAppRoot = $savedState.DefaultIncumbentAppRoot
         Import-CoworkerDeploymentLocations -Path $savedState.RecordPath
@@ -1831,19 +1841,48 @@ Check 'session: an unreadable locations record found between operations keeps th
     }
 }
 
-Check 'language: fa is the default; en package language prints English only' {
+Check 'language: en is the default; fa package language prints Persian' {
     $fixture = New-HappyFixture -Name 'language'
     $fa = Get-CoworkerText -Key 'status.state' -Arguments @('x') -Language 'fa'
     $en = Get-CoworkerText -Key 'status.state' -Arguments @('x') -Language 'en'
     Set-SessionAnswers -Items @('0')
-    $faOutput = (& { Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout } *>&1) | Out-String
-    Expect ($faOutput.Contains((Get-CoworkerText -Key 'status.state' -Arguments @((Get-CoworkerText -Key 'state.CleanInstall' -Language 'fa')) -Language 'fa'))) 'default output not Persian'
-    $englishPackage = $fixture.Package | Select-Object *
-    $englishPackage | Add-Member -NotePropertyName Language -NotePropertyValue 'en' -Force
+    $defaultPackage = $fixture.Package | Select-Object * -ExcludeProperty Language
+    $enOutput = (& { Invoke-CoworkerManagerSession -Package $defaultPackage -Layout $fixture.Layout } *>&1) | Out-String
+    Expect ($enOutput.Contains('State: Clean install') -and -not $enOutput.Contains($fa)) 'default output not English'
+    $persianPackage = $fixture.Package
     Set-SessionAnswers -Items @('0')
-    $enOutput = (& { Invoke-CoworkerManagerSession -Package $englishPackage -Layout $fixture.Layout } *>&1) | Out-String
-    Expect ($enOutput.Contains('State: Clean install') -and -not $enOutput.Contains($fa)) 'english output not English'
+    $faOutput = (& { Invoke-CoworkerManagerSession -Package $persianPackage -Layout $fixture.Layout } *>&1) | Out-String
+    Expect ($faOutput.Contains((Get-CoworkerText -Key 'status.state' -Arguments @((Get-CoworkerText -Key 'state.CleanInstall' -Language 'fa')) -Language 'fa'))) 'persian output not Persian'
     Expect ($en -cne $fa) 'languages identical'
+}
+
+Check 'install preview: the heading frames the list as a preview, labels read as plain words, and the app folder is shown as new and separate' {
+    $why = Get-CoworkerText -Key 'guided.why' -Language 'en'
+    Expect ($why -match 'preview' -and $why -match 'Nothing has been changed') 'heading does not frame the list as a preview'
+    Expect ((Get-CoworkerText -Key 'guided.nothingYet' -Language 'en') -match 'preview only') 'closing line does not repeat that this is a preview'
+    foreach ($key in @('guided.keep', 'guided.create', 'guided.grant', 'guided.open', 'guided.not')) {
+        Expect ((Get-CoworkerText -Key $key -Arguments @('a', 'b', 'c') -Language 'en') -cnotmatch '^\s+(KEEP|CREATE|GRANT|OPEN|NOT)\s') "$key still uses a bare keyword label"
+    }
+    $create = Get-CoworkerText -Key 'guided.create' -Arguments @('svc', 'C:\app', 'C:\data') -Language 'en'
+    Expect ($create -match 'new coworker app folder C:\\app' -and $create -match 'separate from the Main Keeper folder') 'create line does not mark the app folder as new and separate'
+    Expect ((Get-CoworkerText -Key 'loc.heading' -Language 'en') -match 'Folders chosen') 'folder list heading missing'
+    foreach ($key in @('loc.heading', 'guided.why', 'guided.create', 'guided.nothingYet')) {
+        $persian = Get-CoworkerText -Key $key -Arguments @('a', 'b', 'c') -Language 'fa'
+        Expect ($persian -cne (Get-CoworkerText -Key $key -Arguments @('a', 'b', 'c') -Language 'en') -and [regex]::IsMatch($persian, '[\u0600-\u06FF]')) "$key has no Persian text"
+    }
+}
+
+Check 'install preview: printed in order folder heading, folder rows, preview heading, action rows, closing line' {
+    $fixture = New-HappyFixture -Name 'preview-order'
+    $englishPackage = $fixture.Package | Select-Object * -ExcludeProperty Language
+    Set-SessionAnswers -Items @($script:menuInstall, 'c', 'c')
+    $text = ((& { Invoke-CoworkerManagerSession -Package $englishPackage -Layout $fixture.Layout } *>&1) | Out-String)
+    $positions = foreach ($marker in @('Folders chosen for this install', 'Main Keeper folder (incumbent):', 'Coworker app folder:', 'Install preview:', 'Stays as is', 'Will create', 'Will grant', 'Will open', 'Will not do', 'This is a preview only')) {
+        $index = $text.IndexOf($marker, [StringComparison]::Ordinal)
+        Expect ($index -ge 0) "missing in the guided install output: $marker"
+        $index
+    }
+    Expect (($positions -join ',') -ceq ((@($positions) | Sort-Object) -join ',')) "preview blocks out of order: $($positions -join ',')"
 }
 
 Check 'session refuses an unsupported package language before any operation' {

@@ -65,8 +65,8 @@
     newer). Downloads that release from GitHub directly, without listing releases.
 
 .PARAMETER Language
-    'fa' (Persian) or 'en' (English). When omitted, the launcher asks at startup; Enter
-    selects Persian.
+    'en' (English) or 'fa' (Persian). When omitted, the launcher asks at startup; Enter
+    selects English.
 
 .EXAMPLE
     pwsh -NoProfile -File .\Start-CoworkerDeployment.ps1
@@ -128,7 +128,7 @@ $script:DefaultAssetDownloader = {
     Invoke-WebRequest -Uri $Url -OutFile $Destination -Headers $script:GitHubDownloadHeaders -TimeoutSec 600 -ErrorAction Stop | Out-Null
 }
 
-# Keep these strings in step with the operator guidance. Persian is the default language.
+# Keep these strings in step with the operator guidance. English is the default language.
 $script:Messages = @{
     en = @{
         SavedReasonCount            = 'the folder must hold exactly {0} and {1}'
@@ -237,9 +237,9 @@ function Resolve-CoworkerLanguage {
         if ($Language -cnotin @('fa', 'en')) { throw "Unsupported language '$Language'." }
         return $Language
     }
-    $answer = ([string] (& $Prompt 'Language / زبان: 1 = English, 2 = فارسی (Enter = فارسی)')).Trim().ToLowerInvariant()
+    $answer = ([string] (& $Prompt 'Language / زبان: 1 = English, 2 = فارسی (Enter = English)')).Trim().ToLowerInvariant()
     switch ($answer) {
-        '' { return 'fa' }
+        '' { return 'en' }
         '2' { return 'fa' }
         'fa' { return 'fa' }
         '1' { return 'en' }
@@ -298,7 +298,7 @@ function Get-CoworkerReplaceableRoots {
             try {
                 $record = [IO.File]::ReadAllText($recordPath) | ConvertFrom-Json
                 if ($record.Schema -ne 1) { throw 'unsupported schema' }
-                foreach ($field in 'ConfigRoot', 'IncumbentAppRoot') {
+                foreach ($field in 'AppRoot', 'ConfigRoot', 'IncumbentAppRoot') {
                     $value = $record.$field
                     if ($value -isnot [string] -or -not [IO.Path]::IsPathRooted($value)) { throw "field $field is not a rooted path" }
                     $roots.Add([IO.Path]::GetFullPath($value))

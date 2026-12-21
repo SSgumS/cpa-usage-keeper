@@ -698,9 +698,9 @@ param([pscustomobject] $VerifiedPackage)
         Expect ($script:promptQuestions.Count -eq 0) 'explicit language still prompted'
         Expect-Refusal -Body { Resolve-CoworkerLanguage -Language 'de' -Prompt $scriptedPrompt } -Pattern 'Unsupported language'
     }
-    Check 'language: Enter and 2 select Persian; 1 selects English; other answers are refused' {
+    Check 'language: Enter and 1 select English; 2 selects Persian; other answers are refused' {
         Set-PromptAnswers @('', '2', '1', 'fa', 'en')
-        Expect ((Resolve-CoworkerLanguage -Prompt $scriptedPrompt) -ceq 'fa') 'Enter did not default to fa'
+        Expect ((Resolve-CoworkerLanguage -Prompt $scriptedPrompt) -ceq 'en') 'Enter did not default to en'
         Expect ((Resolve-CoworkerLanguage -Prompt $scriptedPrompt) -ceq 'fa') '2 did not select fa'
         Expect ((Resolve-CoworkerLanguage -Prompt $scriptedPrompt) -ceq 'en') '1 did not select en'
         Expect ((Resolve-CoworkerLanguage -Prompt $scriptedPrompt) -ceq 'fa') 'fa answer not accepted'
@@ -762,11 +762,13 @@ param([pscustomobject] $VerifiedPackage)
         $otherProfile = Join-Path $workRoot 'other-profile'
         $otherConfigRoot = Join-Path $otherProfile '.cpa-usage-keeper-coworker'
         $otherIncumbentRoot = Join-Path $otherProfile 'cpa-usage-keeper'
-        $record = [ordered]@{ Schema = 1; ConfigRoot = $otherConfigRoot; IncumbentAppRoot = $otherIncumbentRoot }
+        $otherAppRoot = Join-Path $workRoot 'other-apps\cpa-usage-keeper-coworker'
+        $record = [ordered]@{ Schema = 1; AppRoot = $otherAppRoot; ConfigRoot = $otherConfigRoot; IncumbentAppRoot = $otherIncumbentRoot }
         [IO.File]::WriteAllText((Join-Path $stateRoot 'deployment-locations.json'), ($record | ConvertTo-Json))
         $roots = @(Get-CoworkerReplaceableRoots -ProtectedStateRoot $stateRoot)
         Expect ($roots -contains [IO.Path]::GetFullPath($otherConfigRoot)) 'recorded ConfigRoot is not a replaceable root'
         Expect ($roots -contains [IO.Path]::GetFullPath($otherIncumbentRoot)) 'recorded IncumbentAppRoot is not a replaceable root'
+        Expect ($roots -contains [IO.Path]::GetFullPath($otherAppRoot)) 'recorded AppRoot is not a replaceable root'
         $sourceZip = Join-Path $otherConfigRoot $zipName
         Expect-Refusal -Body {
             Assert-CoworkerSourceLocation -Path $sourceZip -ReplaceableRoots $roots -Language 'en'
@@ -783,11 +785,12 @@ param([pscustomobject] $VerifiedPackage)
         $stateRoot = Join-Path $workRoot 'record-malformed'
         New-Item -ItemType Directory -Path $stateRoot | Out-Null
         $recordPath = Join-Path $stateRoot 'deployment-locations.json'
-        $validRoots = @{ ConfigRoot = Join-Path $workRoot 'profile\.cpa'; IncumbentAppRoot = Join-Path $workRoot 'incumbent' }
+        $validRoots = @{ AppRoot = Join-Path $workRoot 'apps\cpa-usage-keeper-coworker'; ConfigRoot = Join-Path $workRoot 'profile\.cpa'; IncumbentAppRoot = Join-Path $workRoot 'incumbent' }
         $cases = @(
             '{ "Schema": 1, ',
             ([ordered]@{ Schema = 2; ConfigRoot = $validRoots.ConfigRoot; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
             ([ordered]@{ Schema = 1; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
+            ([ordered]@{ Schema = 1; ConfigRoot = $validRoots.ConfigRoot; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
             ([ordered]@{ Schema = 1; ConfigRoot = 42; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json),
             ([ordered]@{ Schema = 1; ConfigRoot = 'relative\.cpa-usage-keeper-coworker'; IncumbentAppRoot = $validRoots.IncumbentAppRoot } | ConvertTo-Json)
         )

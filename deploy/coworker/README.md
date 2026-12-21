@@ -102,8 +102,8 @@ recovery set and current installs remain upgradeable.
     throws or returns a malformed result, and 1 when it refuses before dispatch.
     Launcher and controller need Windows amd64, PowerShell 7 and an elevated
     interactive console; redirected input is refused. The staging folder is
-    deleted on exit. The launcher's language prompt selects `fa` (default) or
-    `en`; the language comes from the verified package.
+    deleted on exit. The launcher's language prompt selects `en` (default) or
+    `fa`; the language comes from the verified package.
 - **Controller scope.** The controller is a menu loop. Each iteration re-reads the
   recorded locations (unless a layout was passed in by a test), checks that no
   operation lock is held, shows read-only status, rebuilds the menu from that
@@ -178,17 +178,21 @@ recovery set and current installs remain upgradeable.
   live file equals the attempted candidate it writes the swap record, if it
   equals the original it only clears the attempt, and otherwise it changes
   nothing. It never changes the DLL.
-- **Deployment locations.** Three locations are not fixed: the incumbent app
-  folder (holds the incumbent `.env`), the Main database, and the coworker data
-  folder (`ConfigRoot`). The coworker app root and the protected state root
-  `C:\ProgramData\CPAUsageKeeperCoworker` stay machine constants, because the
-  journal, ACL ledger, service path and trust checks bind to them and the state
-  root anchors the record itself.
-  - **Defaults.** Incumbent folder `C:\Program Files\CLIProxyAPI\cpa-usage-keeper`;
-    Main DB `<incumbent WORK_DIR>\app.db`; `ConfigRoot` is
+- **Deployment locations.** Four locations are not fixed: the incumbent app
+  folder (holds the incumbent `.env`), the coworker app folder (`AppRoot`), the
+  Main database, and the coworker data folder (`ConfigRoot`). The protected state
+  root `C:\ProgramData\CPAUsageKeeperCoworker` stays a machine constant, because
+  the journal, ACL ledger and trust checks bind to it and it anchors the record
+  itself.
+  - **Defaults.** (The guided install derives the app folder as below; a direct
+    `Install-CoworkerKeeper.ps1` without `-AppRoot` or a record uses the machine default.)
+    Incumbent folder `C:\Program Files\CLIProxyAPI\cpa-usage-keeper`;
+    app folder `cpa-usage-keeper-coworker` beside the incumbent folder, or
+    `C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker` when that sibling
+    fails any app folder rule (profile, ACL, owner, name, link); Main DB `<incumbent WORK_DIR>\app.db`; `ConfigRoot` is
     `<user profile>\.cpa-usage-keeper-coworker`, with the profile read from the
     environment (empty profile means no default).
-  - **Asking.** The guided install resolves all three right after the state check,
+  - **Asking.** The guided install resolves all four right after the state check,
     before the first approval and before any write. A valid candidate is accepted
     without a question. An invalid one is shown with its reason and asked up to 3
     times; giving up prints every path checked and the fix, then cancels
@@ -197,7 +201,18 @@ recovery set and current installs remain upgradeable.
     change in between refuses with exit 1 before a write.
   - **Rules.** Paths must be fully qualified; UNC, `\\?\` or `\\.\` device
     prefixes and 8.3 short-name segments are refused, as is any reparse point on
-    the path and any overlap with the coworker's own roots. The `ConfigRoot` leaf
+    the path and any overlap with the coworker's own roots. The app folder
+    is named `cpa-usage-keeper-coworker`, is not a file or link, and must be outside
+    every ProfileList profile folder and `%PUBLIC%` (a user could replace the
+    service program in `Downloads`). On Windows the owner and ACL of the folder (or
+    of the parent it inherits from) and of every higher ancestor must give
+    non-administrators no write, delete or re-permission rights and no inheritable
+    write to the new folder, and every owner must be SYSTEM, Administrators or
+    TrustedInstaller. The folder is also disjoint from the incumbent folder, its
+    `WORK_DIR`, the Main DB folder and the protected state root. Every script start
+    re-validates the record, so a later ACL drift fails closed everywhere; install
+    re-proves the folder right after creating it.
+    The `ConfigRoot` leaf
     is fixed to `.cpa-usage-keeper-coworker` and its parent must be a Windows
     ProfileList entry: purge deletes `ConfigRoot` recursively and install grants
     Modify on it, so a free-form folder (for example `Documents`) would be
@@ -205,7 +220,7 @@ recovery set and current installs remain upgradeable.
     folder (which receives the service Read grant) must not be a volume root,
     a profile folder, the Windows folder, Program Files or ProgramData.
   - **Record.** `Install-CoworkerKeeper.ps1` (its `-IncumbentAppRoot`,
-    `-ConfigRoot` and `-MainSqlitePath` parameters carry the choices) writes
+    `-AppRoot`, `-ConfigRoot` and `-MainSqlitePath` parameters carry the choices) writes
     `deployment-locations.json` in `C:\ProgramData\CPAUsageKeeperCoworker`, after
     the path-safety assert and before the operation journal. The record is kept
     when the install unwinds and on uninstall, like `network-scope.json`, because
@@ -386,7 +401,7 @@ coworker override could be silently defeated.
 
 | Path | Service account rights |
 | --- | --- |
-| `<app root>\` (Program Files) | Default Program Files ACL left intact (admins write, Users read) PLUS one additive inheritable `ReadAndExecute` grant for the service SID — the virtual account is not in `Users`, so it would otherwise have nothing |
+| `<app root>\` (default Program Files; any other folder must pass the ACL check) | The folder keeps the ACL it inherits (default Program Files: admins write, Users read). Install refuses an app folder whose inherited or existing ACL lets non-administrators write, delete or re-permission it or its parent chain. PLUS one additive inheritable `ReadAndExecute` grant for the service SID — the virtual account is not in `Users`, so it would otherwise have nothing |
 | `<app root>\.env` | Protected DACL created with the file: SYSTEM+Administrators full, service SID **Read** |
 | `<config root>` (= `WORK_DIR`) | Additive inheritable **Modify** for the service SID, plus explicit **Modify** on its `logs` and `backups` subfolders — SQLite creates `app.db` and `-wal`/`-shm` here |
 | Incumbent DB directory | One additive **Read** ACE for the service SID with `ObjectInherit` and `NoPropagateInherit` (direct files only, not subfolders) — granted only with `-ApproveIncumbentDirectoryRead` after the installer lists the directory's direct file names; sidecars recreated by the incumbent inherit read |
@@ -591,7 +606,7 @@ Offline lifecycle and install safety tests use the same form:
 `pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerLifecycleSafety.ps1` and
 `pwsh -NoProfile -File deploy/coworker/windows/tests/Test-CoworkerInstallSafety.ps1`.
 The `tests/` folder is not part of the 14-file `coworker-deploy\` bundle.
-The Windows CI job runs every `windows/tests/Test-*.ps1` suite (guided,
+The Windows `coworker-suites` CI job runs every `windows/tests/Test-*.ps1` suite (guided,
 package, install, lifecycle, maintenance, plugin and Credit Manager
 compatibility) as a separate `pwsh -NoProfile -File` invocation. Command count
 check: the bundle must list exactly 14 entries (nine scripts, the controller,

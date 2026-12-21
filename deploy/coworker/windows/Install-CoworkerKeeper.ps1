@@ -45,6 +45,10 @@
     C:\Program Files\CLIProxyAPI\cpa-usage-keeper. Must be an absolute path
     with no reparse point. Recorded for every later script.
 
+.PARAMETER AppRoot
+    Coworker app folder (named cpa-usage-keeper-coworker, outside every user profile). Defaults to the recorded
+    folder, or C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker when no record exists.
+
 .PARAMETER ConfigRoot
     Coworker data folder. Defaults to .cpa-usage-keeper-coworker in the current
     user's profile. Its leaf must be .cpa-usage-keeper-coworker. Recorded for
@@ -87,6 +91,7 @@ param(
     [string] $ParserSha256,
     [string] $MainSqlitePath,
     [string] $IncumbentAppRoot,
+    [string] $AppRoot,
     [string] $ConfigRoot,
     [securestring] $ManagementKey,
     [securestring] $LoginPassword,
@@ -106,6 +111,10 @@ Assert-Administrator
 if ($PSBoundParameters.ContainsKey('IncumbentAppRoot')) {
     $script:IncumbentAppRoot = Assert-CoworkerLocationPath -Path $PSBoundParameters['IncumbentAppRoot'] -Label 'IncumbentAppRoot'
     Assert-CoworkerNoReparsePointOnPath -Path $script:IncumbentAppRoot
+}
+if ($PSBoundParameters.ContainsKey('AppRoot')) {
+    $script:CoworkerAppRoot = Assert-CoworkerAppRootValue -Path $PSBoundParameters['AppRoot'] -Label 'AppRoot'
+    Assert-CoworkerNoReparsePointOnPath -Path $script:CoworkerAppRoot
 }
 if ($PSBoundParameters.ContainsKey('ConfigRoot')) {
     $script:CoworkerConfigRoot = Assert-CoworkerLocationPath -Path $PSBoundParameters['ConfigRoot'] -Label 'ConfigRoot'
@@ -509,6 +518,15 @@ try {
         (Join-Path $script:CoworkerConfigRoot 'backups')
     )) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    # The folder may have been created by someone else between the preflight and New-Item -Force, so its owner and ACL are proven again before any payload goes in.
+    try { Assert-CoworkerAppRootValue -Path $script:CoworkerAppRoot -Label 'AppRoot' | Out-Null }
+    catch {
+        # The record names this folder and every script re-validates it, so an unsafe folder this run just created is removed rather than left to block later runs.
+        if ((Test-Path -LiteralPath $script:CoworkerAppRoot -PathType Container) -and -not @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force).Count) {
+            Remove-Item -LiteralPath $script:CoworkerAppRoot -Force -ErrorAction SilentlyContinue
+        }
+        throw
     }
     New-CoworkerProtectedDirectory -Path (Join-Path $script:CoworkerAppRoot 'versions') | Out-Null
 

@@ -575,6 +575,21 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($preflight -notmatch '-shm') 'preflight still counts the SHM sidecar'
     }
 
+    # Replaces Windows-only functions for one block, then restores the originals. The seams are
+    # visible to the functions the block calls, so the Windows branches run on a Linux host.
+    function Invoke-WithFunctionSeams {
+        param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
+        $saved = @{}
+        foreach ($name in $Seams.Keys) {
+            $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
+            Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
+        }
+        try { & $Body }
+        finally {
+            foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
+        }
+    }
+
     # --- Deployment locations record ----------------------------------------
     $originalLocationsState = @{
         AppRoot            = $script:CoworkerAppRoot
@@ -586,7 +601,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
     $locationsAbsentPath = Join-Path $locationsFixtureRoot 'absent-record.json'
     function Use-LocationsFixture {
         param([Parameter(Mandatory)] [scriptblock] $Body)
-        $script:CoworkerAppRoot = Join-Path $locationsFixtureRoot 'app'
+        $script:CoworkerAppRoot = Join-Path $locationsFixtureRoot 'cpa-usage-keeper-coworker'
         $script:CoworkerProtectedStateRoot = Join-Path $locationsFixtureRoot 'state'
         $script:CoworkerDeploymentLocationsPath = Join-Path $script:CoworkerProtectedStateRoot 'deployment-locations.json'
         # The real ProfileList never lists a temp folder, so Windows would refuse every record written with the fixture's ConfigRoot.
@@ -653,6 +668,119 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             }
         }
     }
+    Check 'app folder: a recorded custom app folder round-trips and Import applies it' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            $values.AppRoot = Join-Path (Join-Path $locationsFixtureRoot 'custom-cpa') 'cpa-usage-keeper-coworker'
+            Write-CoworkerDeploymentLocations -Locations $values
+            Expect ((Read-CoworkerDeploymentLocations).AppRoot -ceq $values.AppRoot) 'custom AppRoot did not round-trip'
+            Import-CoworkerDeploymentLocations
+            Expect ($script:CoworkerAppRoot -ceq $values.AppRoot) "Import left CoworkerAppRoot at '$($script:CoworkerAppRoot)'"
+        }
+    }
+    Check 'app folder: the name must end in cpa-usage-keeper-coworker and a profile folder is refused on Windows only' {
+        Use-LocationsFixture {
+            $profileEntry = 'C:\Users\Fixture'
+            $inProfile = "$profileEntry\Downloads\cpa-usage-keeper-coworker"
+            Expect-Refused { Assert-CoworkerAppRootValue -Path 'D:\Tools\other-name' } 'wrong app folder name'
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse', 'C:\Users\Fixture') }
+                'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
+                'Get-CoworkerAppRootAclFacts'  = { @([pscustomobject]@{ Path = 'D:\'; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
+            } -Body {
+                Expect-Refused { Assert-CoworkerAppRootValue -Path $inProfile } 'app folder inside a user profile'
+                $values = New-LocationsValues
+                $values.AppRoot = $inProfile
+                Expect-Refused { Write-CoworkerDeploymentLocations -Locations $values } 'record naming an app folder inside a user profile'
+                Assert-CoworkerAppRootValue -Path 'D:\Tools\CPA\cpa-usage-keeper-coworker' | Out-Null
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $false }
+                'Get-CoworkerProfileListPaths' = { @() }
+                'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
+            } -Body { Assert-CoworkerAppRootValue -Path $inProfile | Out-Null }
+        }
+    }
+    Check 'app folder: default sits beside the Main Keeper folder unless that is inside a profile' {
+        Use-LocationsFixture {
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\Fixture') }
+                'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
+                'Get-CoworkerAppRootAclFacts'  = { @([pscustomobject]@{ Path = 'D:\'; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
+            } -Body {
+                $beside = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot 'D:\Tools\CPA\cpa-usage-keeper'
+                Expect ($beside -ceq 'D:\Tools\CPA\cpa-usage-keeper-coworker') "sibling default was '$beside'"
+                $fallback = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot 'C:\Users\Fixture\Downloads\CPA\cpa-usage-keeper'
+                Expect ($fallback -ceq $script:CoworkerDefaultAppRoot) "profile fallback was '$fallback'"
+                Expect ((Get-CoworkerDefaultAppRootFor -IncumbentAppRoot '') -ceq $script:CoworkerDefaultAppRoot) 'empty incumbent did not fall back'
+            }
+        }
+    }
+    Check 'app folder ACL: users who can write, delete or re-permission the folder chain are refused' {
+        $admins = 'S-1-5-32-544'; $system = 'S-1-5-18'; $users = 'S-1-5-32-545'
+        function New-Ace { param($Sid, $Rights, $Inheritance = 0, $Propagation = 0, $Type = 'Allow') [pscustomobject]@{ Sid = $Sid; Type = $Type; Rights = [int64]$Rights; Inheritance = $Inheritance; Propagation = $Propagation } }
+        function New-Fact { param($Path, $Role, $Aces, $Owner = 'S-1-5-32-544') [pscustomobject]@{ Path = $Path; Role = $Role; Owner = $Owner; Aces = @($Aces) } }
+        $readExecute = 0x1200A9
+        $modify = 0x1301BF
+        $fullControl = 0x1F01FF
+        $trustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        $programFiles = @(
+            (New-Fact 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker' 'Target' @((New-Ace $admins $fullControl), (New-Ace $users $readExecute 3)) $admins),
+            (New-Fact 'C:\Program Files\CLIProxyAPI' 'Parent' @((New-Ace $admins $fullControl 3), (New-Ace $users $readExecute 3)) $admins),
+            (New-Fact 'C:\Program Files' 'Ancestor' @((New-Ace $system $fullControl), (New-Ace $users $readExecute)) $trustedInstaller),
+            (New-Fact 'C:\' 'Ancestor' @((New-Ace $users $modify 3 2)) $system)
+        )
+        Expect ((Test-CoworkerAppRootAclFacts -Facts $programFiles).Ok) 'the default Program Files chain was refused'
+        $driveRootSubfolder = @(
+            (New-Fact 'D:\Apps' 'Parent' @((New-Ace $admins $fullControl 3), (New-Ace $users $modify 3))),
+            (New-Fact 'D:\' 'Ancestor' @((New-Ace $users 0x4 0)))
+        )
+        $verdict = Test-CoworkerAppRootAclFacts -Facts $driveRootSubfolder
+        Expect ((-not $verdict.Ok) -and $verdict.Path -ceq 'D:\Apps' -and $verdict.Sid -ceq $users) 'an inheritable Users Modify on the parent was accepted'
+        $inheritOnlyOnAncestor = @((New-Fact 'D:\' 'Ancestor' @((New-Ace $users $modify 3 2))))
+        Expect ((Test-CoworkerAppRootAclFacts -Facts $inheritOnlyOnAncestor).Ok) 'an inherit-only rule on a higher ancestor was refused'
+        $deletableAncestor = @((New-Fact 'D:\Apps' 'Ancestor' @((New-Ace $users 0x40 0))))
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $deletableAncestor).Ok) 'delete-subfolders on a higher ancestor was accepted'
+        $writableTarget = @((New-Fact 'D:\Apps\cpa-usage-keeper-coworker' 'Target' @((New-Ace $users 0x2 0))))
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $writableTarget).Ok) 'a writable existing app folder was accepted'
+        $inheritOnlyTarget = @((New-Fact 'D:\Apps\cpa-usage-keeper-coworker' 'Target' @((New-Ace $users $modify 3 2))))
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $inheritOnlyTarget).Ok) 'an inherit-only Modify on the target (flows to the executable) was accepted'
+        $noPropagateParent = @((New-Fact 'D:\Apps' 'Parent' @((New-Ace $users $modify 1 4))))
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $noPropagateParent).Ok) 'a NoPropagateInherit Modify on the parent (still reaches the child) was accepted'
+        $userOwned = @((New-Fact 'D:\Apps' 'Parent' @((New-Ace $admins $fullControl 3))))
+        $userOwned[0] | Add-Member -NotePropertyName Owner -NotePropertyValue 'S-1-5-21-1-2-3-1001' -Force
+        $ownerVerdict = Test-CoworkerAppRootAclFacts -Facts $userOwned
+        Expect ((-not $ownerVerdict.Ok) -and $ownerVerdict.Sid -ceq 'S-1-5-21-1-2-3-1001') 'a folder owned by a standard user was accepted'
+        $ownerOnAncestor = @((New-Fact 'D:\' 'Ancestor' @() 'S-1-5-21-1-2-3-1001'))
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $ownerOnAncestor).Ok) 'a standard-user owner on a higher ancestor was accepted'
+        $ownerOnTarget = @((New-Fact 'D:\Apps\cpa-usage-keeper-coworker' 'Target' @() 'S-1-5-21-1-2-3-1001'))
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $ownerOnTarget).Ok) 'a standard-user owner on the target was accepted'
+        $noOwnerProperty = @([pscustomobject]@{ Path = 'D:\Apps'; Role = 'Parent'; Aces = @() })
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts $noOwnerProperty).Ok) 'a fact without an owner was accepted'
+        $adminOwned = @((New-Fact 'D:\Apps' 'Parent' @((New-Ace $admins $fullControl 3))))
+        $adminOwned[0] | Add-Member -NotePropertyName Owner -NotePropertyValue $admins -Force
+        Expect ((Test-CoworkerAppRootAclFacts -Facts $adminOwned).Ok) 'an Administrators-owned folder was refused'
+        $denyOnly = @((New-Fact 'D:\Apps' 'Parent' @((New-Ace $users $modify 3 0 'Deny'))))
+        Expect ((Test-CoworkerAppRootAclFacts -Facts $denyOnly).Ok) 'a Deny rule was treated as a grant'
+    }
+    Check 'app folder: an existing file at the app folder path is refused' {
+        Use-LocationsFixture {
+            $filePath = Join-Path $locationsFixtureRoot 'cpa-usage-keeper-coworker'
+            Set-Content -LiteralPath $filePath -Value 'not a folder'
+            try { Expect-Refused { Assert-CoworkerAppRootValue -Path $filePath } 'app folder path that is a file' }
+            finally { Remove-Item -LiteralPath $filePath -Force }
+        }
+    }
+    Check 'locations record: an AppRoot overlapping the incumbent WORK_DIR or the Main database folder is refused' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            $values.IncumbentWorkDir = Join-Path $script:CoworkerAppRoot 'work'
+            $values.MainSqlitePath = Join-Path $values.IncumbentWorkDir 'app.db'
+            Expect-Refused { Write-CoworkerDeploymentLocations -Locations $values } 'record with AppRoot holding the incumbent WORK_DIR'
+        }
+    }
     Check 'locations record: absent file reads as null' {
         Use-LocationsFixture {
             $neverWritten = Join-Path (Join-Path $locationsFixtureRoot 'never-written') 'deployment-locations.json'
@@ -682,9 +810,10 @@ SERVICE_NAME: CPAUsageKeeperCoworker
                 @{ Name = 'relative path'; Overrides = @{ IncumbentAppRoot = 'relative\incumbent' } }
                 @{ Name = 'device prefix'; Overrides = @{ ConfigRoot = '\\?\' + (Join-Path (Join-Path $locationsFixtureRoot 'profile') '.cpa-usage-keeper-coworker') } }
                 @{ Name = 'non-canonical path'; Overrides = @{ IncumbentAppRoot = (Join-Path $locationsFixtureRoot 'incumbent') + [IO.Path]::DirectorySeparatorChar } }
-                @{ Name = 'AppRoot mismatch'; Overrides = @{ AppRoot = Join-Path $locationsFixtureRoot 'other-app' } }
+                @{ Name = 'AppRoot wrong name'; Overrides = @{ AppRoot = Join-Path $locationsFixtureRoot 'other-app' } }
                 @{ Name = 'wrong ConfigRoot leaf'; Overrides = @{ ConfigRoot = Join-Path (Join-Path $locationsFixtureRoot 'profile') 'Documents' } }
                 @{ Name = 'ConfigRoot inside AppRoot'; Overrides = @{ ConfigRoot = Join-Path (Join-Path $script:CoworkerAppRoot 'nested') '.cpa-usage-keeper-coworker' } }
+                @{ Name = 'AppRoot inside the protected state root'; Overrides = @{ AppRoot = Join-Path $script:CoworkerProtectedStateRoot 'cpa-usage-keeper-coworker' } }
                 @{ Name = 'IncumbentAppRoot inside the protected state root'; Overrides = @{ IncumbentAppRoot = Join-Path $script:CoworkerProtectedStateRoot 'incumbent' } }
             )
             $accepted = [System.Collections.Generic.List[string]]::new()
@@ -764,21 +893,6 @@ SERVICE_NAME: CPAUsageKeeperCoworker
                 Expect-Refused { Assert-CoworkerLocationsResolved } 'empty ConfigRoot'
             }
             finally { $script:CoworkerConfigRoot = $savedConfigRoot }
-        }
-    }
-
-    # Replaces Windows-only functions for one block, then restores the originals. The seams are
-    # visible to the functions the block calls, so the Windows branches run on a Linux host.
-    function Invoke-WithFunctionSeams {
-        param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
-        $saved = @{}
-        foreach ($name in $Seams.Keys) {
-            $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
-            Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
-        }
-        try { & $Body }
-        finally {
-            foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
         }
     }
 
@@ -944,7 +1058,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$null, [ref]$null)
         $parameters = @{}
         foreach ($parameter in $ast.ParamBlock.Parameters) { $parameters[$parameter.Name.VariablePath.UserPath] = $parameter }
-        foreach ($name in 'IncumbentAppRoot', 'ConfigRoot') {
+        foreach ($name in 'IncumbentAppRoot', 'AppRoot', 'ConfigRoot') {
             Expect ($parameters.ContainsKey($name) -and $parameters[$name].StaticType -eq [string]) "$name parameter missing or not [string]"
         }
         Expect ($parameters.ContainsKey('MainSqlitePath') -and $null -eq $parameters['MainSqlitePath'].DefaultValue) 'MainSqlitePath has a default value'
@@ -955,7 +1069,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
         $dotSourceAt = $source.IndexOf("'CoworkerKeeper.Common.ps1')")
         Expect ($dotSourceAt -gt 0) 'Common dot-source missing'
-        foreach ($name in 'IncumbentAppRoot', 'ConfigRoot') {
+        foreach ($name in 'IncumbentAppRoot', 'AppRoot', 'ConfigRoot') {
             $boundAt = $source.IndexOf("`$PSBoundParameters['$name']")
             Expect ($boundAt -gt $dotSourceAt) "$name is not read from PSBoundParameters after the dot-source"
         }
