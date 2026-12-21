@@ -1,13 +1,15 @@
 name: Release · Publish binaries
 
+# Build-only: runs in parallel with CI and uploads run artifacts. Publishing lives in
+# release.yml behind ci-gate, so nothing here needs write access or secrets.
+# setup-go uses cache: false throughout: these -trimpath release builds would otherwise
+# save their build-only cache under the key CI's go test jobs restore (saved caches are
+# immutable), costing CI its cached test results.
 on:
   workflow_call:
-    secrets:
-      HOMEBREW_TAP_TOKEN:
-        required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-policy:
@@ -39,7 +41,7 @@ jobs:
         with:
           go-version: '1.26.x'
           check-latest: true
-          cache: true
+          cache: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -85,18 +87,30 @@ jobs:
           path: dist/cpa-usage-keeper_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.asset_arch }}.tar.gz
           if-no-files-found: error
 
-      # The Windows amd64 zip ships this parser inside its coworker-deploy\
-      # folder. Only the amd64 leg builds it (the deployment scripts are
-      # amd64-only), and the artifact name deliberately sits OUTSIDE the
-      # cpa-usage-keeper-<tag>-* pattern that publish-release downloads, so the
-      # bare exe can never leak into the release assets.
+  # The Windows amd64 zip ships this parser inside its coworker-deploy\
+  # folder. It is its own job so Windows waits 5s of work instead of the whole
+  # linux matrix. The artifact name deliberately sits OUTSIDE the
+  # cpa-usage-keeper-<tag>-* pattern that publish-release downloads, so the
+  # bare exe can never leak into the release assets.
+  coworker-deploy-parser:
+    needs: release-policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: false
+
       - name: Build coworker deploy parser
-        if: ${{ matrix.asset_arch == 'amd64' }}
         shell: bash
         run: bash scripts/build-coworker-deploy-parser.sh "${RUNNER_TEMP}/coworker-deploy-parser/coworker-deploy-parser.exe"
 
       - name: Upload coworker deploy parser artifact
-        if: ${{ matrix.asset_arch == 'amd64' }}
         uses: actions/upload-artifact@v6
         with:
           name: coworker-deploy-parser-${{ github.ref_name }}
@@ -130,7 +144,7 @@ jobs:
         with:
           go-version: '1.26.x'
           check-latest: true
-          cache: true
+          cache: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -172,11 +186,9 @@ jobs:
           if-no-files-found: error
 
   binary-release-windows:
-    # The amd64 leg downloads the parser artifact that binary-release-linux
-    # uploads. download-artifact does not wait for a producer, so without this
-    # edge the Windows job races the linux upload and fails with "Artifact not
-    # found". Accepted cost: both Windows legs wait for the full linux matrix.
-    needs: [release-policy, binary-release-linux]
+    # The amd64 leg downloads the parser artifact; download-artifact does not
+    # wait for a producer, so this edge is required.
+    needs: [release-policy, coworker-deploy-parser]
     runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
@@ -203,7 +215,7 @@ jobs:
         with:
           go-version: '1.26.x'
           check-latest: true
-          cache: true
+          cache: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -406,171 +418,32 @@ jobs:
           path: dist/launcher/Start-CoworkerDeployment.ps1
           if-no-files-found: error
 
-  publish-release:
-    runs-on: ubuntu-24.04
+  # A reusable workflow whose jobs were skipped still reports success, so this gate
+  # re-checks every build result; release.yml's publish-release depends on it.
+  build-gate:
+    if: ${{ always() }}
     needs:
       - release-policy
+      - coworker-deploy-parser
       - binary-release-linux
       - binary-release-darwin
       - binary-release-windows
-    if: ${{ !cancelled() && needs.release-policy.result == 'success' && needs.binary-release-linux.result == 'success' && needs.binary-release-windows.result == 'success' && (needs.binary-release-darwin.result == 'success' || (needs.release-policy.outputs.prerelease == 'true' && needs.binary-release-darwin.result == 'skipped')) }}
-    steps:
-      - name: Download binary package artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: cpa-usage-keeper-${{ github.ref_name }}-*
-          path: dist
-          merge-multiple: true
-
-      - name: Generate checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          # The launcher is published beside the Windows ZIP, so a missing launcher fails the release.
-          if [ ! -f Start-CoworkerDeployment.ps1 ]; then
-            echo "::error::Start-CoworkerDeployment.ps1 is missing from the release artifacts" >&2
-            exit 1
-          fi
-          sha256sum *.tar.gz *.zip Start-CoworkerDeployment.ps1 > checksums.txt
-
-      - name: Generate release version file
-        id: version_file
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ "$RELEASE_TAG" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            printf '%s\n' "$RELEASE_TAG" > dist/version.txt
-            echo 'path=dist/version.txt' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v3
-        with:
-          make_latest: ${{ needs.release-policy.outputs.latest }}
-          prerelease: ${{ needs.release-policy.outputs.prerelease }}
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/Start-CoworkerDeployment.ps1
-            dist/checksums.txt
-            ${{ steps.version_file.outputs.path }}
-
-  update-homebrew-tap:
-    if: ${{ needs.release-policy.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
-    needs: [release-policy, publish-release]
+    timeout-minutes: 5
     steps:
-      - name: Download binary package artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: cpa-usage-keeper-${{ github.ref_name }}-*
-          path: dist
-          merge-multiple: true
-
-      - name: Generate Homebrew formula values
-        id: formula
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          version="${tag#v}"
-
-          cd dist
-          sha256sum *.tar.gz *.zip > checksums.txt
-
-          arm_file="cpa-usage-keeper_${tag}_darwin_arm64.tar.gz"
-          amd_file="cpa-usage-keeper_${tag}_darwin_amd64.tar.gz"
-          arm_sha="$(awk -v f="${arm_file}" '$2 == f {print $1}' checksums.txt)"
-          amd_sha="$(awk -v f="${amd_file}" '$2 == f {print $1}' checksums.txt)"
-
-          test -n "${arm_sha}"
-          test -n "${amd_sha}"
-
-          {
-            echo "tag=${tag}"
-            echo "version=${version}"
-            echo "arm_file=${arm_file}"
-            echo "amd_file=${amd_file}"
-            echo "arm_sha=${arm_sha}"
-            echo "amd_sha=${amd_sha}"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Checkout Homebrew tap
-        uses: actions/checkout@v6
-        with:
-          repository: Willxup/homebrew-cpa-usage-keeper
-          ref: main
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: homebrew-tap
-
-      - name: Update formula
-        shell: bash
+      - name: Verify build results
         env:
-          FORMULA: ${{ needs.release-policy.outputs.formula }}
-          TAG: ${{ steps.formula.outputs.tag }}
-          VERSION: ${{ steps.formula.outputs.version }}
-          ARM_FILE: ${{ steps.formula.outputs.arm_file }}
-          AMD_FILE: ${{ steps.formula.outputs.amd_file }}
-          ARM_SHA: ${{ steps.formula.outputs.arm_sha }}
-          AMD_SHA: ${{ steps.formula.outputs.amd_sha }}
+          POLICY_RESULT: ${{ needs.release-policy.result }}
+          PRERELEASE: ${{ needs.release-policy.outputs.prerelease }}
+          PARSER_RESULT: ${{ needs.coworker-deploy-parser.result }}
+          LINUX_RESULT: ${{ needs.binary-release-linux.result }}
+          DARWIN_RESULT: ${{ needs.binary-release-darwin.result }}
+          WINDOWS_RESULT: ${{ needs.binary-release-windows.result }}
         run: |
           set -euo pipefail
-          # Preserve the tap's installation, service and configuration settings.
-          # Only the selected formula's release metadata is updated.
-          python3 - <<'PYTHON'
-          import os
-          import re
-          from pathlib import Path
-
-          version = os.environ["VERSION"]
-          tag = os.environ["TAG"]
-          formula = os.environ["FORMULA"]
-          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version) or tag != f"v{version}":
-              raise SystemExit("Invalid stable release version")
-          expected_formula = "cpa-usage-keeper@1" if version.split(".")[0] == "1" else "cpa-usage-keeper"
-          if formula != expected_formula:
-              raise SystemExit("Formula does not match the release major version")
-
-          path = Path("homebrew-tap/Formula") / f"{formula}.rb"
-          content = path.read_text()
-          content, count = re.subn(r'(?m)^([ \t]*version ")[^"]+("[ \t]*)$', lambda m: f'{m[1]}{version}{m[2]}', content)
-          if count != 1:
-              raise SystemExit("Expected exactly one formula version")
-
-          for arch, prefix in (("arm64", "ARM"), ("amd64", "AMD")):
-              filename = os.environ[f"{prefix}_FILE"]
-              checksum = os.environ[f"{prefix}_SHA"]
-              if filename != f"cpa-usage-keeper_{tag}_darwin_{arch}.tar.gz" or not re.fullmatch(r"[0-9a-f]{64}", checksum):
-                  raise SystemExit(f"Invalid {arch} release metadata")
-              url = f"https://github.com/Willxup/cpa-usage-keeper/releases/download/{tag}/{filename}"
-              pattern = (
-                  r'(?m)^([ \t]*url ")https://github\.com/Willxup/cpa-usage-keeper/releases/download/'
-                  rf'[^/"\n]+/cpa-usage-keeper_[^/"\n]+_darwin_{arch}\.tar\.gz'
-                  r'("[ \t]*\n[ \t]*sha256 ")[0-9a-f]{64}("[ \t]*)$'
-              )
-              content, count = re.subn(pattern, lambda m: f'{m[1]}{url}{m[2]}{checksum}{m[3]}', content)
-              if count != 1:
-                  raise SystemExit(f"Expected exactly one {arch} URL and checksum")
-
-          path.write_text(content, encoding="utf-8", newline="\n")
-          PYTHON
-
-      - name: Commit and push tap update
-        shell: bash
-        working-directory: homebrew-tap
-        env:
-          FORMULA: ${{ needs.release-policy.outputs.formula }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add "Formula/${FORMULA}.rb"
-          if git diff --cached --quiet; then
-            echo "Homebrew formula already up to date"
-            exit 0
-          fi
-
-          git commit -m "Update ${FORMULA} to ${GITHUB_REF_NAME}"
-          git push origin HEAD:main
+          for result in "$POLICY_RESULT" "$PARSER_RESULT" "$LINUX_RESULT" "$WINDOWS_RESULT"; do
+            [[ "$result" == "success" ]] || { echo "::error::A required build did not succeed."; exit 1; }
+          done
+          if [[ "$DARWIN_RESULT" == "success" ]]; then exit 0; fi
+          # macOS is skipped only for prereleases.
+          [[ "$DARWIN_RESULT" == "skipped" && "$PRERELEASE" == "true" ]] || { echo "::error::macOS build did not succeed."; exit 1; }

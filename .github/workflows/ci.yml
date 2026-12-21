@@ -154,9 +154,19 @@ jobs:
         shell: msys2 {0}
         run: go test ./cmd/... ./internal/...
 
-      # Runs even when the Go tests failed, so one CI cycle reports every failing suite instead of only the first.
+  # Separate from backend so the suites run beside go test instead of after it, and a suite
+  # failure no longer discards the Go cache that setup-go saves only on job success.
+  coworker-suites:
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' || needs.changes.outputs.other == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Runs every suite even when one failed, so one CI cycle reports every failing suite instead of only the first.
       - name: Run coworker PowerShell offline suites
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -244,6 +254,7 @@ jobs:
     needs:
       - changes
       - backend
+      - coworker-suites
       - frontend
       - container
     runs-on: ubuntu-24.04
@@ -254,6 +265,7 @@ jobs:
           FULL_CHECK: ${{ github.event_name == 'workflow_dispatch' || inputs.full }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
+          COWORKER_SUITES_RESULT: ${{ needs.coworker-suites.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
           CONTAINER_RESULT: ${{ needs.container.result }}
         run: |
@@ -261,7 +273,7 @@ jobs:
             exit 1
           fi
 
-          for result in "$BACKEND_RESULT" "$FRONTEND_RESULT" "$CONTAINER_RESULT"; do
+          for result in "$BACKEND_RESULT" "$COWORKER_SUITES_RESULT" "$FRONTEND_RESULT" "$CONTAINER_RESULT"; do
             if [[ "$result" == "success" ]]; then
               continue
             fi

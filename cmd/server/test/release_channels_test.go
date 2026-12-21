@@ -231,6 +231,36 @@ func TestReleasePublishersUseValidatedChannels(t *testing.T) {
 	}
 }
 
+func TestReleaseJobsInReleaseWorkflowUseValidatedChannels(t *testing.T) {
+	workflow := readChannelWorkflow(t, "release.yml")
+	for _, id := range []string{"publish-release", "update-homebrew-tap", "demo"} {
+		var dependencies []string
+		job := workflow.Jobs[id]
+		if job.Needs.Kind == yaml.ScalarNode {
+			dependencies = []string{job.Needs.Value}
+		} else if err := job.Needs.Decode(&dependencies); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains("|"+strings.Join(dependencies, "|")+"|", "|release-policy|") {
+			t.Errorf("release.yml/%s can bypass the release policy", id)
+		}
+	}
+	for _, name := range []string{"Update formula", "Commit and push tap update"} {
+		found := false
+		for _, step := range workflow.Jobs["update-homebrew-tap"].Steps {
+			if step.Name == name {
+				found = true
+				if step.Env["FORMULA"] != "${{ needs.release-policy.outputs.formula }}" {
+					t.Errorf("%s must use the selected formula", name)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("update-homebrew-tap step %q is missing", name)
+		}
+	}
+}
+
 func TestPrereleaseSkipsHomebrewUpdate(t *testing.T) {
 	policy := readChannelWorkflow(t, "release-policy.yml")
 	if got, want := policy.On.WorkflowCall.Outputs["prerelease"].Value, "${{ jobs.validate.outputs.prerelease }}"; got != want {
@@ -240,18 +270,22 @@ func TestPrereleaseSkipsHomebrewUpdate(t *testing.T) {
 		t.Fatalf("job prerelease output=%q, want %q", got, want)
 	}
 
-	binaries := readChannelWorkflow(t, "release-binaries.yml")
-	if got, want := binaries.Jobs["update-homebrew-tap"].If, "${{ needs.release-policy.outputs.prerelease == 'false' }}"; got != want {
+	release := readChannelWorkflow(t, "release.yml")
+	if got, want := release.Jobs["update-homebrew-tap"].If, "${{ needs.release-policy.outputs.prerelease == 'false' }}"; got != want {
 		t.Fatalf("Homebrew condition=%q, want %q", got, want)
 	}
-	if got := binaries.Jobs["publish-release"].If; !strings.Contains(got, "needs.release-policy.outputs.prerelease == 'true'") ||
-		!strings.Contains(got, "needs.binary-release-darwin.result == 'skipped'") {
-		t.Fatalf("binary publishing must remain enabled for prereleases, got condition %q", got)
+	// Prereleases skip macOS builds, so the build gate (not publish-release) must tolerate that skip, and only then.
+	gate := channelScript(t, "release-binaries.yml", "build-gate", "Verify build results")
+	if !strings.Contains(gate, `"$DARWIN_RESULT" == "skipped" && "$PRERELEASE" == "true"`) {
+		t.Fatalf("build gate must accept a skipped macOS build only for prereleases:\n%s", gate)
+	}
+	if got := release.Jobs["publish-release"].If; !strings.Contains(got, "needs.binaries.result == 'success'") {
+		t.Fatalf("binary publishing must wait for the build gate through binaries, got condition %q", got)
 	}
 }
 
 func TestPrereleaseMarksGitHubRelease(t *testing.T) {
-	workflow := readChannelWorkflow(t, "release-binaries.yml")
+	workflow := readChannelWorkflow(t, "release.yml")
 	for _, step := range workflow.Jobs["publish-release"].Steps {
 		if step.Uses != "softprops/action-gh-release@v3" {
 			continue
@@ -275,7 +309,7 @@ func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is required for the Linux tap updater")
 	}
-	script := channelScript(t, "release-binaries.yml", "update-homebrew-tap", "Update formula")
+	script := channelScript(t, "release.yml", "update-homebrew-tap", "Update formula")
 	for _, tc := range []struct {
 		name, version, formula string
 		badSHA, missing        bool
@@ -348,7 +382,7 @@ func TestHomebrewReleaseUpdatePreservesFormulaSettings(t *testing.T) {
 }
 
 func TestReleaseVersionFileRemainsV2Only(t *testing.T) {
-	script := channelScript(t, "release-binaries.yml", "publish-release", "Generate release version file")
+	script := channelScript(t, "release.yml", "publish-release", "Generate release version file")
 	for _, tag := range []string{"v1.15.12", "v2.0.0", "v2.1.3", "v2.1.3-beta01", "v2.2.2-coworker-beta01", "v2.0.0-rc.1", "v3.0.0", "v4.0.0"} {
 		t.Run(tag, func(t *testing.T) {
 			root := t.TempDir()
@@ -377,7 +411,7 @@ func TestReleaseVersionFileRemainsV2Only(t *testing.T) {
 			}
 		})
 	}
-	workflow := readChannelWorkflow(t, "release-binaries.yml")
+	workflow := readChannelWorkflow(t, "release.yml")
 	uploaded := false
 	for _, step := range workflow.Jobs["publish-release"].Steps {
 		if step.Uses == "softprops/action-gh-release@v3" && strings.Contains(step.With["files"], "${{ steps.version_file.outputs.path }}") {

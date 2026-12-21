@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -17,21 +18,29 @@ type workflowStep struct {
 	Run  string            `yaml:"run"`
 	Uses string            `yaml:"uses"`
 	With map[string]string `yaml:"with"`
+	Env  map[string]string `yaml:"env"`
+
+	ContinueOnError any `yaml:"continue-on-error"`
 }
 
 type releaseWorkflow struct {
-	On   map[string]yaml.Node `yaml:"on"`
-	Jobs map[string]struct {
-		If    string         `yaml:"if"`
-		Uses  string         `yaml:"uses"`
-		Needs yaml.Node      `yaml:"needs"`
-		With  map[string]any `yaml:"with"`
-		Steps []workflowStep `yaml:"steps"`
+	On          map[string]yaml.Node `yaml:"on"`
+	Permissions map[string]string    `yaml:"permissions"`
+	Jobs        map[string]struct {
+		If          string            `yaml:"if"`
+		Uses        string            `yaml:"uses"`
+		Needs       yaml.Node         `yaml:"needs"`
+		With        map[string]any    `yaml:"with"`
+		Secrets     yaml.Node         `yaml:"secrets"`
+		Permissions map[string]string `yaml:"permissions"`
+		Steps       []workflowStep    `yaml:"steps"`
+
+		ContinueOnError any `yaml:"continue-on-error"`
 	} `yaml:"jobs"`
 }
 
 func TestReleaseDownloadsOnlyCurrentBinaryPackages(t *testing.T) {
-	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	workflow := readReleaseWorkflow(t, "release.yml")
 	const tag = "v1.15.12"
 	for _, jobID := range []string{"publish-release", "update-homebrew-tap"} {
 		t.Run(jobID, func(t *testing.T) {
@@ -125,7 +134,7 @@ func TestWindowsLauncherIsSeparateAmd64Artifact(t *testing.T) {
 		t.Error("launcher upload must fail when the launcher is missing")
 	}
 
-	publishDownload := findWorkflowStep(t, workflow.Jobs["publish-release"].Steps, "Download binary package artifacts")
+	publishDownload := findWorkflowStep(t, readReleaseWorkflow(t, "release.yml").Jobs["publish-release"].Steps, "Download binary package artifacts")
 	pattern := strings.ReplaceAll(publishDownload.With["pattern"], "${{ github.ref_name }}", launcherTestTag)
 	artifactName := strings.ReplaceAll(upload.With["name"], "${{ github.ref_name }}", launcherTestTag)
 	if matched, err := path.Match(pattern, artifactName); err != nil || !matched {
@@ -134,7 +143,7 @@ func TestWindowsLauncherIsSeparateAmd64Artifact(t *testing.T) {
 }
 
 func TestPublishReleasePublishesLauncherBesideArchives(t *testing.T) {
-	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	workflow := readReleaseWorkflow(t, "release.yml")
 	steps := workflow.Jobs["publish-release"].Steps
 
 	checksums := findWorkflowStep(t, steps, "Generate checksums")
@@ -165,7 +174,7 @@ func TestPublishChecksumStepRequiresLauncher(t *testing.T) {
 	if _, err := exec.LookPath("sha256sum"); err != nil {
 		t.Skip("sha256sum is required to run the checksum step")
 	}
-	workflow := readReleaseWorkflow(t, "release-binaries.yml")
+	workflow := readReleaseWorkflow(t, "release.yml")
 	run := findWorkflowStep(t, workflow.Jobs["publish-release"].Steps, "Generate checksums").Run
 
 	archives := []string{
@@ -351,15 +360,72 @@ func TestReleasePublishersWaitForOneFullCI(t *testing.T) {
 				continue
 			}
 			calls++
-			var dependency string
-			if err := job.Needs.Decode(&dependency); err != nil || dependency != "ci" {
+			if name == "release-docker.yml" && !strings.Contains("|"+strings.Join(releaseJobNeeds(t, job.Needs), "|")+"|", "|ci|") {
 				t.Errorf("publisher %s must depend on CI success", id)
+			}
+			if name == "release-binaries.yml" && (len(job.Permissions) != 1 || job.Permissions["contents"] != "read" || job.Secrets.Kind != 0) {
+				t.Errorf("%s runs before CI passes, so it must be read-only and receive no secrets", id)
 			}
 		}
 		if calls != 1 {
 			t.Errorf("expected one call to %s, got %d", name, calls)
 		}
 	}
+
+	// release-binaries.yml builds in parallel with CI, so it must never gain write access or secrets.
+	content, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "workflows", "release-binaries.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"contents: write", "${{ secrets."} {
+		if strings.Contains(string(content), forbidden) {
+			t.Errorf("release-binaries.yml must not contain %q: it runs before CI passes", forbidden)
+		}
+	}
+	builds := readReleaseWorkflow(t, "release-binaries.yml")
+	if _, ok := builds.Jobs["build-gate"]; !ok {
+		t.Error("release-binaries.yml must keep its build-gate job")
+	}
+	permissionBlocks := map[string]map[string]string{"workflow": builds.Permissions}
+	for id, job := range builds.Jobs {
+		permissionBlocks[id] = job.Permissions
+	}
+	for owner, block := range permissionBlocks {
+		for scope, level := range block {
+			if level != "read" {
+				t.Errorf("release-binaries.yml %s grants %s: %s; it runs before CI passes", owner, scope, level)
+			}
+		}
+	}
+
+	// Every job that publishes (release assets, Homebrew tap, Pages) must be gated on CI success, directly or through publish-release.
+	// Exact comparison: an extra `||` or always() would let a failed CI still publish.
+	publish := workflow.Jobs["publish-release"]
+	const wantPublishCondition = "${{ needs.ci.result == 'success' && needs.release-policy.result == 'success' && needs.binaries.result == 'success' }}"
+	publishNeeds := "|" + strings.Join(releaseJobNeeds(t, publish.Needs), "|") + "|"
+	if publish.If != wantPublishCondition || !strings.Contains(publishNeeds, "|ci|") || !strings.Contains(publishNeeds, "|binaries|") || !strings.Contains(publishNeeds, "|release-policy|") {
+		t.Errorf("publish-release must require CI, the release policy and the binary builds, got needs=%v if=%q", releaseJobNeeds(t, publish.Needs), publish.If)
+	}
+	if !strings.Contains("|"+strings.Join(releaseJobNeeds(t, workflow.Jobs["update-homebrew-tap"].Needs), "|")+"|", "|publish-release|") {
+		t.Error("update-homebrew-tap must depend on publish-release")
+	}
+	demo := workflow.Jobs["demo"]
+	const wantDemoCondition = "${{ !cancelled() && needs.publish-release.result == 'success' && needs.release-policy.outputs.latest == 'true' && !startsWith(github.ref_name, 'v1.') && !startsWith(github.ref_name, 'v0.') }}"
+	if !strings.Contains("|"+strings.Join(releaseJobNeeds(t, demo.Needs), "|")+"|", "|publish-release|") || demo.If != wantDemoCondition {
+		t.Errorf("demo must deploy only after publish-release succeeded, got if=%q", demo.If)
+	}
+}
+
+func releaseJobNeeds(t *testing.T, node yaml.Node) []string {
+	t.Helper()
+	if node.Kind == yaml.ScalarNode {
+		return []string{node.Value}
+	}
+	var needs []string
+	if err := node.Decode(&needs); err != nil {
+		t.Fatal(err)
+	}
+	return needs
 }
 
 func TestCIGateRejectsIncompleteReleaseChecks(t *testing.T) {
@@ -372,7 +438,7 @@ func TestCIGateRejectsIncompleteReleaseChecks(t *testing.T) {
 	if len(gate.Steps) != 1 || gate.Steps[0].Run == "" {
 		t.Fatal("missing CI gate script")
 	}
-	runGate := func(t *testing.T, full bool, results [4]string, wantPass bool) {
+	runGate := func(t *testing.T, full bool, results [5]string, wantPass bool) {
 		t.Helper()
 		command := exec.Command(bash, "-e", "-c", strings.ReplaceAll(gate.Steps[0].Run, "\r\n", "\n"))
 		fullValue := "false"
@@ -383,8 +449,9 @@ func TestCIGateRejectsIncompleteReleaseChecks(t *testing.T) {
 			"FULL_CHECK="+fullValue,
 			"CHANGES_RESULT="+results[0],
 			"BACKEND_RESULT="+results[1],
-			"FRONTEND_RESULT="+results[2],
-			"CONTAINER_RESULT="+results[3],
+			"COWORKER_SUITES_RESULT="+results[2],
+			"FRONTEND_RESULT="+results[3],
+			"CONTAINER_RESULT="+results[4],
 		)
 		output, err := command.CombinedOutput()
 		if (err == nil) != wantPass {
@@ -392,15 +459,161 @@ func TestCIGateRejectsIncompleteReleaseChecks(t *testing.T) {
 		}
 	}
 	for _, full := range []bool{false, true} {
-		runGate(t, full, [4]string{"success", "success", "success", "success"}, true)
-		for i, job := range []string{"changes", "backend", "frontend", "container"} {
+		runGate(t, full, [5]string{"success", "success", "success", "success", "success"}, true)
+		for i, job := range []string{"changes", "backend", "coworker-suites", "frontend", "container"} {
 			for _, result := range []string{"failure", "cancelled", "skipped"} {
 				t.Run(job+"/"+result+"/full="+map[bool]string{false: "false", true: "true"}[full], func(t *testing.T) {
-					results := [4]string{"success", "success", "success", "success"}
+					results := [5]string{"success", "success", "success", "success", "success"}
 					results[i] = result
 					runGate(t, full, results, !full && i > 0 && result == "skipped")
 				})
 			}
 		}
 	}
+}
+
+func TestBuildGateRejectsIncompleteBuilds(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required to exercise the GitHub Actions gate")
+	}
+	gate := readReleaseWorkflow(t, "release-binaries.yml").Jobs["build-gate"]
+	if gate.If != "${{ always() }}" {
+		t.Errorf("build-gate must run even when a build was skipped or failed, got if=%q", gate.If)
+	}
+	wantNeeds := []string{"binary-release-darwin", "binary-release-linux", "binary-release-windows", "coworker-deploy-parser", "release-policy"}
+	gotNeeds := releaseJobNeeds(t, gate.Needs)
+	sort.Strings(gotNeeds)
+	if strings.Join(gotNeeds, ",") != strings.Join(wantNeeds, ",") {
+		t.Errorf("build-gate needs = %v, want %v", gotNeeds, wantNeeds)
+	}
+	step := findWorkflowStep(t, gate.Steps, "Verify build results")
+
+	// Results order: policy, parser, linux, darwin, windows.
+	run := func(t *testing.T, prerelease string, results [5]string, wantPass bool) {
+		t.Helper()
+		command := exec.Command(bash, "-e", "-c", strings.ReplaceAll(step.Run, "\r\n", "\n"))
+		command.Env = append(os.Environ(),
+			"PRERELEASE="+prerelease,
+			"POLICY_RESULT="+results[0],
+			"PARSER_RESULT="+results[1],
+			"LINUX_RESULT="+results[2],
+			"DARWIN_RESULT="+results[3],
+			"WINDOWS_RESULT="+results[4],
+		)
+		output, err := command.CombinedOutput()
+		if (err == nil) != wantPass {
+			t.Fatalf("prerelease=%s results=%v: want pass=%t, err=%v\n%s", prerelease, results, wantPass, err, output)
+		}
+	}
+	for _, prerelease := range []string{"true", "false"} {
+		allGreen := [5]string{"success", "success", "success", "success", "success"}
+		run(t, prerelease, allGreen, true)
+		for i, build := range []string{"policy", "parser", "linux", "darwin", "windows"} {
+			for _, result := range []string{"failure", "cancelled", "skipped"} {
+				t.Run(build+"/"+result+"/prerelease="+prerelease, func(t *testing.T) {
+					results := allGreen
+					results[i] = result
+					run(t, prerelease, results, build == "darwin" && result == "skipped" && prerelease == "true")
+				})
+			}
+		}
+	}
+}
+
+// A gate that can be bypassed by continue-on-error, or a parser artifact that the release download pattern matches,
+// would defeat the checks above without changing any condition they compare.
+func TestReleaseGatesCannotBeBypassed(t *testing.T) {
+	for _, name := range []string{"ci.yml", "release.yml", "release-binaries.yml"} {
+		workflow := readReleaseWorkflow(t, name)
+		for id, job := range workflow.Jobs {
+			if job.ContinueOnError != nil {
+				t.Errorf("%s/%s must not set continue-on-error", name, id)
+			}
+			for _, step := range job.Steps {
+				if step.ContinueOnError != nil {
+					t.Errorf("%s/%s step %q must not set continue-on-error", name, id, step.Name)
+				}
+			}
+		}
+	}
+
+	release := readReleaseWorkflow(t, "release.yml")
+	wantPermissions := map[string]map[string]string{
+		"publish-release":     {"contents": "write"},
+		"update-homebrew-tap": {"contents": "read"},
+		"demo":                {"contents": "read", "pages": "write", "id-token": "write"},
+	}
+	for id, want := range wantPermissions {
+		got := release.Jobs[id].Permissions
+		if len(got) != len(want) {
+			t.Errorf("release.yml/%s permissions = %v, want %v", id, got, want)
+			continue
+		}
+		for scope, level := range want {
+			if got[scope] != level {
+				t.Errorf("release.yml/%s permissions = %v, want %v", id, got, want)
+			}
+		}
+	}
+
+	parser := findWorkflowStep(t, readReleaseWorkflow(t, "release-binaries.yml").Jobs["coworker-deploy-parser"].Steps, "Upload coworker deploy parser artifact")
+	parserName := strings.ReplaceAll(parser.With["name"], "${{ github.ref_name }}", launcherTestTag)
+	download := findWorkflowStep(t, release.Jobs["publish-release"].Steps, "Download binary package artifacts")
+	pattern := strings.ReplaceAll(download.With["pattern"], "${{ github.ref_name }}", launcherTestTag)
+	if matched, err := path.Match(pattern, parserName); err != nil || matched {
+		t.Errorf("release download pattern %q must not match the parser artifact %q (err=%v)", pattern, parserName, err)
+	}
+	if parserName != "coworker-deploy-parser-"+launcherTestTag {
+		t.Errorf("parser artifact name = %q; the Windows job downloads coworker-deploy-parser-<tag>", parserName)
+	}
+	windowsDownload := findWorkflowStep(t, readReleaseWorkflow(t, "release-binaries.yml").Jobs["binary-release-windows"].Steps, "Download coworker deploy parser")
+	if windowsDownload.With["name"] != parser.With["name"] {
+		t.Errorf("Windows download name %q differs from the parser upload name %q", windowsDownload.With["name"], parser.With["name"])
+	}
+}
+
+func TestGateWiringMatchesJobResults(t *testing.T) {
+	check := func(file, gateJob, step string, wantNeeds []string, wantEnv map[string]string) {
+		t.Helper()
+		gate := readReleaseWorkflow(t, file).Jobs[gateJob]
+		if gate.If != "${{ always() }}" {
+			t.Errorf("%s/%s must run even when a dependency was skipped or failed, got if=%q", file, gateJob, gate.If)
+		}
+		gotNeeds := releaseJobNeeds(t, gate.Needs)
+		sort.Strings(gotNeeds)
+		sort.Strings(wantNeeds)
+		if strings.Join(gotNeeds, ",") != strings.Join(wantNeeds, ",") {
+			t.Errorf("%s/%s needs = %v, want %v", file, gateJob, gotNeeds, wantNeeds)
+		}
+		env := findWorkflowStep(t, gate.Steps, step).Env
+		if len(env) != len(wantEnv) {
+			t.Errorf("%s/%s env = %v, want %v", file, gateJob, env, wantEnv)
+		}
+		for key, want := range wantEnv {
+			if env[key] != want {
+				t.Errorf("%s/%s env %s = %q, want %q", file, gateJob, key, env[key], want)
+			}
+		}
+	}
+	check("ci.yml", "ci-gate", "Verify CI results",
+		[]string{"changes", "backend", "coworker-suites", "frontend", "container"},
+		map[string]string{
+			"FULL_CHECK":             "${{ github.event_name == 'workflow_dispatch' || inputs.full }}",
+			"CHANGES_RESULT":         "${{ needs.changes.result }}",
+			"BACKEND_RESULT":         "${{ needs.backend.result }}",
+			"COWORKER_SUITES_RESULT": "${{ needs.coworker-suites.result }}",
+			"FRONTEND_RESULT":        "${{ needs.frontend.result }}",
+			"CONTAINER_RESULT":       "${{ needs.container.result }}",
+		})
+	check("release-binaries.yml", "build-gate", "Verify build results",
+		[]string{"release-policy", "coworker-deploy-parser", "binary-release-linux", "binary-release-darwin", "binary-release-windows"},
+		map[string]string{
+			"POLICY_RESULT":  "${{ needs.release-policy.result }}",
+			"PRERELEASE":     "${{ needs.release-policy.outputs.prerelease }}",
+			"PARSER_RESULT":  "${{ needs.coworker-deploy-parser.result }}",
+			"LINUX_RESULT":   "${{ needs.binary-release-linux.result }}",
+			"DARWIN_RESULT":  "${{ needs.binary-release-darwin.result }}",
+			"WINDOWS_RESULT": "${{ needs.binary-release-windows.result }}",
+		})
 }

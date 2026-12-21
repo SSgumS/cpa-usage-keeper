@@ -27,23 +27,192 @@ jobs:
       packages: write
     uses: ./.github/workflows/release-docker.yml
 
+  # Builds only produce run artifacts (read-only token, no secrets), so they start with CI
+  # instead of after it. Every publishing job below waits for ci.
   binaries:
-    needs: ci
     permissions:
-      contents: write
+      contents: read
     uses: ./.github/workflows/release-binaries.yml
-    secrets:
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
-  demo-policy:
+  release-policy:
     permissions:
       contents: read
     uses: ./.github/workflows/release-policy.yml
 
+  # Only job that writes the release. Builds run in parallel with CI; this waits for both.
+  publish-release:
+    runs-on: ubuntu-24.04
+    needs: [ci, release-policy, binaries]
+    if: ${{ needs.ci.result == 'success' && needs.release-policy.result == 'success' && needs.binaries.result == 'success' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download binary package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cpa-usage-keeper-${{ github.ref_name }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          # The launcher is published beside the Windows ZIP, so a missing launcher fails the release.
+          if [ ! -f Start-CoworkerDeployment.ps1 ]; then
+            echo "::error::Start-CoworkerDeployment.ps1 is missing from the release artifacts" >&2
+            exit 1
+          fi
+          sha256sum *.tar.gz *.zip Start-CoworkerDeployment.ps1 > checksums.txt
+
+      - name: Generate release version file
+        id: version_file
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf '%s\n' "$RELEASE_TAG" > dist/version.txt
+            echo 'path=dist/version.txt' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          make_latest: ${{ needs.release-policy.outputs.latest }}
+          prerelease: ${{ needs.release-policy.outputs.prerelease }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/Start-CoworkerDeployment.ps1
+            dist/checksums.txt
+            ${{ steps.version_file.outputs.path }}
+
+  update-homebrew-tap:
+    needs: [release-policy, publish-release]
+    if: ${{ needs.release-policy.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Download binary package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cpa-usage-keeper-${{ github.ref_name }}-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate Homebrew formula values
+        id: formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+
+          cd dist
+          sha256sum *.tar.gz *.zip > checksums.txt
+
+          arm_file="cpa-usage-keeper_${tag}_darwin_arm64.tar.gz"
+          amd_file="cpa-usage-keeper_${tag}_darwin_amd64.tar.gz"
+          arm_sha="$(awk -v f="${arm_file}" '$2 == f {print $1}' checksums.txt)"
+          amd_sha="$(awk -v f="${amd_file}" '$2 == f {print $1}' checksums.txt)"
+
+          test -n "${arm_sha}"
+          test -n "${amd_sha}"
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "arm_file=${arm_file}"
+            echo "amd_file=${amd_file}"
+            echo "arm_sha=${arm_sha}"
+            echo "amd_sha=${amd_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v6
+        with:
+          repository: Willxup/homebrew-cpa-usage-keeper
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update formula
+        shell: bash
+        env:
+          FORMULA: ${{ needs.release-policy.outputs.formula }}
+          TAG: ${{ steps.formula.outputs.tag }}
+          VERSION: ${{ steps.formula.outputs.version }}
+          ARM_FILE: ${{ steps.formula.outputs.arm_file }}
+          AMD_FILE: ${{ steps.formula.outputs.amd_file }}
+          ARM_SHA: ${{ steps.formula.outputs.arm_sha }}
+          AMD_SHA: ${{ steps.formula.outputs.amd_sha }}
+        run: |
+          set -euo pipefail
+          # Preserve the tap's installation, service and configuration settings.
+          # Only the selected formula's release metadata is updated.
+          python3 - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          formula = os.environ["FORMULA"]
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version) or tag != f"v{version}":
+              raise SystemExit("Invalid stable release version")
+          expected_formula = "cpa-usage-keeper@1" if version.split(".")[0] == "1" else "cpa-usage-keeper"
+          if formula != expected_formula:
+              raise SystemExit("Formula does not match the release major version")
+
+          path = Path("homebrew-tap/Formula") / f"{formula}.rb"
+          content = path.read_text()
+          content, count = re.subn(r'(?m)^([ \t]*version ")[^"]+("[ \t]*)$', lambda m: f'{m[1]}{version}{m[2]}', content)
+          if count != 1:
+              raise SystemExit("Expected exactly one formula version")
+
+          for arch, prefix in (("arm64", "ARM"), ("amd64", "AMD")):
+              filename = os.environ[f"{prefix}_FILE"]
+              checksum = os.environ[f"{prefix}_SHA"]
+              if filename != f"cpa-usage-keeper_{tag}_darwin_{arch}.tar.gz" or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                  raise SystemExit(f"Invalid {arch} release metadata")
+              url = f"https://github.com/Willxup/cpa-usage-keeper/releases/download/{tag}/{filename}"
+              pattern = (
+                  r'(?m)^([ \t]*url ")https://github\.com/Willxup/cpa-usage-keeper/releases/download/'
+                  rf'[^/"\n]+/cpa-usage-keeper_[^/"\n]+_darwin_{arch}\.tar\.gz'
+                  r'("[ \t]*\n[ \t]*sha256 ")[0-9a-f]{64}("[ \t]*)$'
+              )
+              content, count = re.subn(pattern, lambda m: f'{m[1]}{url}{m[2]}{checksum}{m[3]}', content)
+              if count != 1:
+                  raise SystemExit(f"Expected exactly one {arch} URL and checksum")
+
+          path.write_text(content, encoding="utf-8", newline="\n")
+          PYTHON
+
+      - name: Commit and push tap update
+        shell: bash
+        working-directory: homebrew-tap
+        env:
+          FORMULA: ${{ needs.release-policy.outputs.formula }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add "Formula/${FORMULA}.rb"
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date"
+            exit 0
+          fi
+
+          git commit -m "Update ${FORMULA} to ${GITHUB_REF_NAME}"
+          git push origin HEAD:main
+
   # Release 已发布后才部署；Demo 失败不会撤销已发布的 Release。
   demo:
-    needs: [binaries, demo-policy]
-    if: ${{ !cancelled() && needs.demo-policy.outputs.latest == 'true' && !startsWith(github.ref_name, 'v1.') && !startsWith(github.ref_name, 'v0.') }}
+    needs: [publish-release, release-policy]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && needs.release-policy.outputs.latest == 'true' && !startsWith(github.ref_name, 'v1.') && !startsWith(github.ref_name, 'v0.') }}
     permissions:
       contents: read
       pages: write
