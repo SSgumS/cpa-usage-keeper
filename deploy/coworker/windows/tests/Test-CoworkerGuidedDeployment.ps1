@@ -180,17 +180,23 @@ function New-FirewallRuleFixture {
         [string] $Profile = 'Private',
         [string] $Protocol = 'TCP',
         [string] $LocalPort = '8319',
-        [string[]] $RemoteAddress = @('192.168.10.20')
+        [string[]] $RemoteAddress = @('192.168.10.20'),
+        [string[]] $LocalAddress = @('Any'),
+        [string] $RemotePort = 'Any',
+        [string] $Package = '',
+        [string] $Owner = ''
     )
     return [pscustomobject]@{
         Name          = $Name
+        DisplayName   = $Name
         Direction     = $Direction
         Action        = $Action
         Enabled       = $Enabled
         Profile       = $Profile
-        PortFilter        = [pscustomobject]@{ Protocol = $Protocol; LocalPort = @($LocalPort) }
-        AddressFilter     = [pscustomobject]@{ RemoteAddress = $RemoteAddress }
-        ApplicationFilter = [pscustomobject]@{ Program = 'Any' }
+        Owner         = $Owner
+        PortFilter        = [pscustomobject]@{ Protocol = $Protocol; LocalPort = @($LocalPort); RemotePort = @($RemotePort) }
+        AddressFilter     = [pscustomobject]@{ RemoteAddress = $RemoteAddress; LocalAddress = $LocalAddress }
+        ApplicationFilter = [pscustomobject]@{ Program = 'Any'; Package = $Package }
         ServiceFilter     = [pscustomobject]@{ Service = 'Any' }
     }
 }
@@ -538,10 +544,10 @@ function Reset-Mocks {
     $script:mock = @{
         ServicePresence = 'Absent'; ServiceRunState = 'Stopped'; Journal = $null; Receipt = $null
         Receipts = [System.Collections.Generic.List[object]]::new(); Scope = $null
-        SavedScopes = [System.Collections.Generic.List[string]]::new(); Exposed = $false; PortInUse = $false
+        SavedScopes = [System.Collections.Generic.List[string]]::new(); ExposureHits = @(); PortInUse = $false
         Adapters = @([pscustomobject]@{ IPAddress = '192.168.10.5'; PrefixLength = 24; Category = 'Private' })
         Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'Private' })
-        FirewallRules = @(); ProfileParent = ''; FreeBytes = [long]50GB
+        FirewallRules = @(); FirewallWrites = [System.Collections.Generic.List[string]]::new(); ProfileParent = ''; FreeBytes = [long]50GB
         PricingJson = ''; PricingCalls = [System.Collections.Generic.List[object]]::new()
         LockEnters = 0; LockDepth = 0; Answers = [System.Collections.Generic.Queue[object]]::new()
         Prompts = [System.Collections.Generic.List[string]]::new(); ReadyOk = $true; ReadyCalls = 0
@@ -581,8 +587,13 @@ function Save-CoworkerProtectedNetworkScope {
 function Get-CoworkerConnectedIPv4Adapters { return , @($script:mock.Adapters) }
 function Get-CoworkerForeignExposure {
     [CmdletBinding()]
-    param([int] $Port, [string] $AllowedRemoteAddress, [switch] $IncludeOwnedRule)
-    return [pscustomobject]@{ Exposed = [bool]$script:mock.Exposed; Hits = @() }
+    param([int] $Port, [string] $AllowedRemoteAddress)
+    $hits = @($script:mock.ExposureHits)
+    return [pscustomobject]@{ Exposed = ($hits.Count -gt 0); Hits = $hits }
+}
+function New-ExposureHits {
+    param([int] $Count)
+    return @(1..$Count | ForEach-Object { [pscustomobject]@{ Name = "{foreign-$_}"; DisplayName = "Foreign rule $_"; Reason = "profile 'Public' is wider than Private" } })
 }
 function Get-CoworkerAvailableFreeBytes { param([string] $Path) return [long]$script:mock.FreeBytes }
 function Get-CoworkerProfileListPaths { return @($script:mock.ProfileParent) }
@@ -677,6 +688,43 @@ function Get-NetFirewallServiceFilter {
     param([Parameter(ValueFromPipeline = $true)] $InputObject)
     process { if ($InputObject) { $InputObject.ServiceFilter } }
 }
+# Firewall writes record what they did and change the mocked rule set, so the coverage probe sees them.
+function New-NetFirewallRule {
+    [CmdletBinding()]
+    param([string] $Name, [string] $DisplayName, [string] $Direction, [string] $Protocol, $LocalPort,
+        [string[]] $RemoteAddress, [string] $Action, [string] $Profile)
+    $rule = New-FirewallRuleFixture -Name $Name -Direction $Direction -Action $Action -Profile $Profile -Protocol $Protocol `
+        -LocalPort "$LocalPort" -RemoteAddress $RemoteAddress
+    $script:mock.FirewallRules = @($script:mock.FirewallRules) + @($rule)
+    $script:mock.FirewallWrites.Add("new:$Name")
+    return $rule
+}
+function Set-NetFirewallRule {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline = $true)] $InputObject, [string] $Name, [string] $Direction, [string] $Action, $Enabled,
+        [string] $Profile, [string] $Protocol, $LocalPort, [string[]] $RemoteAddress, $RemotePort, $LocalAddress)
+    process {
+        $target = if ($InputObject) { $InputObject } else { @($script:mock.FirewallRules | Where-Object { $_.Name -ceq $Name })[0] }
+        $script:mock.FirewallWrites.Add("set:$($target.Name)")
+        $target.Direction = $Direction
+        $target.Action = $Action
+        $target.Enabled = "$Enabled"
+        $target.Profile = $Profile
+        $target.PortFilter.Protocol = $Protocol
+        $target.PortFilter.LocalPort = @($LocalPort | ForEach-Object { "$_" })
+        $target.PortFilter.RemotePort = @($RemotePort | ForEach-Object { "$_" })
+        $target.AddressFilter.RemoteAddress = @($RemoteAddress)
+        $target.AddressFilter.LocalAddress = @($LocalAddress | ForEach-Object { "$_" })
+    }
+}
+function Remove-NetFirewallRule {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline = $true)] $InputObject)
+    process {
+        $script:mock.FirewallWrites.Add("remove:$($InputObject.Name)")
+        $script:mock.FirewallRules = @($script:mock.FirewallRules | Where-Object { -not [object]::ReferenceEquals($_, $InputObject) })
+    }
+}
 
 # Fixture with an incumbent env (canary OIDC secret), a SQLite Main database inside WORK_DIR,
 # a verified synthetic package, and a layout under the temp root.
@@ -696,6 +744,9 @@ function New-HappyFixture {
     $mainDatabase = New-SqliteFixture -Path (Join-Path $work 'app.db') -Tail 'main'
     $package = New-TestPackage -Root $root
     Reset-Mocks
+    # The installer stub creates no firewall rule, so the own rule a real install leaves for the
+    # default review scope is present from the start; verification checks it.
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture)
     $script:mock.ProfileParent = Split-Path -Parent $layout.ConfigRoot
     $script:mock.Generation = Get-CoworkerTrustedGeneration -Package $package
     return [pscustomobject]@{ Root = $root; Layout = $layout; Package = $package; MainDatabase = $mainDatabase; EnvPath = $layout.IncumbentEnvPath; Work = $work }
@@ -1895,13 +1946,184 @@ Check 'pricing rejection blocks the install before the final confirmation' {
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after a rejected pricing answer'
 }
 
-Check 'existing firewall exposure wider than the scope blocks the install' {
+Check 'foreign wide firewall rules only warn: the install proceeds and names at most three of them' {
     $fixture = New-HappyFixture -Name 'exposed'
-    $script:mock.Exposed = $true
+    $script:mock.ExposureHits = New-ExposureHits -Count 90
+    $rulesBefore = @($script:mock.FirewallRules)
     Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran despite exposure'
+    $output = & { Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout } *>&1
+    $text = $output | Out-String
+    $codes = @($output | Where-Object { $_ -is [int] })
+    Expect ($codes.Count -eq 1 -and $codes[0] -eq 0) "exit $($codes -join ','); output: $text"
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    Expect ($text.Contains('90 other inbound Allow rule(s)')) 'warning does not give the count'
+    Expect ($text.Contains('and 87 more')) 'warning does not give the remainder'
+    $named = @(1..90 | Where-Object { $text -match "Foreign rule $_\b" })
+    Expect ($named.Count -ge 1 -and $named.Count -le 3) "warning names $($named.Count) rules"
+    Expect ($script:mock.FirewallWrites.Count -eq 0 -and @($script:mock.FirewallRules).Count -eq $rulesBefore.Count) 'the controller changed a firewall rule'
+}
+
+Check 'a same-named rule that is not the own inbound TCP Allow rule stops the guided install before any change' {
+    foreach ($namesake in @(@{ Protocol = 'UDP' }, @{ LocalPort = '8319-8320' }, @{ Direction = 'Outbound' }, @{ Action = 'Block' })) {
+        $label = ($namesake.Keys | ForEach-Object { "$_=$($namesake[$_])" }) -join ','
+        $fixture = New-HappyFixture -Name ('namesake-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $script:mock.FirewallRules = @(New-FirewallRuleFixture @namesake)
+        Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+        $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
+        Expect ($code -eq 1) "$label exit $code"
+        Expect ($global:CoworkerStubInstallCalls.Count -eq 0) "$label install ran"
+        Expect ($script:mock.SavedScopes.Count -eq 0 -and $script:mock.Receipts.Count -eq 0) "$label change recorded"
+        Expect ($script:mock.FirewallWrites.Count -eq 0) "$label firewall changed"
+    }
+}
+
+Check 'verify: ExposureClear checks only the own rule; foreign exposure prints a warning, not a FAIL' {
+    $script:CoworkerActiveLanguage = 'en'
+    $fixture = New-HappyFixture -Name 'verify-exposure'
+    Set-InstalledFixture -Fixture $fixture -Running
+    $script:mock.Scope = ConvertTo-CoworkerNetworkScope -Text '192.168.10.20'
+    $script:mock.ExposureHits = New-ExposureHits -Count 5
+    $run = { & { Invoke-CoworkerVerificationRun -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout -Model 'low' } *>&1 }
+    $output = & $run
+    $result = @($output | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties.Name -contains 'ExposureClear' })[0]
+    $text = $output | Out-String
+    Expect ($result.ExposureClear -and $result.Passed) "correct own rule with foreign exposure: clear=$($result.ExposureClear) passed=$($result.Passed)"
+    Expect ($text.Contains('5 other inbound Allow rule(s)')) 'foreign exposure not reported'
+    Expect (-not $text.Contains((Get-CoworkerText -Key 'verify.exposureFail' -Language 'en'))) 'foreign exposure printed as FAIL'
+
+    foreach ($case in @(
+            @{ Label = 'missing'; Rules = @() },
+            @{ Label = 'Any scope'; Rules = @(New-FirewallRuleFixture -RemoteAddress @('Any')) },
+            @{ Label = 'wider profile'; Rules = @(New-FirewallRuleFixture -Profile 'Private, Public') })) {
+        $script:mock.FirewallRules = $case.Rules
+        $result = @(& $run | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties.Name -contains 'ExposureClear' })[0]
+        Expect (-not $result.ExposureClear -and -not $result.Passed) "$($case.Label): clear=$($result.ExposureClear)"
+    }
+}
+
+Check 'catalog: the foreign-rule warning is bilingual and the blocking exposure messages are gone' {
+    $entry = $script:CoworkerTextCatalog['guided.exposureWarn']
+    Expect ($null -ne $entry -and [string]$entry['en'] -match '\{0\}' -and [string]$entry['fa'] -match '\{0\}') 'guided.exposureWarn missing or has no summary placeholder'
+    Expect ([regex]::IsMatch([string]$entry['fa'], '[\u0600-\u06FF]')) 'guided.exposureWarn has no Persian text'
+    foreach ($retired in @('guided.exposure', 'drift.exposure', 'adopt.foreign')) {
+        Expect (-not $script:CoworkerTextCatalog.ContainsKey($retired)) "$retired still in the catalog"
+    }
+}
+
+Check 'own rule action: Create, Keep, Repair and RefuseNamesake' {
+    $scope = '192.168.10.20'
+    Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule $null -Port 8319 -Scope $scope) -ceq 'Create') 'missing rule'
+    Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule (New-FirewallRuleFixture) -Port 8319 -Scope $scope) -ceq 'Keep') 'correct rule'
+    foreach ($drift in @(
+            @{ RemoteAddress = @('192.168.10.30') }, @{ RemoteAddress = @('Any') }, @{ Profile = 'Domain, Private' },
+            @{ Enabled = 'False' }, @{ LocalAddress = @('192.168.10.5') }, @{ RemotePort = '50000' })) {
+        $label = ($drift.Keys | ForEach-Object { "$_=$($drift[$_])" }) -join ','
+        Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule (New-FirewallRuleFixture @drift) -Port 8319 -Scope $scope) -ceq 'Repair') "$label not repaired"
+    }
+    foreach ($namesake in @(@{ Protocol = 'UDP' }, @{ LocalPort = '8319-8320' }, @{ Direction = 'Outbound' }, @{ Action = 'Block' })) {
+        $label = ($namesake.Keys | ForEach-Object { "$_=$($namesake[$_])" }) -join ','
+        Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule (New-FirewallRuleFixture @namesake) -Port 8319 -Scope $scope) -ceq 'RefuseNamesake') "$label not refused"
+    }
+}
+
+Check 'own rule identity: a drifted own rule is still ours; a foreign name or a Block rule is not' {
+    Expect (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Enabled 'False' -Profile 'Public' -RemoteAddress @('Any') -LocalAddress @('10.0.0.1')) -Port 8319) 'drifted own rule'
+    Expect (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Protocol '6') -Port 8319) 'numeric TCP'
+    Expect (-not (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Name 'Other-TCP8319') -Port 8319)) 'foreign name'
+    Expect (-not (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Name 'cpausagekeepercoworker-tcp8319') -Port 8319)) 'case-folded name'
+    Expect (-not (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Action 'Block') -Port 8319)) 'Block rule'
+    Expect (-not (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Protocol 'Any') -Port 8319)) 'Any protocol'
+}
+
+Check 'own rule correctness: exact Private allow for the scope with no stale filters' {
+    Expect (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture) -Port 8319 -Scope '192.168.10.20') 'correct rule'
+    Expect (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture -RemoteAddress @('192.168.10.0/24')) -Port 8319 -Scope '192.168.10.20')) 'wider scope'
+    Expect (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture -LocalAddress @('192.168.10.5')) -Port 8319 -Scope '192.168.10.20')) 'local address'
+}
+
+Check 'name availability: only a broken namesake refuses' {
+    $script:mock.FirewallRules = @()
+    Assert-CoworkerFirewallRuleNameAvailable -Port 8319 -Scope '192.168.10.20'
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Enabled 'False' -Profile 'Public')
+    Assert-CoworkerFirewallRuleNameAvailable -Port 8319 -Scope '192.168.10.20'
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Protocol 'UDP')
+    Expect-Throw { Assert-CoworkerFirewallRuleNameAvailable -Port 8319 -Scope '192.168.10.20' } 'not this installer'
+}
+
+Check 'ensure: a missing own rule is created even while foreign wide rules already cover the port' {
+    Reset-Mocks
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Name 'Foreign-Wide' -Profile 'Any' -LocalPort 'Any' -RemoteAddress @('Any'))
+    $ledger = @{}
+    $transaction = @{}
+    $action = Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger $ledger -TransactionState $transaction 6>$null
+    Expect ($action -ceq 'Create') "action $action"
+    Expect ((@($script:mock.FirewallWrites) -join ',') -ceq 'new:CPAUsageKeeperCoworker-TCP8319') "writes: $(@($script:mock.FirewallWrites) -join ',')"
+    $own = @(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319')
+    Expect ($own.Count -eq 1 -and (Test-CoworkerOwnedFirewallRuleCorrect -Rule $own[0] -Port 8319 -Scope '192.168.10.20')) 'created rule is not correct'
+    Expect ($transaction['FwAction'] -ceq 'created' -and $null -ne $ledger['CreatedRule']) 'creation not recorded'
+    Expect ((@(Get-NetFirewallRule -Name 'Foreign-Wide'))[0].Profile -ceq 'Any') 'foreign rule changed'
+    Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $ledger 6>$null
+    Expect (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319').Count -eq 0) 'undo left the created rule'
+}
+
+Check 'ensure: a drifted own rule is repaired in place and restored by undo; a correct one is kept; a namesake throws' {
+    Reset-Mocks
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Enabled 'False' -Profile 'Domain, Private' -RemoteAddress @('Any'))
+    $ledger = @{}
+    $action = Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger $ledger 6>$null
+    Expect ($action -ceq 'Repair') "action $action"
+    $own = (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319'))[0]
+    Expect (Test-CoworkerOwnedFirewallRuleCorrect -Rule $own -Port 8319 -Scope '192.168.10.20') 'repaired rule is not correct'
+    Expect ($null -ne $ledger['Snapshot'] -and $ledger['Snapshot'].Profile -ceq 'Domain, Private') 'snapshot not recorded'
+    Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $ledger 6>$null
+    $own = (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319'))[0]
+    Expect ($own.Profile -ceq 'Domain, Private' -and $own.Enabled -ceq 'False') 'undo did not restore the drifted shape'
+
+    Reset-Mocks
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture)
+    Expect ((Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger @{} 6>$null) -ceq 'Keep') 'correct rule not kept'
+    Expect ($script:mock.FirewallWrites.Count -eq 0) 'kept rule was written'
+
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Action 'Block')
+    Expect-Throw { Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger @{} 6>$null } 'not this installer'
+    Expect ($script:mock.FirewallWrites.Count -eq 0) 'namesake was written'
+}
+
+Check 'exposure: a drifted own rule is ours, never reported as a foreign rule' {
+    Reset-Mocks
+    # The guided suite replaces Get-CoworkerForeignExposure with a mock, so load the real one from source.
+    $common = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir 'CoworkerKeeper.Common.ps1'), [ref]$null, [ref]$null)
+    $realFunction = $common.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-CoworkerForeignExposure' }, $true)
+    Expect ($null -ne $realFunction) 'Get-CoworkerForeignExposure not found in Common'
+    $realSource = $realFunction.Extent.Text -replace '^function Get-CoworkerForeignExposure', 'function Get-RealForeignExposure'
+    . ([scriptblock]::Create($realSource))
+    $script:mock.FirewallRules = @(
+        (New-FirewallRuleFixture -Profile 'Domain, Private' -RemoteAddress @('Any')),
+        (New-FirewallRuleFixture -Name 'Foreign-Wide' -Profile 'Any' -LocalPort 'Any' -RemoteAddress @('Any')))
+    function Get-NetFirewallRule { [CmdletBinding()] param([string] $Name, [string] $PolicyStore, [string] $Direction, [string] $Action, [string] $Enabled) @($script:mock.FirewallRules) }
+    $savedAppRoot = $script:CoworkerAppRoot
+    $script:CoworkerAppRoot = Join-Path ([IO.Path]::GetTempPath()) 'coworker-exposure-test'
+    try { $result = Get-RealForeignExposure -Port 8319 -AllowedRemoteAddress '192.168.10.20' }
+    finally { $script:CoworkerAppRoot = $savedAppRoot }
+    Remove-Item Function:\Get-NetFirewallRule
+    Expect (@($result.Hits).Count -eq 1 -and $result.Hits[0].Name -ceq 'Foreign-Wide') "hits: $((@($result.Hits) | ForEach-Object Name) -join ',')"
+}
+
+Check 'coverage: package-bound and owner-bound rules neither cover nor block the port' {
+    Reset-Mocks
+    $wide = @{ Name = 'Wide'; Profile = 'Any'; LocalPort = 'Any'; RemoteAddress = @('Any') }
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture @wide -Package 'S-1-15-2-1-2-3')
+    Expect (-not (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20')) 'package rule counted as coverage'
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture @wide -Owner 'S-1-5-18')
+    Expect (-not (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20')) 'owner rule counted as coverage'
+    foreach ($unbound in @('Any', '')) {
+        $script:mock.FirewallRules = @(New-FirewallRuleFixture @wide -Package $unbound)
+        Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') "Package '$unbound' not evaluated"
+    }
+    $script:mock.FirewallRules = @((New-FirewallRuleFixture), (New-FirewallRuleFixture -Name 'AppBlock' -Action 'Block' -RemoteAddress @('Any') -Package 'S-1-15-2-9'))
+    Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') 'package-bound block voided coverage'
+    $script:mock.FirewallRules = @((New-FirewallRuleFixture), (New-FirewallRuleFixture -Name 'UserBlock' -Action 'Block' -RemoteAddress @('Any') -Owner 'S-1-5-21-1-2-3-1001'))
+    Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') 'owner-bound block voided coverage'
 }
 
 Check 'install failure after the change started returns 2, sanitized, and never prints the canaries' {
@@ -2068,13 +2290,13 @@ Check 'effective policy: a multi-range scope is covered only when every range is
 
 Check 'adoption: owned rule with several private tokens is adopted; public or Any tokens are refused' {
     $snapshot = { param($tokens) [pscustomobject]@{ Owned = $true; RemoteAddress = $tokens } }
-    $ok = Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('192.168.22.0/24', '192.168.2.0/24')) -PortCovered $true -ForeignExposed $false
+    $ok = Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('192.168.22.0/24', '192.168.2.0/24')) -PortCovered $true
     Expect ($ok.Ok -and $ok.Scope.Canonical -ceq '192.168.2.0/24,192.168.22.0/24') 'multi-token private rule not adopted'
-    Expect (-not (Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('192.168.2.0/24', '8.8.8.8')) -PortCovered $true -ForeignExposed $false).Ok) 'public token adopted'
-    Expect (-not (Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('Any')) -PortCovered $true -ForeignExposed $false).Ok) 'Any adopted'
+    Expect (-not (Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('192.168.2.0/24', '8.8.8.8')) -PortCovered $true).Ok) 'public token adopted'
+    Expect (-not (Get-CoworkerAdoptionCandidate -Snapshot (& $snapshot @('Any')) -PortCovered $true).Ok) 'Any adopted'
 }
 
-Check 'adoption refused when effective policy does not cover the scope or foreign exposure exists' {
+Check 'adoption refused when effective policy does not cover the scope; foreign exposure does not block it' {
     $fixture = New-HappyFixture -Name 'adopt-refused'
     Set-InstalledFixture -Fixture $fixture -Running
     $script:mock.FirewallRules = @(New-FirewallRuleFixture)
@@ -2082,9 +2304,10 @@ Check 'adoption refused when effective policy does not cover the scope or foreig
     $uncovered = Get-CoworkerManagerStatus -Layout $fixture.Layout -Generation $script:mock.Generation
     Expect (-not $uncovered.AdoptionCandidate.Ok -and $uncovered.AdoptionCandidate.ReasonKey -ceq 'adopt.notCovered') "reason $($uncovered.AdoptionCandidate.ReasonKey)"
     $script:mock.Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'Private' })
-    $script:mock.Exposed = $true
+    $script:mock.ExposureHits = New-ExposureHits -Count 3
     $exposed = Get-CoworkerManagerStatus -Layout $fixture.Layout -Generation $script:mock.Generation
-    Expect (-not $exposed.AdoptionCandidate.Ok -and $exposed.AdoptionCandidate.ReasonKey -ceq 'adopt.foreign') "reason $($exposed.AdoptionCandidate.ReasonKey)"
+    Expect ($exposed.AdoptionCandidate.Ok -and $exposed.AdoptionCandidate.Scope.Canonical -ceq '192.168.10.20') "candidate refused while foreign rules exist: $($exposed.AdoptionCandidate.ReasonKey)"
+    Expect (-not $script:CoworkerTextCatalog.ContainsKey('adopt.foreign')) 'adopt.foreign still in the catalog'
 }
 
 Check 'adoption writes the scope after approval, and a rule that changed before the lock writes nothing' {

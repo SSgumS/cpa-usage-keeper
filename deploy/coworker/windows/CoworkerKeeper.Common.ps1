@@ -2001,6 +2001,8 @@ function Test-FirewallRuleShapeMatches {
         $keeperExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
         if ($appFilter.Program -ne $keeperExe) { return $false }
     }
+    # An app-package or owner-bound rule never matches this service's traffic.
+    if (Test-CoworkerFirewallRuleBoundElsewhere -Package ([string]$appFilter.Package) -Owner ([string]$Rule.Owner)) { return $false }
     # Service filter: a rule bound to another service does not cover us. Same
     # uncertainty contract as the program filter: an absent filter object is
     # unknown scope, not unrestricted — not coverage for an allow, a potential
@@ -2111,8 +2113,10 @@ function Test-FirewallRuleCoversPort {
     }
 }
 
-# ONE ownership predicate shared by Register and Uninstall — divergent tests
-# mean a rule gets reconciled by one script and abandoned by the other.
+# STRICT "ours and exactly as written" predicate, used for adoption and the
+# own-rule snapshot. Register, Upgrade, Uninstall and the exposure exclusion use
+# the looser Test-CoworkerFirewallRuleIdentity, so a drifted own rule is still
+# repaired and removed as ours; keep those callers on identity, not on this test.
 # Firewall rules carry no owner field, so ownership is a heuristic: exact
 # deployment name + inbound + TCP exactly (never Any-protocol — this toolset
 # only writes TCP) + PROVEN port membership (exact or range covering the
@@ -2148,6 +2152,165 @@ function Test-CoworkerFirewallRuleOwned {
     # Exact port: a range or list that merely includes the port is not this rule.
     $pieces = @((@($lp) -join ',') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     return ($pieces.Count -eq 1 -and $pieces[0] -ceq "$Port")
+}
+
+# "Ours even if drifted": exact deployment name, inbound allow, TCP, exactly the
+# coworker port. Enabled, profile and addresses may have drifted — those are
+# repaired, not refused. A same-named rule that fails this (Block, UDP, another
+# port, outbound) is somebody's deliberate edit and is left untouched.
+function Test-CoworkerFirewallRuleIdentity {
+    param(
+        [Parameter(Mandatory)] $Rule,
+        [int] $Port = $script:CoworkerPort
+    )
+    $expectedName = "$($script:CoworkerServiceName)-TCP$Port"
+    if (-not [string]::Equals($Rule.Name, $expectedName, [System.StringComparison]::Ordinal)) { return $false }
+    if ("$($Rule.Direction)" -ne 'Inbound') { return $false }
+    if ("$($Rule.Action)" -ne 'Allow') { return $false }
+    $portFilter = $Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+    if (-not $portFilter -or "$($portFilter.Protocol)" -notin @('TCP', '6')) { return $false }
+    $lp = $portFilter.LocalPort
+    if (-not $lp -or "$lp" -eq 'Any') { return $false }
+    $pieces = @((@($lp) -join ',') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    return ($pieces.Count -eq 1 -and $pieces[0] -ceq "$Port")
+}
+
+# Our rule exactly as the installer writes it: identity plus enabled, Private
+# only, the declared remote scope, and no local-address or remote-port filters.
+function Test-CoworkerOwnedFirewallRuleCorrect {
+    param(
+        [Parameter(Mandatory)] $Rule,
+        [int] $Port = $script:CoworkerPort,
+        [string] $Scope = $script:CoworkerAllowedRemoteAddress
+    )
+    if (-not (Test-CoworkerFirewallRuleIdentity -Rule $Rule -Port $Port)) { return $false }
+    if ("$($Rule.Enabled)" -notin @('True', 'true')) { return $false }
+    if ("$($Rule.Profile)" -ne 'Private') { return $false }
+    $addrFilter = $Rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+    $portFilter = $Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+    if (-not $addrFilter -or -not $portFilter) { return $false }
+    if ($addrFilter.LocalAddress -and (@($addrFilter.LocalAddress) -notcontains 'Any')) { return $false }
+    if ($portFilter.RemotePort -and "$($portFilter.RemotePort)" -ne 'Any') { return $false }
+    return [bool](Test-CoworkerRemoteAddressSetEqual -Actual @($addrFilter.RemoteAddress) -Expected $Scope)
+}
+
+# Decision for the installer's own rule: Create when absent, Keep when already
+# correct, Repair when it is ours but drifted, RefuseNamesake when something else
+# holds our name.
+function Get-CoworkerOwnedFirewallRuleAction {
+    param(
+        $Rule,
+        [int] $Port = $script:CoworkerPort,
+        [string] $Scope = $script:CoworkerAllowedRemoteAddress
+    )
+    if ($null -eq $Rule) { return 'Create' }
+    if (-not (Test-CoworkerFirewallRuleIdentity -Rule $Rule -Port $Port)) { return 'RefuseNamesake' }
+    if (Test-CoworkerOwnedFirewallRuleCorrect -Rule $Rule -Port $Port -Scope $Scope) { return 'Keep' }
+    return 'Repair'
+}
+
+# Make the installer's own rule exist exactly as written (Keep, Repair or Create)
+# and return the action taken. What this call changed goes into -Ledger so
+# Undo-CoworkerOwnedFirewallRuleEnsure can reverse it: a created rule is removed,
+# a repaired rule gets every field it had back. -TransactionState also receives
+# the same facts for the installer's own compensation. A namesake is refused.
+function Invoke-CoworkerOwnedFirewallRuleEnsure {
+    param(
+        [int] $Port = $script:CoworkerPort,
+        [string] $Scope = $script:CoworkerAllowedRemoteAddress,
+        [Parameter(Mandatory)] [hashtable] $Ledger,
+        [hashtable] $TransactionState
+    )
+    $ruleName = "$($script:CoworkerServiceName)-TCP$Port"
+    $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    $action = Get-CoworkerOwnedFirewallRuleAction -Rule $existing -Port $Port -Scope $Scope
+    switch ($action) {
+        'Keep' {
+            # A correct rule is still no proof of reachability: a block rule can override it.
+            if (-not (Test-CoworkerPortCovered -Port $Port -RemoteScope $Scope)) {
+                throw "The coworker firewall rule exists and is shaped correctly, but the port still probes as unreachable — a block rule or policy overrides it. Fix the firewall policy before continuing."
+            }
+        }
+        'Repair' {
+            # Rewrite in place: remove and recreate would open a zero-coverage window on failure.
+            # Every field the rewrite changes is snapshotted first, because restoring only some
+            # of them would silently widen a rule that originally restricted the others.
+            $snapAddr = $existing | Get-NetFirewallAddressFilter
+            $snapPort = $existing | Get-NetFirewallPortFilter
+            $Ledger['Snapshot'] = @{
+                Direction     = $existing.Direction
+                Action        = $existing.Action
+                Enabled       = $existing.Enabled
+                Profile       = $existing.Profile
+                RemoteAddress = @($snapAddr.RemoteAddress)
+                LocalAddress  = @($snapAddr.LocalAddress)
+                LocalPort     = @($snapPort.LocalPort)
+                RemotePort    = @($snapPort.RemotePort)
+                Protocol      = $snapPort.Protocol
+                RuleName      = $existing.Name
+            }
+            if ($TransactionState) {
+                $TransactionState['FwAction'] = 'reconciled'
+                $TransactionState['FwSnapshot'] = $Ledger['Snapshot']
+            }
+            Write-Host "  Updating the coworker firewall rule to TCP $Port / scope $Scope"
+            $existing | Set-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -Profile Private `
+                -Protocol TCP -LocalPort $Port -RemoteAddress (Get-CoworkerScopeTokens -Scope $Scope) `
+                -RemotePort Any -LocalAddress Any -ErrorAction Stop | Out-Null
+            if (-not (Test-CoworkerPortCovered -Port $Port -RemoteScope $Scope)) {
+                throw "Firewall rule update did not produce a reachable port — a block rule or policy may override it. Fix the firewall policy before continuing."
+            }
+        }
+        'Create' {
+            Write-Host "  Creating firewall rule for TCP $Port only"
+            $Ledger['CreatedRule'] = New-NetFirewallRule -Name $ruleName -DisplayName 'CPA Usage Keeper Coworker' `
+                -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress (Get-CoworkerScopeTokens -Scope $Scope) `
+                -Action Allow -Profile Private -ErrorAction Stop
+            if ($TransactionState) { $TransactionState['FwAction'] = 'created' }
+            if (-not (Test-CoworkerPortCovered -Port $Port -RemoteScope $Scope)) {
+                throw "Firewall rule was created but the port still probes as unreachable — a block rule or policy may override it. Fix the firewall policy before continuing."
+            }
+        }
+        default {
+            throw "A firewall rule named '$ruleName' exists but is not this installer's inbound allow rule for TCP $Port. It was left unchanged. Rename or remove it, then retry."
+        }
+    }
+    return $action
+}
+
+# Reverses what Invoke-CoworkerOwnedFirewallRuleEnsure recorded in -Ledger.
+function Undo-CoworkerOwnedFirewallRuleEnsure {
+    param([Parameter(Mandatory)] [hashtable] $Ledger)
+    if ($Ledger['CreatedRule']) {
+        try { $Ledger['CreatedRule'] | Remove-NetFirewallRule -ErrorAction SilentlyContinue }
+        catch { Write-Host 'WARNING: could not remove the firewall rule created by this invocation — inspect it in the firewall console.' -ForegroundColor Red }
+    }
+    elseif ($Ledger['Snapshot']) {
+        try {
+            $snap = $Ledger['Snapshot']
+            # Restore exactly what was captured; forcing RemotePort or LocalAddress to Any
+            # would widen a rule that originally restricted them.
+            Set-NetFirewallRule -Name $snap.RuleName -Direction $snap.Direction -Action $snap.Action -Enabled $snap.Enabled `
+                -Profile $snap.Profile -Protocol $snap.Protocol -LocalPort $snap.LocalPort `
+                -RemoteAddress $snap.RemoteAddress -RemotePort $snap.RemotePort -LocalAddress $snap.LocalAddress -ErrorAction Stop | Out-Null
+            Write-Host '  restored the firewall rule to its pre-reconcile shape.' -ForegroundColor Yellow
+        }
+        catch {
+            Write-Host 'WARNING: the coworker firewall rule was rewritten but could not be restored to its original shape — review it in the firewall console.' -ForegroundColor Red
+        }
+    }
+}
+
+function Assert-CoworkerFirewallRuleNameAvailable {
+    param(
+        [int] $Port = $script:CoworkerPort,
+        [string] $Scope = $script:CoworkerAllowedRemoteAddress
+    )
+    $ruleName = "$($script:CoworkerServiceName)-TCP$Port"
+    $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    if ((Get-CoworkerOwnedFirewallRuleAction -Rule $existing -Port $Port -Scope $Scope) -eq 'RefuseNamesake') {
+        throw "A firewall rule named '$ruleName' exists but is not this installer's inbound allow rule for TCP $Port. It was left unchanged. Rename or remove it, then retry."
+    }
 }
 
 # Block-rule test: same shape checks, but the question is OVERLAP — a block
@@ -2744,6 +2907,15 @@ function Test-CoworkerDestination {
     return [pscustomobject]@{ Ok = $ok; Failure = $first; Failures = @($failures) }
 }
 
+# A firewall rule bound to an app package or to an owning principal admits only
+# that app's or owner's traffic, so it can neither expose nor block this
+# service. Windows reports an unbound package as an empty string.
+function Test-CoworkerFirewallRuleBoundElsewhere {
+    param([AllowNull()] [AllowEmptyString()] [string] $Package, [AllowNull()] [AllowEmptyString()] [string] $Owner)
+    if (-not [string]::IsNullOrWhiteSpace($Package) -and $Package.Trim() -notin @('Any', '*')) { return $true }
+    return (-not [string]::IsNullOrWhiteSpace($Owner))
+}
+
 function Test-CoworkerForeignExposure {
     param(
         [AllowEmptyCollection()] [object[]] $Rules = @(),
@@ -2781,6 +2953,9 @@ function Test-CoworkerForeignExposure {
         $service = [string]$rule.Service
         if ($service -and $service -ne 'Any' -and
             -not [string]::Equals($service, $ServiceName, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        # A rule bound to an app package (Store/UWP) or owned by a principal only
+        # applies to that app's or owner's traffic, never to this service.
+        if (Test-CoworkerFirewallRuleBoundElsewhere -Package ([string]$rule.Package) -Owner ([string]$rule.Owner)) { continue }
 
         $localPort = $rule.LocalPort
         if ($null -eq $localPort -or ([string]($localPort) -join '').Trim() -eq '' -or (([string]$localPort).Trim() -match '^(?i)(any|\*)$')) {
@@ -2852,22 +3027,22 @@ function Test-CoworkerForeignExposure {
             }
         }
         if ($reasons.Count -gt 0) {
-            $hits.Add([pscustomobject]@{ Name = $name; Reason = ($reasons -join '; ') })
+            $display = [string]$rule.DisplayName
+            $hits.Add([pscustomobject]@{ Name = $name; DisplayName = $(if ($display) { $display } else { $name }); Reason = ($reasons -join '; ') })
         }
     }
     return [pscustomobject]@{ Exposed = ($hits.Count -gt 0); Hits = @($hits) }
 }
 
 # Builds rule descriptors from the live firewall for the pure evaluator.
-# Ownership is proven by name AND shape (Test-CoworkerFirewallRuleOwned): a
-# same-named rule with a foreign shape is evaluated like any foreign rule.
-# -IncludeOwnedRule evaluates the installer's own rule too, which is how the
-# deployment gate proves that rule stays Private-only and in scope.
+# The installer's own rule is excluded by identity (Test-CoworkerFirewallRuleIdentity),
+# so a drifted own rule is never reported as foreign; its correctness is judged
+# separately by Test-CoworkerOwnedFirewallRuleCorrect. A same-named rule that
+# fails the identity check is evaluated like any foreign rule.
 function Get-CoworkerForeignExposure {
     param(
         [int] $Port = $script:CoworkerPort,
-        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress,
-        [switch] $IncludeOwnedRule
+        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress
     )
     $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop)
     $descriptors = @()
@@ -2876,7 +3051,7 @@ function Get-CoworkerForeignExposure {
         $portFilter = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
         $appFilter = $rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
         $svcFilter = $rule | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
-        $owned = (-not $IncludeOwnedRule) -and (Test-CoworkerFirewallRuleOwned -Rule $rule -Port $Port)
+        $owned = Test-CoworkerFirewallRuleIdentity -Rule $rule -Port $Port
         $descriptors += [pscustomobject]@{
             Name          = $rule.Name
             Owned         = [bool]$owned
@@ -2889,6 +3064,9 @@ function Get-CoworkerForeignExposure {
             RemoteAddress = if ($addrFilter) { @($addrFilter.RemoteAddress) } else { @() }
             Program       = if ($appFilter) { "$($appFilter.Program)" } else { '' }
             Service       = if ($svcFilter) { "$($svcFilter.Service)" } else { '' }
+            Package       = if ($appFilter) { "$($appFilter.Package)" } else { '' }
+            Owner         = "$($rule.Owner)"
+            DisplayName   = "$($rule.DisplayName)"
         }
     }
     # Ownership travels on each descriptor; an empty owned name disables the
@@ -2896,17 +3074,49 @@ function Get-CoworkerForeignExposure {
     return Test-CoworkerForeignExposure -Rules $descriptors -Port $Port -OwnedRuleName '' -AllowedRemoteAddress $AllowedRemoteAddress
 }
 
-function Assert-CoworkerNoForeignExposure {
+# One-line summary of foreign rules that admit the port beyond the declared
+# scope: a count plus a few readable names. $null when nothing is wider.
+function Format-CoworkerForeignExposureSummary {
     param(
+        [Parameter(Mandatory)] $Result,
         [int] $Port = $script:CoworkerPort,
         [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress,
-        [switch] $IncludeOwnedRule
+        [int] $MaxExamples = 3
     )
-    $result = Get-CoworkerForeignExposure -Port $Port -AllowedRemoteAddress $AllowedRemoteAddress -IncludeOwnedRule:$IncludeOwnedRule
-    if ($result.Exposed) {
-        $details = (@($result.Hits) | ForEach-Object { "$($_.Name): $($_.Reason)" }) -join ' | '
-        throw "Firewall exposure detected for TCP $Port outside the Private profile or the allowed scope '$AllowedRemoteAddress' (no firewall rule was modified): $details"
+    $hits = @($Result.Hits)
+    if ($hits.Count -eq 0) { return $null }
+    $names = @($hits | Select-Object -First $MaxExamples | ForEach-Object {
+        if ($_.PSObject.Properties.Name -contains 'DisplayName' -and $_.DisplayName) { "$($_.DisplayName)" } else { "$($_.Name)" }
+    })
+    $text = "$($hits.Count) other inbound Allow rule(s) not managed by this installer admit TCP $Port beyond Private/${AllowedRemoteAddress}: $($names -join ', ')"
+    if ($hits.Count -gt $names.Count) { $text += " and $($hits.Count - $names.Count) more" }
+    return "$text. They were left unchanged."
+}
+
+# Summary line for foreign rules, or $null when there are none. A failed listing
+# is reported inside the line itself instead of throwing.
+function Get-CoworkerForeignExposureNotice {
+    param(
+        [int] $Port = $script:CoworkerPort,
+        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress
+    )
+    try {
+        $result = Get-CoworkerForeignExposure -Port $Port -AllowedRemoteAddress $AllowedRemoteAddress
+        return (Format-CoworkerForeignExposureSummary -Result $result -Port $Port -AllowedRemoteAddress $AllowedRemoteAddress)
     }
+    catch {
+        return "Could not check other firewall rules for TCP ${Port}: $($_.Exception.Message)"
+    }
+}
+
+# Other rules are the operator's business: report them, never block on them.
+function Write-CoworkerForeignExposureWarning {
+    param(
+        [int] $Port = $script:CoworkerPort,
+        [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress
+    )
+    $notice = Get-CoworkerForeignExposureNotice -Port $Port -AllowedRemoteAddress $AllowedRemoteAddress
+    if ($notice) { Write-Warning $notice }
 }
 
 function ConvertFrom-ScQFailure {
@@ -3483,8 +3693,18 @@ $script:CoworkerConfigRootLeaf = '.cpa-usage-keeper-coworker'
 
 # The coworker app folder holds the service executable, so it must be a folder only administrators
 # can replace. A folder inside a user profile (Downloads, Desktop, Documents) is writable by that user,
-# who could swap the executable the service runs as SYSTEM, so every profile folder is refused.
+# who could swap the executable the service runs as SYSTEM, so a profile folder only draws a warning (operator choice).
 # Off Windows there is no ProfileList and the profile rule is skipped.
+function Test-CoworkerPathInProfile {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-CoworkerOnWindows)) { return $false }
+    $publicFolder = [Environment]::GetEnvironmentVariable('PUBLIC')
+    foreach ($profilePath in (@(Get-CoworkerProfileListPaths) + @($publicFolder))) {
+        if ([string]$profilePath -and (Test-CoworkerPathWithin -Child $Path -Parent ([string]$profilePath))) { return $true }
+    }
+    return $false
+}
+
 function Assert-CoworkerAppRootValue {
     param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Path, [string] $Label = 'Coworker app folder')
     $canonical = Assert-CoworkerLocationPath -Path $Path -Label $Label
@@ -3497,12 +3717,8 @@ function Assert-CoworkerAppRootValue {
     }
     Assert-CoworkerNoReparsePointOnPath -Path $canonical
     if (Test-CoworkerOnWindows) {
-        $publicFolder = [Environment]::GetEnvironmentVariable('PUBLIC')
-        foreach ($profilePath in (@(Get-CoworkerProfileListPaths) + @($publicFolder))) {
-            if ([string]$profilePath -and (Test-CoworkerPathWithin -Child $canonical -Parent ([string]$profilePath))) {
-                throw (New-CoworkerReasonException -Key 'loc.reason.appRootInProfile' `
-                        -Message 'The coworker app folder must not be inside a Windows user profile (Downloads, Desktop, Documents); a user could replace the service program there.')
-            }
+        if (Test-CoworkerPathInProfile -Path $canonical) {
+            Write-Warning 'The coworker app folder is inside a Windows user profile (Downloads, Desktop, Documents); a user could replace the service program there.'
         }
         $aclFacts = @(Get-CoworkerAppRootAclFacts -Path $canonical)
         $aclVerdict = if ($aclFacts.Count -eq 0) { [pscustomobject]@{ Ok = $false; Path = $canonical; Sid = 'unknown' } } else { Test-CoworkerAppRootAclFacts -Facts $aclFacts }
@@ -3586,6 +3802,7 @@ function Get-CoworkerDefaultAppRootFor {
     $parent = Get-CoworkerParentPath $IncumbentAppRoot
     if (-not $parent) { return $script:CoworkerDefaultAppRoot }
     $candidate = "$($parent.TrimEnd('\'))\$($script:CoworkerAppRootLeaf)"
+    if (Test-CoworkerPathInProfile -Path $candidate) { return $script:CoworkerDefaultAppRoot }
     try { return (Assert-CoworkerAppRootValue -Path $candidate) }
     catch { return $script:CoworkerDefaultAppRoot }
 }

@@ -9,7 +9,8 @@
     health/readiness waits, exact version match, health of BOTH keepers, the
     credit-manager effective-pricing contract, ACL ledger consistency, honest
     sync state, firewall coverage computed by the same probe Register uses,
-    and no exposure beyond the Private profile and declared scope. Exits
+    and the coworker's own firewall rule present, Private-only and in scope
+    (other rules only warn). Exits
     nonzero when any gate fails.
 
 .PARAMETER PricingModel
@@ -230,10 +231,20 @@ Gate 'firewall coverage matches declared scope' {
     }
 }
 
-Gate 'no firewall rule exposes the port beyond Private and the declared scope' {
-    # The installer's own rule is evaluated too: it must stay Private-only.
-    Assert-CoworkerNoForeignExposure -IncludeOwnedRule
+Gate 'the coworker firewall rule is present, Private-only and scoped to the declared scope' {
+    $ownRuleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
+    $ownRule = Get-NetFirewallRule -Name $ownRuleName -ErrorAction SilentlyContinue
+    if (-not $ownRule) {
+        throw "firewall rule $ownRuleName is missing. Re-run Register-CoworkerKeeperService.ps1."
+    }
+    if (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule $ownRule)) {
+        throw "firewall rule $ownRuleName is not an enabled, Private-only allow for TCP $($script:CoworkerPort) scoped to '$($script:CoworkerAllowedRemoteAddress)'. Re-run Register-CoworkerKeeperService.ps1."
+    }
 }
+
+# Other rules are the operator's business: reported, never a failed gate.
+$foreignNotice = Get-CoworkerForeignExposureNotice
+if ($foreignNotice) { Write-Host "WARN  $foreignNotice" -ForegroundColor Yellow }
 
 if ($failures.Count -gt 0) {
     Write-Host "`n$($failures.Count) gate(s) failed." -ForegroundColor Red

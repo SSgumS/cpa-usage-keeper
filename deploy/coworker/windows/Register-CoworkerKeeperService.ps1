@@ -218,8 +218,7 @@ $repairPriorDelayed = $false
 $repairStoppedByUs = $false
 # Firewall ownership ledgers, read by the catch lane below: an early throw
 # must find initialized values, not rely on non-strict-mode undefined reads.
-$script:createdFirewallRule = $null
-$script:ruleSnapshot = $null
+$script:firewallLedger = @{}
 
 if ($CreateOnly) {
     if ($existing) {
@@ -334,115 +333,15 @@ try {
     }
 
     Write-Step 'Ensuring the port is reachable from the declared scope'
-    Assert-CoworkerNoForeignExposure
-    $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
-    # Ownership heuristic: firewall rules carry no owner field, so the exact
-    # deployment-specific name plus our traffic shape is the only available
-    # proof. A rule matching name but a foreign shape is treated as foreign —
-    # editing or deleting someone else's rule is worse than leaving residue.
-    $ourRule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-    $ourRuleMatches = $false
-    $ourRuleOwned = $false
-    if ($ourRule) {
-        $addrFilter = $ourRule | Get-NetFirewallAddressFilter
-        $portFilter = $ourRule | Get-NetFirewallPortFilter
-        # One shared predicate across Register and Uninstall — a divergence
-        # means one script reconciles a rule the other refuses to remove.
-        $ourRuleOwned = Test-CoworkerFirewallRuleOwned -Rule $ourRule -Port $script:CoworkerPort
-        # A correctly shaped rule also carries no stale filters this toolset
-        # never writes: no local-address or remote-port restrictions.
-        $noStaleFilters = (
-            (-not $addrFilter.LocalAddress -or (@($addrFilter.LocalAddress) -contains 'Any')) -and
-            (-not $portFilter.RemotePort -or "$($portFilter.RemotePort)" -eq 'Any')
-        )
-        $ourRuleMatches = (
-            $ourRuleOwned -and
-            $noStaleFilters -and
-            $ourRule.Action -eq 'Allow' -and
-            $ourRule.Enabled -eq 'True' -and
-            $ourRule.Profile -eq 'Private' -and
-            (Test-CoworkerRemoteAddressSetEqual -Actual @($addrFilter.RemoteAddress) -Expected $script:CoworkerAllowedRemoteAddress) -and
-            ((@($portFilter.LocalPort) -join ',') -eq "$($script:CoworkerPort)")
-        )
+    # Other firewall rules are the operator's business: a summary warning, never a block.
+    # An installer-driven run already warned during its preflight.
+    if (-not $OwnedByCaller) {
+        Write-CoworkerForeignExposureWarning
     }
-
-    if ($ourRuleMatches) {
-        # A correctly shaped rule is not coverage when a block rule overrides
-        # it — probe effectiveness here exactly like the update/create paths.
-        if (-not (Test-CoworkerPortCovered)) {
-            throw "The coworker firewall rule exists and is shaped correctly, but the port still probes as unreachable — a block rule or policy overrides it. Fix the firewall policy before continuing."
-        }
-        Write-Step 'Port already covered by the configured rule'
-    }
-    elseif ($ourRuleOwned) {
-        # Reconcile BEFORE the foreign-coverage check: the stale rule itself
-        # (e.g. an old broad Any scope) would otherwise satisfy the probe and
-        # the declared narrower scope would never take effect. Rewrite in
-        # place — remove/recreate would open a zero-coverage window on failure.
-        Write-Step "Updating the coworker firewall rule to TCP $($script:CoworkerPort) / scope $($script:CoworkerAllowedRemoteAddress)"
-        # Snapshot the rule's original shape BEFORE rewriting: a failure after
-        # this point must restore what was there, not leave a half-reconciled
-        # rule. Recorded against the inspected instance so a same-named swap-in
-        # cannot be restored-over either.
-        # Snapshot EVERY field the reconcile will change. LocalAddress and
-        # RemotePort are not optional extras: restoring only the named-shape
-        # fields and forcing both to Any silently widens a rule that originally
-        # restricted them. The instance name+store are recorded so a restore
-        # that no longer matches can refuse rather than rewrite a replacement.
-        $snapAddrFilter = $ourRule | Get-NetFirewallAddressFilter
-        $snapPortFilter = $ourRule | Get-NetFirewallPortFilter
-        $script:ruleSnapshot = @{
-            Direction     = $ourRule.Direction
-            Action        = $ourRule.Action
-            Enabled       = $ourRule.Enabled
-            Profile       = $ourRule.Profile
-            RemoteAddress = @($snapAddrFilter.RemoteAddress)
-            LocalAddress  = @($snapAddrFilter.LocalAddress)
-            LocalPort     = @($snapPortFilter.LocalPort)
-            RemotePort    = @($snapPortFilter.RemotePort)
-            Protocol      = $snapPortFilter.Protocol
-            RuleName      = $ourRule.Name
-        }
-        # Bind the write to the INSPECTED instance: Set-NetFirewallRule by name
-        # alone could act on a same-named rule swapped in between inspection and
-        # write. -AssociatedNetFirewallRule from the inspected object keeps the
-        # update on the exact rule whose shape was just verified.
-        # Record the reconciliation intent and snapshot BEFORE the write: a
-        # probe failure must not strand compensation solely inside Register —
-        # the caller needs the original settings regardless of how this ends.
-        if ($TransactionState) {
-            $TransactionState['FwAction'] = 'reconciled'
-            $TransactionState['FwSnapshot'] = $script:ruleSnapshot
-        }
-        $ourRule | Set-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -Profile Private `
-            -Protocol TCP -LocalPort $script:CoworkerPort -RemoteAddress (Get-CoworkerScopeTokens -Scope $script:CoworkerAllowedRemoteAddress) `
-            -RemotePort Any -LocalAddress Any `
-            -ErrorAction Stop | Out-Null
-        if (-not (Test-CoworkerPortCovered)) {
-            throw "Firewall rule update did not produce a reachable port — a block rule or policy may override it. Fix the firewall policy before continuing."
-        }
-    }
-    elseif (Test-CoworkerPortCovered) {
-        # A pre-existing rule already allows the port; create nothing.
-        Write-Step 'Port already allowed by an existing firewall rule — creating nothing'
-        if ($TransactionState) { $TransactionState['FwAction'] = 'none' }
-    }
-    else {
-        Write-Step "Creating firewall rule for TCP $($script:CoworkerPort) only"
-        # Track the created instance so a later start/health failure removes
-        # exactly this rule — an attempt-created rule must not outlive a failed
-        # install.
-        $script:createdFirewallRule = New-NetFirewallRule -Name $ruleName -DisplayName 'CPA Usage Keeper Coworker' `
-            -Direction Inbound -Protocol TCP -LocalPort $script:CoworkerPort `
-            -RemoteAddress (Get-CoworkerScopeTokens -Scope $script:CoworkerAllowedRemoteAddress) `
-            -Action Allow -Profile Private -ErrorAction Stop
-        # Creation is a FACT this invocation can prove — record it in-process,
-        # never inferred afterwards from a name probe.
-        if ($TransactionState) { $TransactionState['FwAction'] = 'created' }
-        if (-not (Test-CoworkerPortCovered)) {
-            throw "Firewall rule was created but the port still probes as unreachable — a block rule or policy may override it. Fix the firewall policy before continuing."
-        }
-    }
+    # The own rule is always ensured, even when another rule already covers the port: it is the
+    # only rule this toolset may create, repair or remove. A same-named rule that is not our
+    # inbound TCP allow (Block, UDP, another port) is someone's deliberate edit and is refused.
+    Invoke-CoworkerOwnedFirewallRuleEnsure -Ledger $script:firewallLedger -TransactionState $TransactionState | Out-Null
 
     Write-Step 'Starting service'
     Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
@@ -462,34 +361,9 @@ try {
 catch {
     $reason = $_.Exception.Message
     Write-Host "Registration failed: $reason" -ForegroundColor Yellow
-    # Remove a firewall rule this invocation created before failing — an
-    # attempt-created rule must never outlive a failed install. A rule this
-    # invocation only RECONFIGURED is different: restore its original shape.
-    if ($script:createdFirewallRule) {
-        try {
-            $script:createdFirewallRule | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        }
-        catch {
-            Write-Host "WARNING: could not remove the firewall rule created by this invocation — inspect it in the firewall console." -ForegroundColor Red
-        }
-    }
-    elseif ($script:ruleSnapshot) {
-        try {
-            $snap = $script:ruleSnapshot
-            $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
-            # Restore EXACTLY what was captured: forcing RemotePort/LocalAddress
-            # to Any here would silently widen a rule that originally restricted
-            # them, and a restore that widens a pre-existing rule is worse than
-            # no restore at all.
-            Set-NetFirewallRule -Name $ruleName -Direction $snap.Direction -Action $snap.Action -Enabled $snap.Enabled `
-                -Profile $snap.Profile -Protocol $snap.Protocol -LocalPort $snap.LocalPort `
-                -RemoteAddress $snap.RemoteAddress -RemotePort $snap.RemotePort -LocalAddress $snap.LocalAddress -ErrorAction Stop | Out-Null
-            Write-Host '  restored the firewall rule to its pre-reconcile shape.' -ForegroundColor Yellow
-        }
-        catch {
-            Write-Host "WARNING: the coworker firewall rule was rewritten but could not be restored to its original shape — review it in the firewall console." -ForegroundColor Red
-        }
-    }
+    # An attempt-created rule must never outlive a failed install, and a rule this invocation only
+    # reconfigured gets its original shape back.
+    Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $script:firewallLedger
     if (-not $createdService -and -not $OwnedByCaller) {
         # The service pre-existed this invocation or creation failed partway —
         # deleting it would turn a reconfiguration failure into an outage. It

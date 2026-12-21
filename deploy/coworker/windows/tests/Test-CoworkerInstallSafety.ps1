@@ -104,6 +104,33 @@ try {
         Expect (Test-Exposure @(New-Rule @{ Program = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker\cpa-usage-keeper.exe'; Profile = 'Public' })).Exposed 'keeper program rule not flagged'
         Expect (Test-Exposure @(New-Rule @{ Program = ''; Profile = 'Public' })).Exposed 'missing program filter not treated as unrestricted'
     }
+    Check 'exposure: a package-bound rule is not exposure; Package Any, * or empty is still evaluated' {
+        Expect (-not (Test-Exposure @(New-Rule @{ Package = 'S-1-15-2-1-2-3-4'; Profile = 'Public'; LocalPort = @('Any') })).Exposed) 'package rule flagged'
+        foreach ($unbound in @('Any', '*', '')) {
+            Expect (Test-Exposure @(New-Rule @{ Package = $unbound; Profile = 'Public' })).Exposed "Package '$unbound' skipped"
+        }
+    }
+    Check 'exposure: an owner-bound rule is not exposure; an empty Owner is still evaluated' {
+        Expect (-not (Test-Exposure @(New-Rule @{ Owner = 'S-1-5-18'; Profile = 'Public'; LocalPort = @('Any') })).Exposed) 'SYSTEM-owned rule flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Owner = 'S-1-5-21-1-2-3-1001'; Profile = 'Any' })).Exposed) 'user-owned rule flagged'
+        Expect (Test-Exposure @(New-Rule @{ Owner = ''; Profile = 'Public' })).Exposed 'empty Owner skipped'
+    }
+    Check 'exposure: a hit carries the rule display name' {
+        $r = Test-Exposure @(New-Rule @{ Name = '{0a1b}'; DisplayName = 'Wide Rule'; Profile = 'Public' })
+        Expect ($r.Exposed -and $r.Hits[0].Name -ceq '{0a1b}' -and $r.Hits[0].DisplayName -ceq 'Wide Rule') "hit: $($r.Hits | Out-String)"
+    }
+    Check 'exposure summary: no hits yields nothing' {
+        $none = [pscustomobject]@{ Exposed = $false; Hits = @() }
+        Expect ($null -eq (Format-CoworkerForeignExposureSummary -Result $none -Port 8319 -AllowedRemoteAddress '192.168.1.0/24')) 'summary for no hits'
+    }
+    Check 'exposure summary: 90 hits give one line with the count, three names and the remainder' {
+        $hits = @(1..90 | ForEach-Object { [pscustomobject]@{ Name = "{rule-$_}"; DisplayName = "Rule $_"; Reason = 'profile' } })
+        $text = Format-CoworkerForeignExposureSummary -Result ([pscustomobject]@{ Exposed = $true; Hits = $hits }) -Port 8319 -AllowedRemoteAddress '192.168.1.0/24'
+        $expected = '90 other inbound Allow rule(s) not managed by this installer admit TCP 8319 beyond Private/192.168.1.0/24: Rule 1, Rule 2, Rule 3 and 87 more. They were left unchanged.'
+        Expect ($text -ceq $expected) "text: $text"
+        $two = Format-CoworkerForeignExposureSummary -Result ([pscustomobject]@{ Exposed = $true; Hits = @($hits[0], [pscustomobject]@{ Name = 'Bare'; DisplayName = ''; Reason = 'x' }) }) -Port 8319 -AllowedRemoteAddress 'Any'
+        Expect ($two -ceq '2 other inbound Allow rule(s) not managed by this installer admit TCP 8319 beyond Private/Any: Rule 1, Bare. They were left unchanged.') "two: $two"
+    }
 
     # --- SCM failure actions ------------------------------------------------
     $qfailureGood = @'
@@ -495,31 +522,90 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($source -match 'Test-CoworkerScFailureShape') 'failure actions not verified'
         Expect ($source -match '\$binPath = "`"\$winswExe`""') 'PathName not quoted'
         Expect ($source -match 'Assert-CoworkerRegisteredService -ExpectedPathName \$binPath') 'PathName/StartName not verified'
-        Expect ($source -match 'Assert-CoworkerNoForeignExposure') 'exposure probe missing'
     }
-    Check 'Register: firewall scope is compared as an address set and passed as token arrays' {
+    Check 'Register: foreign rules only warn and the own rule is always ensured' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Register-CoworkerKeeperService.ps1') -Raw
-        Expect ($source -match 'Test-CoworkerRemoteAddressSetEqual') 'set comparison missing'
-        Expect ($source -match '-RemoteAddress \(Get-CoworkerScopeTokens') 'token array missing'
-        Expect ($source -notmatch '-RemoteAddress \$script:CoworkerAllowedRemoteAddress') 'joined string still passed to the firewall'
+        Expect ($source -match 'if \(-not \$OwnedByCaller\) \{\s*Write-CoworkerForeignExposureWarning') 'foreign exposure warning missing or not limited to standalone runs'
+        Expect ($source -match 'Invoke-CoworkerOwnedFirewallRuleEnsure') 'own rule not ensured through the shared helper'
+        Expect ($source -match 'Undo-CoworkerOwnedFirewallRuleEnsure') 'own rule claims not unwound on failure'
+        foreach ($file in @('Register-CoworkerKeeperService.ps1', 'CoworkerKeeper.Common.ps1')) {
+            $text = Get-Content -LiteralPath (Join-Path $windowsDir $file) -Raw
+            Expect (-not $text.Contains('Port already allowed by an existing firewall rule')) "$file still skips the own rule when another rule covers the port"
+            Expect ($text -notmatch 'elseif \(Test-CoworkerPortCovered') "$file still branches on foreign coverage"
+        }
+    }
+    Check 'firewall: own rule scope is compared as an address set and passed as token arrays' {
+        $common = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
+        $correctAt = $common.IndexOf('function Test-CoworkerOwnedFirewallRuleCorrect')
+        $nextAt = $common.IndexOf("`nfunction ", $correctAt + 10)
+        Expect ($correctAt -gt 0 -and $common.Substring($correctAt, $nextAt - $correctAt).Contains('Test-CoworkerRemoteAddressSetEqual')) 'set comparison missing'
+        $ensureAt = $common.IndexOf('function Invoke-CoworkerOwnedFirewallRuleEnsure')
+        Expect ($ensureAt -gt 0 -and @([regex]::Matches($common.Substring($ensureAt), '-RemoteAddress \(Get-CoworkerScopeTokens')).Count -ge 2) 'token array missing'
+        foreach ($file in @('Register-CoworkerKeeperService.ps1', 'CoworkerKeeper.Common.ps1')) {
+            $text = Get-Content -LiteralPath (Join-Path $windowsDir $file) -Raw
+            Expect ($text -notmatch '-RemoteAddress \$script:CoworkerAllowedRemoteAddress') "$file passes a joined string to the firewall"
+        }
+    }
+    Check 'firewall: no script blocks on foreign exposure' {
+        foreach ($file in (Get-ChildItem -LiteralPath $windowsDir -Filter '*.ps1' -File)) {
+            Expect (-not (Get-Content -LiteralPath $file.FullName -Raw).Contains('Assert-CoworkerNoForeignExposure')) "$($file.Name) still references Assert-CoworkerNoForeignExposure"
+        }
+    }
+    Check 'Uninstall: finds the own rule by name only, removes it once from that lookup, decided by identity' {
+        $path = Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $lookups = @($commands | Where-Object { $_.GetCommandName() -eq 'Get-NetFirewallRule' })
+        Expect ($lookups.Count -ge 1) 'no firewall rule lookup'
+        foreach ($lookup in $lookups) {
+            $names = @($lookup.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } | ForEach-Object ParameterName)
+            Expect ($names -contains 'Name' -and -not ($names | Where-Object { $_ -in @('DisplayName', 'Group', 'PolicyStore', 'Direction', 'Action', 'All') })) "lookup not by name only: $($lookup.Extent.Text)"
+        }
+        $removals = @($commands | Where-Object { $_.GetCommandName() -eq 'Remove-NetFirewallRule' })
+        Expect ($removals.Count -eq 1) "Remove-NetFirewallRule count $($removals.Count)"
+        $pipeline = $removals[0].Parent
+        Expect ($pipeline -is [System.Management.Automation.Language.PipelineAst] -and $pipeline.PipelineElements.Count -eq 2 -and
+            $pipeline.PipelineElements[0].Extent.Text -ceq '$rule') "removal not piped from the looked-up rule: $($pipeline.Extent.Text)"
+        $source = Get-Content -LiteralPath $path -Raw
+        Expect ($source -match '\$owned = Test-CoworkerFirewallRuleIdentity -Rule \$rule') 'removal not decided by the identity check'
+        Expect ($source -notmatch 'Test-CoworkerFirewallRuleOwned') 'uninstall still uses the strict ownership check'
+        Expect ($source.Contains("`$firewallState = 'Foreign'")) 'same-named foreign rule branch missing'
+    }
+    Check 'Upgrade: ensures the own firewall rule before downtime and before the gates' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -Raw
+        $ensureAt = $source.IndexOf('Invoke-CoworkerOwnedFirewallRuleEnsure')
+        $disableAt = $source.IndexOf("Write-Step 'Disabling service before capturing recovery point'")
+        $gateAt = $source.IndexOf("Test-CoworkerKeeperDeployment.ps1') @gateArguments")
+        Expect ($ensureAt -gt 0 -and $ensureAt -lt $disableAt -and $disableAt -lt $gateAt) 'own rule not ensured before downtime and the gates'
+        Expect ($source -match 'Undo-CoworkerOwnedFirewallRuleEnsure') 'a failed ensure is not unwound'
     }
     Check 'Install: secrets, preflight and approval all precede the journal' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
         $journalAt = $source.IndexOf("Start-CoworkerJournal -Operation 'install'")
         Expect ($journalAt -gt 0) 'journal start missing'
-        foreach ($marker in "Read-Host 'CPA management key' -AsSecureString", 'Test-CoworkerDestination', 'Assert-CoworkerNoForeignExposure', 'if (-not $ApproveIncumbentDirectoryRead)') {
+        foreach ($marker in "Read-Host 'CPA management key' -AsSecureString", 'Test-CoworkerDestination', 'Assert-CoworkerFirewallRuleNameAvailable', 'Write-CoworkerForeignExposureWarning', 'if (-not $ApproveIncumbentDirectoryRead)') {
             $at = $source.IndexOf($marker)
             Expect ($at -gt 0 -and $at -lt $journalAt) "'$marker' does not precede the journal"
         }
         Expect ($source -match 'New-CoworkerProtectedDirectory -Path \(Join-Path \$script:CoworkerAppRoot ''versions''\)') 'versions not created protected'
         Expect ($source -match 'Grant-CoworkerDirectoryAccess -Path \$incumbentDbDir') 'incumbent grant not written through the ledgered grant'
         Expect ($source -match 'Test-CoworkerKeeperDeployment\.ps1''\) -PricingModel \$PricingModel -BeforeCommit') 'pre-commit gate switch missing'
+        Expect ($source -match 'Test-CoworkerFirewallRuleIdentity -Rule \$fwRule') 'compensation does not remove a drifted attempt-created rule by identity'
     }
     Check 'Deployment gate: identity, failure actions, exposure and ledger gates present' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1') -Raw
-        foreach ($marker in 'Assert-CoworkerRegisteredService', 'Get-CoworkerServiceFailureActions', 'Assert-CoworkerNoForeignExposure -IncludeOwnedRule', 'Read-CoworkerAclLedger', 'Get-CoworkerAclLedgerDecision') {
+        foreach ($marker in 'Assert-CoworkerRegisteredService', 'Get-CoworkerServiceFailureActions', 'Test-CoworkerOwnedFirewallRuleCorrect', 'Read-CoworkerAclLedger', 'Get-CoworkerAclLedgerDecision') {
             Expect ($source.Contains($marker)) "'$marker' missing"
         }
+        # Foreign rules are reported by a WARN line outside every Gate block, so they never fail the gates.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1'), [ref]$null, [ref]$null)
+        $notices = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Get-CoworkerForeignExposureNotice' }, $true))
+        Expect ($notices.Count -eq 1) "foreign exposure notice calls: $($notices.Count)"
+        $inGate = $false
+        for ($node = $notices[0].Parent; $node; $node = $node.Parent) {
+            if ($node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Gate') { $inGate = $true }
+        }
+        Expect (-not $inGate) 'foreign exposure is still a gate'
     }
     Check 'Uninstall: refuses on a journal, never deletes it, reverts through the ledger' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1') -Raw
@@ -593,6 +679,22 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         try { & $Body }
         finally {
             foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
+        }
+    }
+
+    Check 'exposure warning: never throws; a listing failure warns that the rules could not be checked' {
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerForeignExposure' = { throw 'firewall service unavailable' } } -Body {
+            $warnings = @(Write-CoworkerForeignExposureWarning -Port 8319 -AllowedRemoteAddress 'Any' 3>&1)
+            Expect ($warnings.Count -eq 1 -and "$($warnings[0])" -match 'could not check') "warnings: $($warnings -join ' | ')"
+        }
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerForeignExposure' = {
+                [pscustomobject]@{ Exposed = $true; Hits = @([pscustomobject]@{ Name = 'Wide'; DisplayName = 'Wide'; Reason = 'x' }) } } } -Body {
+            $warnings = @(Write-CoworkerForeignExposureWarning -Port 8319 -AllowedRemoteAddress 'Any' 3>&1)
+            Expect ($warnings.Count -eq 1 -and "$($warnings[0])" -match '^1 other inbound Allow rule') "warnings: $($warnings -join ' | ')"
+        }
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerForeignExposure' = { [pscustomobject]@{ Exposed = $false; Hits = @() } } } -Body {
+            $warnings = @(Write-CoworkerForeignExposureWarning -Port 8319 -AllowedRemoteAddress 'Any' 3>&1)
+            Expect ($warnings.Count -eq 0) "warned with no hits: $($warnings -join ' | ')"
         }
     }
 
@@ -686,7 +788,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Expect ($script:CoworkerAppRoot -ceq $values.AppRoot) "Import left CoworkerAppRoot at '$($script:CoworkerAppRoot)'"
         }
     }
-    Check 'app folder: the name must end in cpa-usage-keeper-coworker and a profile folder is refused on Windows only' {
+    Check 'app folder: the name must end in cpa-usage-keeper-coworker and a profile folder only warns on Windows' {
         Use-LocationsFixture {
             $profileEntry = 'C:\Users\Fixture'
             $inProfile = "$profileEntry\Downloads\cpa-usage-keeper-coworker"
@@ -697,10 +799,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
                 'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
                 'Get-CoworkerAppRootAclFacts'  = { @([pscustomobject]@{ Path = 'D:\'; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
             } -Body {
-                Expect-Refused { Assert-CoworkerAppRootValue -Path $inProfile } 'app folder inside a user profile'
-                $values = New-LocationsValues
-                $values.AppRoot = $inProfile
-                Expect-Refused { Write-CoworkerDeploymentLocations -Locations $values } 'record naming an app folder inside a user profile'
+                Assert-CoworkerAppRootValue -Path $inProfile -WarningAction SilentlyContinue | Out-Null
                 Assert-CoworkerAppRootValue -Path 'D:\Tools\CPA\cpa-usage-keeper-coworker' | Out-Null
             }
             Invoke-WithFunctionSeams -Seams @{

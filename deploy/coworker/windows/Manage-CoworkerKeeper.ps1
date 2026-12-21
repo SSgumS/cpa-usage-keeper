@@ -229,7 +229,7 @@ $script:CoworkerTextCatalog = @{
     'guided.scopeOk'   = @{ fa = 'محدودهٔ {0}: {1} بازه، {2} آدرس، همه داخل فضای آدرس خصوصی.'; en = 'Scope {0}: {1} range(s), {2} address(es), all inside private address space.' }
     'guided.scopeNone' = @{ fa = 'محدودهٔ قابل‌قبولی وارد نشد.'; en = 'No acceptable network scope was entered.' }
     'guided.scopeQ'    = @{ fa = 'TCP {0} روی پروفایل Private با محدودهٔ {1} و HTTP بدون رمزنگاری را تأیید می‌کنید؟'; en = 'Approve TCP {0} on the Private profile, scope {1}, unencrypted HTTP?' }
-    'guided.exposure'  = @{ fa = 'نصب رد شد: دسترسی فایروال موجود روی TCP {0} گسترده‌تر از {1} است: {2}. هیچ تغییری داده نشد.'; en = 'Install refused: existing firewall access on TCP {0} is wider than {1}: {2}. Nothing was changed.' }
+    'guided.exposureWarn' = @{ fa = 'هشدار: قوانین فایروال دیگر تغییر داده نشدند. {0}'; en = 'Warning: other firewall rules were not changed. {0}' }
     'guided.backupIntro' = @{ fa = 'پیش از ادامه باید نسخهٔ SQLite قابل‌اعتماد از app.db اصلی و نسخهٔ Credit Manager آماده باشد.'; en = 'A verified SQLite copy of the Main database and a Credit Manager copy must exist before continuing.' }
     'guided.mainBackupPrompt' = @{ fa = 'مسیر کامل نسخهٔ پشتیبان app.db اصلی'; en = 'Full path to the verified Main database backup' }
     'guided.mainBackupQ' = @{ fa = 'تأیید می‌کنید این نسخه از پایگاه زنده گرفته شده و قابل بازیابی است؟'; en = 'Confirm this backup was made from the live database and is restorable.' }
@@ -253,7 +253,6 @@ $script:CoworkerTextCatalog = @{
     'review.installQ'  = @{ fa = 'برای تغییر این سیستم INSTALL را تایپ کنید، یا برای لغو «c»'; en = "Type INSTALL to change this host now, or 'c' to cancel" }
     'review.installBad' = @{ fa = 'تأیید نهایی «INSTALL» نبود.'; en = "Final confirmation was not 'INSTALL'." }
     'drift.values'     = @{ fa = 'میزبان یا مقدارهای تأییدشده بعد از بررسی تغییر کرده‌اند. هیچ تغییری داده نشد. نصب را دوباره برای بررسی وضعیت فعلی اجرا کنید.'; en = 'The host or the approved values changed after review. Nothing was changed. Run the guided install again to review the current state.' }
-    'drift.exposure'   = @{ fa = 'دسترسی فایروال بعد از بررسی تغییر کرد. هیچ تغییری داده نشد.'; en = 'Firewall exposure changed after review. Nothing was changed.' }
     'install.refused'  = @{ fa = 'نصب رد شد: {0} هیچ تغییری داده نشد.'; en = 'Install refused: {0} Nothing was changed.' }
     'install.stoppedPre' = @{ fa = 'نصب پیش از هر تغییری متوقف شد: {0}'; en = 'Install stopped before any change: {0}' }
     'install.failed'   = @{ fa = 'اسکریپت نصب متوقف شد: {0}. اسکریپت نصب بازگردانی خودش را اجرا کرده است. وضعیت را ببینید؛ تلاش خودکار انجام نمی‌شود.'; en = 'Install script stopped: {0}. The install script ran its own unwind. Check status; nothing is retried automatically.' }
@@ -266,8 +265,8 @@ $script:CoworkerTextCatalog = @{
     'verify.notReady'  = @{ fa = '  خطا  readiness - {0}'; en = '  FAIL  readiness - {0}' }
     'verify.gatePass'  = @{ fa = '  تأیید  بررسی‌های deployment ({0} خط)'; en = '  PASS  deployment gates ({0} line(s) of output summarized)' }
     'verify.gateFail'  = @{ fa = '  خطا  بررسی‌های deployment - {0}'; en = '  FAIL  deployment gates - {0}' }
-    'verify.exposurePass' = @{ fa = '  تأیید  دسترسی فقط در محدودهٔ {0} است'; en = '  PASS  exposure limited to scope {0}' }
-    'verify.exposureFail' = @{ fa = '  خطا  دسترسی - دسترسی خارجی یا گسترده‌تر تشخیص داده شد'; en = '  FAIL  exposure - foreign or wider firewall access detected' }
+    'verify.exposurePass' = @{ fa = '  تأیید  قانون فایروال کارمند فقط در محدودهٔ {0} است'; en = '  PASS  coworker firewall rule limited to scope {0}' }
+    'verify.exposureFail' = @{ fa = '  خطا  قانون فایروال کارمند وجود ندارد یا گسترده‌تر از محدودهٔ تأییدشده است'; en = '  FAIL  coworker firewall rule is missing or wider than the approved scope' }
     'verify.automatedOk' = @{ fa = 'بررسی‌های خودکار گذشتند.'; en = 'Automated checks passed.' }
     'verify.automatedNo' = @{ fa = 'برخی بررسی‌های خودکار نگذشتند. خطوط FAIL را ببینید؛ keeper آماده اعلام نمی‌شود.'; en = 'Automated checks did not all pass. Read the FAIL lines; the keeper is not declared ready.' }
     'pending.header'   = @{ fa = 'در انتظار: این ابزار این موارد را تأیید نمی‌کند:'; en = 'PENDING: this tool does not verify these external checks:' }
@@ -280,7 +279,6 @@ $script:CoworkerTextCatalog = @{
     'adopt.noRule'     = @{ fa = 'قانون فایروال مالک این نصب وجود ندارد.'; en = 'The owned firewall rule does not exist.' }
     'adopt.notOwned'   = @{ fa = 'قانون هم‌نام مالک این نصب نیست (Allow، Inbound، TCP، پورت دقیق و پروفایل Private لازم است).'; en = 'The same-name rule is not owned by this install (needs exact Allow, Inbound, TCP, port and Private profile).' }
     'adopt.notCovered' = @{ fa = 'سیاست مؤثر فایروال این محدوده را برای پورت تأیید نمی‌کند (ممکن است Block یا قاعدهٔ دیگری در کار باشد).'; en = 'Effective firewall policy does not cover this scope on the port (a Block or other rule may apply).' }
-    'adopt.foreign'    = @{ fa = 'دسترسی خارجی یا گسترده‌تر روی همین پورت وجود دارد.'; en = 'Foreign or wider access exists on the same port.' }
     'guided.fingerprintNote' = @{ fa = 'اثرانگشت شامل وضعیت SCM، ACL پوشه‌ها، زیرشبکه‌های Private و داده‌های باقی‌مانده است.'; en = 'The fingerprint covers SCM state, folder ACLs, connected Private subnets and retained data.' }
     'session.stopped'  = @{ fa = 'جلسه بسته شد.'; en = 'Session closed.' }
     'session.attemptsEnded' = @{ fa = 'پس از ۳ تلاش شمارهٔ معتبری وارد نشد. جلسه بسته شد.'; en = 'No valid number after 3 attempts. The session is closed.' }
@@ -828,8 +826,7 @@ function Get-CoworkerOwnedFirewallSnapshot {
 function Get-CoworkerAdoptionCandidate {
     param(
         [AllowNull()] [pscustomobject] $Snapshot,
-        [bool] $PortCovered = $false,
-        [bool] $ForeignExposed = $true
+        [bool] $PortCovered = $false
     )
     $refuse = { param($Key) [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = $Key } }
     if ($null -eq $Snapshot) { return & $refuse 'adopt.noRule' }
@@ -842,16 +839,14 @@ function Get-CoworkerAdoptionCandidate {
         return [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = ''; Reason = $_.Exception.Message }
     }
     if (-not $PortCovered) { return & $refuse 'adopt.notCovered' }
-    if ($ForeignExposed) { return & $refuse 'adopt.foreign' }
     return [pscustomobject]@{ Ok = $true; Scope = $scope; ReasonKey = '' }
 }
 
-# Boundary: effective policy and foreign exposure for one candidate scope.
+# Boundary: effective policy for one candidate scope. Other rules on the port are not our concern.
 function Get-CoworkerAdoptionEvidence {
     param([Parameter(Mandatory)] [pscustomobject] $Layout, [Parameter(Mandatory)] [string] $ScopeCanonical)
     $covered = [bool](Test-CoworkerPortCovered -Port $Layout.Port -RemoteScope $ScopeCanonical)
-    $exposure = Get-CoworkerForeignExposure -Port $Layout.Port -AllowedRemoteAddress $ScopeCanonical
-    return [pscustomobject]@{ PortCovered = $covered; ForeignExposed = [bool]$exposure.Exposed }
+    return [pscustomobject]@{ PortCovered = $covered }
 }
 
 function Get-CoworkerAdoptionCandidateForLayout {
@@ -865,7 +860,7 @@ function Get-CoworkerAdoptionCandidateForLayout {
     catch { return [pscustomobject]@{ Ok = $false; Scope = $null; ReasonKey = ''; Reason = $_.Exception.Message } }
     $evidence = Get-CoworkerAdoptionEvidence -Layout $Layout -ScopeCanonical $scope.Canonical
     return Get-CoworkerAdoptionCandidate -Snapshot $snapshot `
-        -PortCovered $evidence.PortCovered -ForeignExposed $evidence.ForeignExposed
+        -PortCovered $evidence.PortCovered
 }
 
 function Get-CoworkerManagerStatus {
@@ -1745,8 +1740,10 @@ function Invoke-CoworkerVerificationRun {
     try {
         $approved = Read-CoworkerProtectedNetworkScope
         if ($null -eq $approved) { throw 'no approved network scope is persisted' }
-        $exposure = Get-CoworkerForeignExposure -Port $Layout.Port -AllowedRemoteAddress $approved.Canonical
-        $exposureClear = -not $exposure.Exposed
+        $ownRule = Get-NetFirewallRule -Name $Layout.FirewallRuleName -ErrorAction SilentlyContinue
+        $exposureClear = [bool]($ownRule -and (Test-CoworkerOwnedFirewallRuleCorrect -Rule $ownRule -Port $Layout.Port -Scope $approved.Canonical))
+        $foreignSummary = Get-CoworkerForeignExposureNotice -Port $Layout.Port -AllowedRemoteAddress $approved.Canonical
+        if ($foreignSummary) { Write-CoworkerText -Key 'guided.exposureWarn' -Arguments @($foreignSummary) -Color 'Yellow' }
         if ($exposureClear) { Write-CoworkerText -Key 'verify.exposurePass' -Arguments @($approved.Canonical) -Color 'Green' }
         else { Write-CoworkerText -Key 'verify.exposureFail' -Color 'Red' }
     }
@@ -3299,11 +3296,9 @@ function Invoke-CoworkerGuidedInstall {
             -IncumbentWorkDir $inspection.IncumbentWorkDir -IncumbentAppPort $inspection.IncumbentAppPort
 
         $scope = Read-CoworkerNetworkScope
-        $exposure = Get-CoworkerForeignExposure -Port $Layout.Port -AllowedRemoteAddress $scope.Canonical
-        if ($exposure.Exposed) {
-            $details = (@($exposure.Hits) | ForEach-Object { "$($_.Name): $($_.Reason)" }) -join ' | '
-            throw "existing firewall access on TCP $($Layout.Port) is wider than $($scope.Canonical): $details"
-        }
+        Assert-CoworkerFirewallRuleNameAvailable -Port $Layout.Port -Scope $scope.Canonical
+        $foreignSummary = Get-CoworkerForeignExposureNotice -Port $Layout.Port -AllowedRemoteAddress $scope.Canonical
+        if ($foreignSummary) { Write-CoworkerText -Key 'guided.exposureWarn' -Arguments @($foreignSummary) -Color 'Yellow' }
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.scopeQ' -Arguments @($Layout.Port, $scope.Canonical))
 
         Write-CoworkerText -Key 'guided.backupIntro'
@@ -3393,11 +3388,6 @@ function Invoke-CoworkerInstallExecution {
             -CreditManagerBackupApproved $Approved.CreditBackupApproved -ScopeCanonical $Approved.Scope -PricingModel $Approved.Model
         if ((Get-CoworkerSnapshotFingerprint -Snapshot $currentSnapshot) -cne $ReviewFingerprint) {
             Write-CoworkerText -Key 'drift.values' -Color 'Red'
-            return 1
-        }
-        $exposure = Get-CoworkerForeignExposure -Port $Layout.Port -AllowedRemoteAddress $Approved.Scope
-        if ($exposure.Exposed) {
-            Write-CoworkerText -Key 'drift.exposure' -Color 'Red'
             return 1
         }
         Assert-CoworkerInstallDestination -Layout $Layout -MainDatabasePath $Approved.MainDatabase `

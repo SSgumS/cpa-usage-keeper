@@ -372,13 +372,12 @@ if ($presence -eq 'Present') {
 
 Write-UninstallReceipt -State 'removing' -Step 'service'
 Write-Step 'Removing firewall rule'
-# One shared predicate across Register and Uninstall — only delete when the
-# shape matches what this toolset creates, so a foreign same-named rule
-# survives the uninstall.
+# Only delete a rule that is ours by identity (name, inbound allow, TCP, exactly
+# our port) — even if it drifted — so a foreign same-named rule survives.
 $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
 $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
 if ($rule) {
-    $owned = Test-CoworkerFirewallRuleOwned -Rule $rule -Port $script:CoworkerPort
+    $owned = Test-CoworkerFirewallRuleIdentity -Rule $rule -Port $script:CoworkerPort
     if ($owned) {
         # Stop-on-error plus proof of absence: a swallowed removal would leave
         # a stale inbound Allow for a port nothing should answer on anymore.

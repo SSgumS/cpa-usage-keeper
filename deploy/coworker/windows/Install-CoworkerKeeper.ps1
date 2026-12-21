@@ -326,8 +326,9 @@ if (-not $ApproveIncumbentDirectoryRead) {
     throw "The coworker needs inherited Read on $incumbentDbDirForApproval, which exposes every file listed above to $($script:CoworkerServiceIdentity). Nothing was changed. Re-run with -ApproveIncumbentDirectoryRead to approve this broader grant."
 }
 
-Write-Step 'Checking for foreign firewall exposure'
-Assert-CoworkerNoForeignExposure
+Write-Step 'Checking the firewall rule name and other rules on the port'
+Assert-CoworkerFirewallRuleNameAvailable
+Write-CoworkerForeignExposureWarning
 
 Write-Step 'Checking effective pricing before installation'
 if (-not $PricingModel) {
@@ -1028,7 +1029,7 @@ catch {
     $fwName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
     if ($script:attemptCreatedFirewallRule) {
         $fwRule = Get-NetFirewallRule -Name $fwName -ErrorAction SilentlyContinue
-        if ($fwRule -and (Test-CoworkerFirewallRuleOwned -Rule $fwRule -Port $script:CoworkerPort)) {
+        if ($fwRule -and (Test-CoworkerFirewallRuleIdentity -Rule $fwRule -Port $script:CoworkerPort)) {
             try {
                 $fwRule | Remove-NetFirewallRule -ErrorAction Stop
             }

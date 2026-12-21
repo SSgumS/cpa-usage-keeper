@@ -304,6 +304,19 @@ catch {
     throw
 }
 
+# The own firewall rule is ensured before any downtime, so a missing or drifted rule is created or
+# repaired while the old generation still serves. A same-named foreign rule refuses here with no
+# service change. The post-upgrade gate then proves the rule.
+$firewallLedger = @{}
+try {
+    Invoke-CoworkerOwnedFirewallRuleEnsure -Ledger $firewallLedger | Out-Null
+}
+catch {
+    Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $firewallLedger
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw
+}
+
 Write-Step 'Disabling service before capturing recovery point'
 # Disable BEFORE stop (#4): a Stopped observation alone does not cancel queued
 # restart actions — the SCM recovery configuration can bring the keeper back
