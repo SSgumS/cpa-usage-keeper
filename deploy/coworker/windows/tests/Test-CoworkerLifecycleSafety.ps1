@@ -418,45 +418,71 @@ Check 'ledger refuses a malformed or duplicated line rather than trusting it' {
     finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# --- Operator declaration (-RecordActivePath) -------------------------------
-Check 'RecordActivePath declaration records the observed hash and touches no swap state' {
+# --- Per-run target resolution (no saved declaration) ------------------------
+Check 'target validation: an empty path is refused with a clear message, not a binding error' {
+    $message = ''
+    try { Assert-CmTargetPath -Path '' | Out-Null } catch { $message = $_.Exception.Message }
+    Expect ($message -like '*empty*') "empty path message: $message"
+    Expect ($message -notlike '*Cannot bind*') 'the raw parameter-binding error leaked'
+}
+Check 'target validation: wrong name, missing folder, versioned sibling and missing file are refused; a real DLL passes' {
     $fx = New-DllFixture
     try {
         Write-TestDll -Path $fx.Target -Tag 'RUNNING'
-        $declaration = Join-Path $fx.Root 'credit-manager-active-path.txt'
-        Set-CmDeclaredActivePath -DeclarationPath $declaration -ActivePath $fx.Target | Out-Null
-        $declared = Read-CmSwapRecord -Path $declaration
-        Expect ($declared.Fields['active_path'] -ceq [IO.Path]::GetFullPath($fx.Target)) 'declared path not recorded'
-        Expect ($declared.Fields['observed_sha256'] -ceq (Get-Sha256 $fx.Target)) 'observed hash not recorded'
-        Expect (-not (Test-Path -LiteralPath $fx.Record)) 'declaration wrote the swap record'
-        Expect (-not (Test-Path -LiteralPath $fx.BackupDir)) 'declaration created a backup'
+        Expect ((Assert-CmTargetPath -Path $fx.Target) -ceq [IO.Path]::GetFullPath($fx.Target)) 'a real DLL was refused'
+        $dir = Split-Path -Parent $fx.Target
+        Expect-Throw { Assert-CmTargetPath -Path (Join-Path $dir 'other.dll') } 'a wrong file name was accepted'
+        Expect-Throw { Assert-CmTargetPath -Path (Join-Path $fx.Root 'no-such-folder/credit-manager.dll') } 'a missing folder was accepted'
+        Write-TestDll -Path (Join-Path $dir 'credit-manager-v1.0.0.dll') -Tag 'VERSIONED'
+        Expect-Throw { Assert-CmTargetPath -Path $fx.Target } 'a versioned sibling CPA prefers was accepted'
     }
     finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Check 'RecordActivePath refuses a DLL that is not present' {
+Check 'target validation follows CPA across both folders: a root versioned file or a shadowing platform file is refused' {
+    $root = New-TempRoot
+    try {
+        $platform = Join-Path $root 'plugins/windows/amd64'
+        New-Item -ItemType Directory -Force -Path $platform | Out-Null
+        $platformDll = Join-Path $platform 'credit-manager.dll'
+        $rootDll = Join-Path $root 'plugins/credit-manager.dll'
+        Write-TestDll -Path $platformDll -Tag 'PLATFORM'
+        Expect ((Assert-CmTargetPath -Path $platformDll) -ceq [IO.Path]::GetFullPath($platformDll)) 'a clean platform target was refused'
+        Write-TestDll -Path (Join-Path $root 'plugins/credit-manager-v2.0.0.dll') -Tag 'ROOTVERSIONED'
+        Expect-Throw { Assert-CmTargetPath -Path $platformDll } 'a versioned root file that beats the platform DLL was accepted'
+        Remove-Item -LiteralPath (Join-Path $root 'plugins/credit-manager-v2.0.0.dll') -Force
+        Write-TestDll -Path $rootDll -Tag 'ROOT'
+        Expect-Throw { Assert-CmTargetPath -Path $rootDll } 'a root DLL shadowed by the platform DLL was accepted'
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'target validation: a missing file passes only with AllowMissing' {
     $fx = New-DllFixture
     try {
-        Expect-Throw { Set-CmDeclaredActivePath -DeclarationPath (Join-Path $fx.Root 'decl.txt') -ActivePath $fx.Target } 'declared a missing DLL'
+        Expect-Throw { Assert-CmTargetPath -Path $fx.Target } 'a missing file was accepted without AllowMissing'
+        Expect ((Assert-CmTargetPath -Path $fx.Target -AllowMissing) -ceq [IO.Path]::GetFullPath($fx.Target)) 'AllowMissing refused a creatable target'
     }
     finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Check 'a declared path is enforced on mutation and the stop gate still applies to a declared swap' {
+Check 'a legacy declaration file is deleted and never read' {
+    $fx = New-DllFixture
+    try {
+        $legacy = Join-Path $fx.Root 'credit-manager-active-path.txt'
+        Expect (-not (Remove-CmLegacyDeclaration -AppRoot $fx.Root)) 'reported a removal with nothing to remove'
+        [IO.File]::WriteAllText($legacy, "active_path=elsewhere`n")
+        Expect (Remove-CmLegacyDeclaration -AppRoot $fx.Root) 'did not report the removal'
+        Expect (-not (Test-Path -LiteralPath $legacy)) 'the legacy file survived'
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'the stop gate still applies to a swap while CPA runs' {
     $fx = New-DllFixture
     try {
         Write-TestDll -Path $fx.Target -Tag 'OLD'
         Write-TestDll -Path $fx.Candidate -Tag 'NEW'
-        $declaration = Join-Path $fx.Root 'credit-manager-active-path.txt'
-        Set-CmDeclaredActivePath -DeclarationPath $declaration -ActivePath $fx.Target | Out-Null
-        $other = Join-Path $fx.Root 'other-plugins/credit-manager.dll'
-        New-Item -ItemType Directory -Force -Path (Split-Path $other) | Out-Null
-        Write-TestDll -Path $other -Tag 'OTHER'
-        Expect-Throw { Assert-CmDeclaredActivePath -DeclarationPath $declaration -ActivePath $other } 'mutation of an undeclared DLL allowed'
-        Assert-CmDeclaredActivePath -DeclarationPath $declaration -ActivePath $fx.Target
-        Expect ((Read-CmDeclaredActivePath -DeclarationPath $declaration) -ceq [IO.Path]::GetFullPath($fx.Target)) 'declaration read mismatch'
         Set-CimFixture -Processes @($runningCpa)
         $backup = Join-Path $fx.BackupDir 'credit-manager-20260101-000000.dll'
-        Expect-Throw { Invoke-CmDllSwap -TargetPath $fx.Target -CandidatePath $fx.Candidate -BackupPath $backup -RecordPath $fx.Record } 'declared swap proceeded while CPA ran'
-        Expect ((Get-TestDllTag $fx.Target) -ceq 'OLD') 'declared target mutated while CPA ran'
+        Expect-Throw { Invoke-CmDllSwap -TargetPath $fx.Target -CandidatePath $fx.Candidate -BackupPath $backup -RecordPath $fx.Record } 'swap proceeded while CPA ran'
+        Expect ((Get-TestDllTag $fx.Target) -ceq 'OLD') 'target mutated while CPA ran'
     }
     finally {
         Set-CimFixture

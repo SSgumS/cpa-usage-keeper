@@ -47,7 +47,6 @@ param(
     [string] $BackupName,
     [string] $CreditManagerVersion,
     [switch] $RestoreBackup,
-    [switch] $RecordActivePath,
     [switch] $CreateTarget,
     [string] $ParserPath,
     [switch] $FunctionsOnly
@@ -63,7 +62,7 @@ $ErrorActionPreference = 'Stop'
 # proves which file was active and which backup is valid.
 # ---------------------------------------------------------------------------
 function Get-CmSanitizedActivePath {
-    param([Parameter(Mandatory)] [string] $Path)
+    param([AllowEmptyString()] [Parameter(Mandatory)] [string] $Path)
     if (-not $Path -or $Path.Trim().Length -eq 0) {
         throw 'Active DLL path is empty — refusing to persist or mutate an unnamed target.'
     }
@@ -165,49 +164,24 @@ function Write-CmProtectedFile {
     return $fullPath
 }
 
-# Operator-declared active DLL. Written only by -RecordActivePath, before CPA is
-# stopped. It is a declaration, not swap metadata: it is never written by a swap
-# or restore, and a later mutation must target exactly this path.
-function Set-CmDeclaredActivePath {
-    param(
-        [Parameter(Mandatory)] [string] $DeclarationPath,
-        [Parameter(Mandatory)] [string] $ActivePath
-    )
-    $full = Get-CmSanitizedActivePath -Path $ActivePath
-    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-        throw "Declared DLL $full does not exist — declare only a DLL that is present and loaded by CPA."
+# Earlier betas persisted an operator-typed DLL path in the app root. The target is now resolved
+# on every run, so the leftover file is only ever deleted, never read.
+function Remove-CmLegacyDeclaration {
+    param([Parameter(Mandatory)] [string] $AppRoot)
+    $path = Join-Path $AppRoot 'credit-manager-active-path.txt'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    Remove-Item -LiteralPath $path -Force
+    return $true
+}
+
+# Cleanup after a change that already succeeded must never turn that success into a failure report.
+function Remove-CmLegacyDeclarationQuietly {
+    try {
+        if (Remove-CmLegacyDeclaration -AppRoot $script:CoworkerAppRoot) {
+            Write-Host '  removed the old saved DLL path file; the path is now resolved on every run'
+        }
     }
-    $observed = Get-CmFileSha256 -Path $full
-    $text = "active_path=$full`nobserved_sha256=$observed`ndeclared_at=$((Get-Date).ToUniversalTime().ToString('o'))`n"
-    return (Write-CmProtectedFile -Path $DeclarationPath -Text $text)
-}
-
-# Admin-controlled location of the operator declaration: app root, not the plugin tree.
-function Get-CmDeclarationPath {
-    return Join-Path $script:CoworkerAppRoot 'credit-manager-active-path.txt'
-}
-
-# Returns the declared active DLL path, or $null when nothing was declared.
-function Read-CmDeclaredActivePath {
-    param([Parameter(Mandatory)] [string] $DeclarationPath)
-    $declared = Read-CmSwapRecord -Path $DeclarationPath
-    if (-not $declared) { return $null }
-    return [string]$declared.Fields['active_path']
-}
-
-# Every mutation must target the declared path when one exists. A different
-# path means the operator's verified running DLL is not the one being touched.
-function Assert-CmDeclaredActivePath {
-    param(
-        [Parameter(Mandatory)] [string] $DeclarationPath,
-        [Parameter(Mandatory)] [string] $ActivePath
-    )
-    $declaredPath = Read-CmDeclaredActivePath -DeclarationPath $DeclarationPath
-    if (-not $declaredPath) { return }
-    $full = Get-CmSanitizedActivePath -Path $ActivePath
-    if (-not [string]::Equals($declaredPath, $full, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Operator declared active DLL '$declaredPath' but this run targets '$full' — refusing. Re-run -RecordActivePath for the verified running path first."
-    }
+    catch { Write-Host "  could not remove the old saved DLL path file: $($_.Exception.Message)" -ForegroundColor DarkYellow }
 }
 
 # Backup trust ledger: one `backup=<name> sha256=<hex>` line per backup, written
@@ -499,7 +473,7 @@ function Get-CmVerifiedReleaseCandidate {
     $zipPath = Join-Path $StageDir $Release.AssetName
 
     Write-Step 'Fetching release checksums and verifying zip'
-    $checksumsText = (Invoke-WebRequest -Uri "$($Release.DownloadBase)/checksums.txt" -UseBasicParsing).Content
+    $checksumsText = Read-CoworkerWebText -Uri "$($Release.DownloadBase)/checksums.txt" -Label 'checksums.txt'
     $expected = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $Release.AssetName
     Save-VerifiedDownload -Url "$($Release.DownloadBase)/$($Release.AssetName)" `
         -Path $zipPath -Label 'Credit Manager release zip' `
@@ -521,43 +495,6 @@ function Remove-CmAttemptRecord {
     $attemptPath = Get-CmAttemptRecordPath -RecordPath $RecordPath
     if (Test-Path -LiteralPath $attemptPath -PathType Leaf) { Remove-Item -LiteralPath $attemptPath -Force }
 }
-
-if ($FunctionsOnly) { return }
-
-Assert-Pwsh7
-
-# Validated before any path derivation or filesystem work. Restore needs no
-# release, so the tag is only required (and checked) for the download path.
-# Operator-declared active DLL: record the verified running path BEFORE CPA is
-# stopped. Declaration only. No backup, no swap, no stop check, no swap metadata.
-if ($RecordActivePath) {
-    if ($RestoreBackup -or $CreditManagerVersion -or -not $CreditTargetPath) {
-        throw '-RecordActivePath records only an explicit -CreditTargetPath. It does not download, restore or derive a path.'
-    }
-    Assert-Administrator
-    Enter-CoworkerOperationLock
-    try {
-    $declaredFile = Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $CreditTargetPath
-    Write-Host "Declared active Credit Manager DLL: $CreditTargetPath"
-    Write-Host "  declaration: $declaredFile"
-    Write-Host 'Stop CPA, then run the swap or restore with the same -CreditTargetPath (or with no path to use this declaration).'
-    return
-    }
-    finally {
-        Exit-CoworkerOperationLock
-    }
-}
-$creditRelease = $null
-if (-not $RestoreBackup) {
-    if (-not $CreditManagerVersion) {
-        throw 'Downloading a DLL requires an explicit -CreditManagerVersion release tag (for example v1.10.2). Keeper pins no plugin version. Use -RestoreBackup to restore without one.'
-    }
-    $creditRelease = Resolve-CreditManagerRelease -Version $CreditManagerVersion
-}
-
-Assert-Administrator
-Enter-CoworkerOperationLock
-try {
 
 # ---------------------------------------------------------------------------
 # Derivation. CPA resolves a relative plugins.dir against its process working
@@ -657,10 +594,8 @@ function Resolve-DerivedPluginsDir {
     return (Join-Path $CandidateRoot $Dir)
 }
 
-function Resolve-CreditTargetPath {
-    if ($CreditTargetPath) {
-        return $CreditTargetPath
-    }
+function Get-CmDerivedCreditTargets {
+    param([string] $ParserPath)
     Write-Step 'Deriving active credit-manager DLL path'
 
     # CPA honors `--config <path>` on its command line and otherwise reads
@@ -781,38 +716,92 @@ function Resolve-CreditTargetPath {
             throw
         }
         if (-not $pluginsDir) { continue }
-        $dll = Join-Path $pluginsDir 'windows\amd64\credit-manager.dll'
-        if (Test-Path -LiteralPath $dll -PathType Leaf) {
-            Write-Host "  candidate hit: $dll (from config $($candidate.ConfigPath))"
-            $hits.Add($dll)
+        # CPA looks in <dir>\windows\amd64 first and only then in <dir> itself.
+        foreach ($dll in @((Join-Path $pluginsDir 'windows\amd64\credit-manager.dll'), (Join-Path $pluginsDir 'credit-manager.dll'))) {
+            if (Test-Path -LiteralPath $dll -PathType Leaf) {
+                Write-Host "  candidate hit: $dll (from config $($candidate.ConfigPath))"
+                $hits.Add($dll)
+                break
+            }
         }
     }
-    $unique = @($hits | Select-Object -Unique)
-    if ($unique.Count -eq 1) {
-        return $unique[0]
-    }
+    return @($hits | Select-Object -Unique)
+}
+
+function Resolve-CreditTargetPath {
+    param([string] $ExplicitPath, [string] $ParserPath)
+    if ($ExplicitPath) { return $ExplicitPath }
+    $unique = @(Get-CmDerivedCreditTargets -ParserPath $ParserPath)
+    if ($unique.Count -eq 1) { return $unique[0] }
     if ($unique.Count -eq 0) {
         throw "No credit-manager.dll found in any candidate CPA plugin tree. Pass -CreditTargetPath explicitly — for a first-time plugin install, provide the full target path of the DLL inside the active plugin directory."
     }
     throw "Ambiguous credit-manager.dll location — found $($unique.Count) candidates:`n$($unique -join "`n")`nPass -CreditTargetPath explicitly to pick one."
 }
 
-$declarationPath = Get-CmDeclarationPath
-if (-not $CreditTargetPath) {
-    $declaredTarget = Read-CmDeclaredActivePath -DeclarationPath $declarationPath
-    if ($declaredTarget) {
-        Write-Host "  using the operator-declared active DLL: $declaredTarget"
-        $CreditTargetPath = $declaredTarget
+# Validates one resolved target the way CPA would load it: exact file name, existing folder, no
+# versioned sibling that CPA prefers over the unversioned file, and a real PE when the file exists.
+function Assert-CmTargetPath {
+    param(
+        [AllowEmptyString()] [Parameter(Mandatory)] [string] $Path,
+        [switch] $AllowMissing
+    )
+    $full = Get-CmSanitizedActivePath -Path $Path
+    if ((Split-Path -Leaf $full) -cne 'credit-manager.dll') { throw "The target file name must be credit-manager.dll, not '$(Split-Path -Leaf $full)'." }
+    $dir = [IO.Path]::GetDirectoryName($full)
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "Folder $dir does not exist — refusing to invent a plugin tree CPA will not load." }
+    # CPA scans <plugins.dir>\windows\amd64 and then <plugins.dir>, one winner across both: a versioned
+    # file in either folder beats the unversioned one, and the platform folder beats the root.
+    $platformSuffixLength = '/windows/amd64'.Length
+    $trimmedDir = $dir.TrimEnd('\', '/')
+    $inPlatformDir = $trimmedDir.Replace('\', '/').EndsWith('/windows/amd64', [StringComparison]::OrdinalIgnoreCase)
+    if ($inPlatformDir) {
+        $platformDir = $dir
+        $rootDir = $trimmedDir.Substring(0, $trimmedDir.Length - $platformSuffixLength)
     }
     else {
-        $CreditTargetPath = Resolve-CreditTargetPath
+        $rootDir = $dir
+        $platformDir = Join-Path (Join-Path $dir 'windows') 'amd64'
     }
+    foreach ($scanDir in @($platformDir, $rootDir)) {
+        if (-not (Test-Path -LiteralPath $scanDir -PathType Container)) { continue }
+        $versioned = @(Get-ChildItem -LiteralPath $scanDir -Filter 'credit-manager-v*.dll' -File -ErrorAction SilentlyContinue)
+        if ($versioned.Count -gt 0) {
+            throw "CPA prefers the versioned file $($versioned[0].Name) in $scanDir over credit-manager.dll — swapping credit-manager.dll would change nothing CPA loads."
+        }
+    }
+    if (-not $inPlatformDir -and (Test-Path -LiteralPath (Join-Path $platformDir 'credit-manager.dll') -PathType Leaf)) {
+        throw "CPA loads $(Join-Path $platformDir 'credit-manager.dll') before $full — swapping the root file would change nothing CPA loads."
+    }
+    if (Test-Path -LiteralPath $full -PathType Leaf) { Assert-CmPortableExecutable -Path $full }
+    elseif (-not $AllowMissing) { throw "Target $full does not exist." }
+    return $full
 }
-Assert-CmDeclaredActivePath -DeclarationPath $declarationPath -ActivePath $CreditTargetPath
+
+
+if ($FunctionsOnly) { return }
+
+Assert-Pwsh7
+
+# Validated before any path derivation or filesystem work. Restore needs no
+# release, so the tag is only required (and checked) for the download path.
+$creditRelease = $null
+if (-not $RestoreBackup) {
+    if (-not $CreditManagerVersion) {
+        throw 'Downloading a DLL requires an explicit -CreditManagerVersion release tag (for example v1.10.2). Keeper pins no plugin version. Use -RestoreBackup to restore without one.'
+    }
+    $creditRelease = Resolve-CreditManagerRelease -Version $CreditManagerVersion
+}
+
+Assert-Administrator
+Enter-CoworkerOperationLock
+try {
+
+if (-not $CreditTargetPath) { $CreditTargetPath = Resolve-CreditTargetPath -ParserPath $ParserPath }
 # Sanitize BEFORE any path-derived record or file work: a path with control
 # characters could otherwise break the swap record's line grammar or point at
 # something other than the intended active DLL.
-$CreditTargetPath = Get-CmSanitizedActivePath -Path $CreditTargetPath
+$CreditTargetPath = Assert-CmTargetPath -Path $CreditTargetPath -AllowMissing
 if (-not (Test-Path -LiteralPath $CreditTargetPath -PathType Leaf) -and -not $RestoreBackup) {
     if ($CreateTarget) {
         # LiteralPath alone already returns the parent; -Parent is not valid
@@ -861,6 +850,7 @@ if ($RestoreBackup) {
     $restoreResult = Invoke-CmDllRestore -TargetPath $CreditTargetPath -BackupPath $backupFile -RecordPath $swapRecordPath
     Write-Host "  swap record: $swapRecordPath"
     if ($restoreResult.Changed) {
+        Remove-CmLegacyDeclarationQuietly
         Write-Host 'Credit Manager DLL restored. Start CPA and pass the pricing gate before running Coworker — the probe is the proof the right DLL is live.' -ForegroundColor Green
     }
     else {
@@ -908,6 +898,7 @@ finally {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Remove-CmLegacyDeclarationQuietly
 Write-Host ''
 Write-Host 'Credit Manager DLL updated.' -ForegroundColor Green
 Write-Host "  target: $CreditTargetPath"

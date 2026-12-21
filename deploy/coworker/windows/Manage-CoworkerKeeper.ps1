@@ -129,7 +129,7 @@ $script:CoworkerTextCatalog = @{
     'menu.installRetained' = @{ fa = 'نصب با پذیرش داده‌های باقی‌مانده و بازسازی تنظیمات'; en = 'Install with retained-data adoption and settings regeneration' }
     'menu.verify'     = @{ fa = 'بررسی keeper نصب‌شده (فقط خواندنی)'; en = 'Verify installed keeper (read-only checks)' }
     'menu.pricing'    = @{ fa = 'بررسی قیمت Credit Manager (فقط خواندنی)'; en = 'Check Credit Manager pricing (read-only probe)' }
-    'menu.plugin'     = @{ fa = 'نگه‌داری افزونهٔ Credit Manager (به‌روزرسانی، ساخت اولیه، بازگردانی، رفع تلاش ناتمام)'; en = 'Credit Manager plugin maintenance (update, first creation, restore, resolve interrupted attempt)' }
+    'menu.plugin'     = @{ fa = 'نگه‌داری افزونهٔ Credit Manager (نصب یا به‌روزرسانی، بازگردانی، رفع تلاش ناتمام)'; en = 'Credit Manager plugin maintenance (install or update, restore, resolve interrupted attempt)' }
     'menu.adopt'      = @{ fa = 'پذیرش محدودهٔ شبکهٔ موجود'; en = 'Adopt the existing network scope' }
     'menu.exit'       = @{ fa = 'خروج'; en = 'Exit' }
     'menu.choose'     = @{ fa = 'شماره اقدام را وارد کنید'; en = 'Choose an action number' }
@@ -141,6 +141,7 @@ $script:CoworkerTextCatalog = @{
     'prompt.approveInvalid' = @{ fa = 'فقط «yes» تأیید است؛ برای لغو «c» را وارد کنید.'; en = "Type exactly 'yes' to approve, or 'c' to cancel." }
     'prompt.valueRequired' = @{ fa = 'مقدار لازم است؛ دوباره وارد کنید.'; en = 'A value is required. Enter it again.' }
     'prompt.secretMismatch' = @{ fa = 'دو مقدار وارد‌شده یکسان نیستند؛ دوباره وارد کنید.'; en = 'The two entries do not match; enter them again.' }
+    'prompt.noValue'   = @{ fa = 'مقدار لازم وارد نشد؛ عملیات لغو شد.'; en = 'No value was entered for a required prompt; the operation was canceled.' }
     'prompt.noSecret'  = @{ fa = 'برای یک مقدار لازم، مقدار معتبری وارد نشد.'; en = 'No valid value was entered for a required secret.' }
     'prompt.noApproval' = @{ fa = 'تأیید داده نشد.'; en = 'Approval was not given.' }
     'prompt.canceled'  = @{ fa = 'توسط اپراتور لغو شد.'; en = 'Canceled by the operator.' }
@@ -381,9 +382,7 @@ $script:CoworkerTextCatalog = @{
     'remove.notDone'   = @{ fa = 'حذف کامل نشد: خطوط FAIL را ببینید و وضعیت را بررسی کنید.'; en = 'Removal is incomplete: read the FAIL lines and check status.' }
     'prompt.typedInvalid' = @{ fa = 'فقط «{0}» تأیید است؛ برای لغو «c» را وارد کنید.'; en = "Type exactly '{0}' to approve, or 'c' to cancel." }
     'plugin.menu.title' = @{ fa = 'نگه‌داری افزونهٔ Credit Manager: یک عملیات را انتخاب کنید'; en = 'Credit Manager plugin maintenance: choose one operation' }
-    'plugin.sub.declare' = @{ fa = 'ثبت مسیر DLL فعال تأییدشده (فقط اعلام)'; en = 'Record the verified active DLL path (declaration only)' }
-    'plugin.sub.update'  = @{ fa = 'به‌روزرسانی افزونه با برچسب نسخه (آماده‌سازی، توقف دستی CPA، جایگزینی، شروع دستی CPA)'; en = 'Update the plugin to a release tag (stage, manual CPA stop, swap, manual CPA start)' }
-    'plugin.sub.create'  = @{ fa = 'ساخت اولیهٔ credit-manager.dll'; en = 'First creation of credit-manager.dll' }
+    'plugin.sub.update'  = @{ fa = 'نصب یا به‌روزرسانی افزونه با برچسب نسخه (آماده‌سازی، توقف دستی CPA، جایگزینی، شروع دستی CPA)'; en = 'Install or update the plugin to a release tag (stage, manual CPA stop, swap, manual CPA start)' }
     'plugin.sub.restore' = @{ fa = 'بازگردانی نسخهٔ پشتیبان ثبت‌شده در دفتر'; en = 'Restore a backup recorded in the ledger' }
     'plugin.sub.resolve' = @{ fa = 'رفع تلاش ناتمام جایگزینی'; en = 'Resolve an interrupted swap attempt' }
     'plugin.sub.back'    = @{ fa = 'بازگشت به منوی اصلی'; en = 'Back to the main menu' }
@@ -399,30 +398,31 @@ $script:CoworkerTextCatalog = @{
     'plugin.update.recover' = @{ fa = 'نسخهٔ قبلی را می‌توان با گزینهٔ بازگردانی از دفتر برگرداند؛ فقط نسخه‌های ثبت‌شده در دفتر پذیرفته می‌شوند.'; en = 'The previous copy can be restored with the ledger restore option; only backups recorded in the ledger are accepted.' }
     'plugin.create.why'     = @{ fa = 'فایل DLL افزونه هنوز در مسیر فعال CPA وجود ندارد.'; en = 'The plugin DLL does not exist at the active path yet.' }
     'plugin.create.what'    = @{ fa = 'یک credit-manager.dll جدید در مسیر تعیین‌شده نوشته می‌شود؛ هیچ فایل موجودی جایگزین نمی‌شود.'; en = 'A new credit-manager.dll is written at the named path; no existing file is replaced.' }
-    'plugin.create.recover' = @{ fa = 'اگر بررسی‌ها نگذرد، فایل جدید دست‌نخورده می‌ماند و مسیری اعلام نمی‌شود؛ حذف فایل فقط با اقدام دستی اپراتور انجام می‌شود.'; en = 'If the checks fail, the new file is left as it is and no path is declared; removing it is a manual operator action.' }
+    'plugin.create.recover' = @{ fa = 'اگر بررسی‌ها نگذرد، فایل جدید دست‌نخورده می‌ماند؛ حذف فایل فقط با اقدام دستی اپراتور انجام می‌شود.'; en = 'If the checks fail, the new file is left as it is; removing it is a manual operator action.' }
     'plugin.restore.why'     = @{ fa = 'یک نسخهٔ قبلی DLL باید برگردانده شود.'; en = 'A previous DLL copy must be restored.' }
     'plugin.restore.what'    = @{ fa = 'DLL فعال با نسخهٔ پشتیبان انتخاب‌شده جایگزین می‌شود؛ فقط نسخه‌ای پذیرفته می‌شود که بایت‌های آن با هش ثبت‌شده در دفتر برابر باشد.'; en = 'The live DLL is replaced by the chosen backup, accepted only when its bytes match the hash recorded in the ledger.' }
     'plugin.restore.recover' = @{ fa = 'DLL فعلی در این عملیات کپی نمی‌شود؛ نسخه‌های ثبت‌شده در دفتر در .backup باقی می‌مانند.'; en = 'The current DLL is not copied by this restore; ledger-recorded backups remain in .backup.' }
     'plugin.resolve.why'     = @{ fa = 'تلاش جایگزینی که کامل نشده، رکورد را با DLL زنده ناهماهنگ می‌کند.'; en = 'An interrupted swap attempt leaves the record out of step with the live DLL.' }
     'plugin.resolve.what'    = @{ fa = 'اگر DLL زنده با نسخهٔ هدف برابر باشد، رکورد جایگزینی نوشته می‌شود؛ اگر با نسخهٔ قبلی برابر باشد، فقط تلاش پاک می‌شود. DLL هرگز تغییر نمی‌کند.'; en = 'If the live DLL matches the attempted candidate, the swap record is written; if it matches the original, only the attempt is cleared. The DLL is never changed.' }
     'plugin.resolve.recover' = @{ fa = 'اگر DLL زنده با هیچ‌کدام برابر نباشد، هیچ فایلی تغییر نمی‌کند و تلاش برای بررسی دستی نگه داشته می‌شود.'; en = 'If the live DLL matches neither, no file changes and the attempt is kept for manual review.' }
-    'plugin.declare.why'     = @{ fa = 'عملیات‌های بعدی باید دقیقاً همان DLLی را هدف بگیرند که اپراتور بررسی کرده است.'; en = 'Later operations must target exactly the DLL the operator verified.' }
-    'plugin.declare.what'    = @{ fa = 'فقط فایل اعلام مسیر در ریشهٔ برنامه نوشته می‌شود. این یک اعلام است، نه اثبات بارگذاری توسط CPA.'; en = 'Only the declaration file in the app root is written. It is a declaration, not proof that CPA loads the file.' }
-    'plugin.declare.recover' = @{ fa = 'با اجرای مجدد همین گزینه و مسیر دیگر، اعلام جایگزین می‌شود.'; en = 'Run this option again with another path to replace the declaration.' }
-    'plugin.declarePrompt'  = @{ fa = 'مسیر کامل credit-manager.dll که CPA بارگذاری می‌کند'; en = 'Full path of the credit-manager.dll that CPA loads' }
-    'plugin.declareCurrent' = @{ fa = 'اعلام فعلی: {0}'; en = 'Current declaration: {0}' }
-    'plugin.declared'       = @{ fa = '  ثبت شد: {0}. این اعلام است و اثبات بارگذاری نیست.'; en = '  Recorded: {0}. This is a declaration, not proof of loading.' }
-    'plugin.declareQ'       = @{ fa = 'برای ثبت «RECORD» را تایپ کنید، یا «c» برای لغو'; en = "Type 'RECORD' to record, or 'c' to cancel" }
-    'plugin.createPrompt'   = @{ fa = 'مسیر کامل فایل جدید credit-manager.dll داخل یک پوشهٔ افزونهٔ موجود'; en = 'Full path for the new credit-manager.dll inside an existing plugin folder' }
-    'plugin.createExists'   = @{ fa = 'در این مسیر فایل وجود دارد؛ برای جایگزینی از گزینهٔ به‌روزرسانی استفاده کنید.'; en = 'A file already exists there; use the update option to replace it.' }
-    'plugin.createLeaf'     = @{ fa = 'نام فایل باید credit-manager.dll باشد.'; en = 'The file name must be credit-manager.dll.' }
-    'plugin.createDir'      = @{ fa = 'پوشهٔ مقصد وجود ندارد؛ هیچ پوشه‌ای ساخته نمی‌شود.'; en = 'The destination folder does not exist; no folder is created.' }
-    'plugin.createWithDeclaration' = @{ fa = 'مسیر DLL قبلاً اعلام شده است؛ ساخت فایل دوم انجام نمی‌شود. از به‌روزرسانی استفاده کنید.'; en = 'A DLL path is already declared; a second DLL is not created. Use the update option.' }
-    'plugin.createQ'        = @{ fa = 'برای ساخت «CREATE» را تایپ کنید، یا «c» برای لغو'; en = "Type 'CREATE' to create, or 'c' to cancel" }
-    'plugin.targetPrompt'   = @{ fa = 'مسیر کامل credit-manager.dll برای بررسی تلاش ناتمام'; en = 'Full path of the credit-manager.dll to check for an interrupted attempt' }
+    'plugin.keyPurpose'     = @{ fa = 'کلید مدیریت یک بار پرسیده می‌شود: برای پرسیدن مسیر DLL از CPA و برای بررسی قیمت‌گذاری.'; en = 'The management key is asked once: to ask CPA where the DLL is, and for the pricing check.' }
+    'plugin.resolving'      = @{ fa = 'در حال یافتن credit-manager.dll که CPA بارگذاری می‌کند...'; en = 'Finding the credit-manager.dll that CPA loads...' }
+    'plugin.targetLine'     = @{ fa = '  DLL هدف: {0} ({1})'; en = '  Target DLL: {0} ({1})' }
+    'plugin.source.cpaVerified' = @{ fa = 'گزارش CPA، هش بارگذاری‌شده تأیید شد'; en = 'reported by CPA, loaded hash matches' }
+    'plugin.source.cpa'         = @{ fa = 'گزارش CPA'; en = 'reported by CPA' }
+    'plugin.source.config'      = @{ fa = 'استخراج از سرویس، فرایند یا config.yaml'; en = 'derived from the CPA service, process or config.yaml' }
+    'plugin.source.operator'    = @{ fa = 'ورودی دستی فقط برای همین اجرا؛ ذخیره نمی‌شود'; en = 'entered for this run only; not saved' }
+    'plugin.loadedMismatch'     = @{ fa = 'هشدار: هش فایل روی دیسک با هش DLL بارگذاری‌شدهٔ CPA برابر نیست؛ احتمالاً CPA هنوز نسخهٔ قبلی را در حافظه دارد.'; en = 'Warning: the file on disk differs from the DLL CPA reports as loaded; CPA probably still runs the previous build.' }
+    'plugin.cpaUnreachable'     = @{ fa = 'پاسخ CPA دریافت نشد ({0}); مسیر از پیکربندی یافته می‌شود.'; en = 'CPA did not answer ({0}); falling back to the CPA configuration.' }
+    'plugin.notFound'           = @{ fa = 'credit-manager.dll در هیچ پوشهٔ افزونهٔ CPA پیدا نشد.'; en = 'No credit-manager.dll was found in any CPA plugin folder.' }
+    'plugin.ambiguous'          = @{ fa = 'چند مسیر ممکن پیدا شد:'; en = 'Several possible locations were found:' }
+    'plugin.pathPrompt'         = @{ fa = 'مسیر کامل credit-manager.dll (فقط برای همین اجرا، ذخیره نمی‌شود) یا شمارهٔ فهرست'; en = 'Full path of credit-manager.dll (for this run only, not saved), or a number from the list' }
+    'plugin.keyRejected'        = @{ fa = 'CPA کلید مدیریت را نپذیرفت. هیچ تغییری داده نشد؛ کلید را بررسی و دوباره اجرا کنید.'; en = 'CPA rejected the management key. Nothing was changed; check the key and run again.' }
+    'plugin.deriveFailed'       = @{ fa = 'خواندن پیکربندی CPA ممکن نشد: {0}'; en = 'Could not read the CPA configuration: {0}' }
+    'plugin.legacyDeclarationKept' = @{ fa = 'پاک‌کردن فایل قدیمی مسیر DLL ممکن نشد ({0}); تغییر DLL انجام شده است.'; en = 'The old saved DLL path file could not be removed ({0}); the DLL change itself was applied.' }
+    'plugin.tagInvalid'         = @{ fa = 'برچسب نسخه نامعتبر است: {0}'; en = 'Invalid release tag: {0}' }
+    'plugin.legacyDeclarationRemoved' = @{ fa = 'فایل قدیمی اعلام مسیر DLL پاک شد؛ مسیر اکنون در هر اجرا یافته می‌شود.'; en = 'The old saved-DLL-path file was removed; the path is now resolved on every run.' }
     'plugin.tagPrompt'      = @{ fa = 'برچسب نسخهٔ Credit Manager (مثلاً v1.10.2)'; en = 'Credit Manager release tag (for example v1.10.2)' }
-    'plugin.noDeclaration'  = @{ fa = 'هیچ مسیر DLL فعالی اعلام نشده است. ابتدا گزینهٔ ثبت مسیر را اجرا کنید.'; en = 'No active DLL path is declared. Run the record-path option first.' }
-    'plugin.declaredMissing' = @{ fa = 'مسیر اعلام‌شده وجود ندارد: {0}'; en = 'The declared DLL path does not exist: {0}' }
     'plugin.coworkerUntrusted' = @{ fa = 'Coworker نصب‌شده با بستهٔ تأییدشده برابر نیست و نمی‌توان آن را امن نگه داشت. هیچ تغییری داده نشد.'; en = 'The installed Coworker does not match the verified package, so it cannot be held safely. Nothing was changed.' }
     'plugin.candidateLine'  = @{ fa = '  نسخهٔ آماده‌شده (sha256): {0}'; en = '  Staged candidate (sha256): {0}' }
     'plugin.liveLine'       = @{ fa = '  DLL فعال (sha256): {0}'; en = '  Live DLL (sha256): {0}' }
@@ -455,7 +455,6 @@ $script:CoworkerTextCatalog = @{
     'plugin.recover-hold.what'  = @{ fa = 'پیش از هر تغییر، بسته، سرویس، مسیر و فایل DLL زنده دوباره بررسی می‌شوند. اگر نگه‌داشت کامل نشده، با تایپ HOLD کامل می‌شود. سپس CPA دستی شروع می‌شود، قیمت‌گذاری باید بگذرد و Coworker با نوع شروع ثبت‌شده اجرا می‌شود؛ اگر Coworker از پیش در حال اجرا باشد، فقط تأیید می‌شود.'; en = 'Before any change, package, service, path and live DLL are proven again. An incomplete hold is completed after typed HOLD. Then CPA is started by hand, pricing must pass, and Coworker starts with its recorded start type; a Coworker already running is verified in place.' }
     'plugin.recover-hold.recover' = @{ fa = 'اگر یکی از بررسی‌ها نگذرد، Coworker دوباره نگه داشته می‌شود و ثبت باز می‌ماند تا تلاش بعدی. هیچ‌گاه سرویسی که پیش از عملیات متوقف بوده شروع نمی‌شود.'; en = 'If a check fails, Coworker is held again and the record stays open for another attempt. A Coworker that was stopped before the operation is never started.' }
     'plugin.completeHoldQ'      = @{ fa = 'برای کامل‌کردن و تأیید نگه‌داشت «HOLD» را تایپ کنید، یا «c» برای لغو'; en = "Type 'HOLD' to complete and verify the hold, or 'c' to cancel" }
-    'plugin.declareNewQ'        = @{ fa = 'پس از قبولی قیمت‌گذاری، اعلام مسیر جدید را با «DECLARE» ثبت کنید، یا «c» برای لغو'; en = "After the passing pricing check, type 'DECLARE' to record the new path, or 'c' to cancel" }
     'plugin.holdLiveDrift'      = @{ fa = 'DLL زنده نه با نسخهٔ اصلی و نه با نسخهٔ کاندید ثبت‌شده برابر است؛ هیچ شروعی انجام نشد.'; en = 'The live DLL is neither the original nor the candidate the record names; nothing was started.' }
     'plugin.recoverOriginal'    = @{ fa = 'DLL زنده هنوز نسخهٔ اصلی است و تغییر اعمال نشده است؛ Coworker با همین DLL ادامه می‌یابد.'; en = 'The live DLL is still the original; the change was not applied, and Coworker resumes with this DLL.' }
     'plugin.resumeWarnRunning'  = @{ fa = 'هشدار: Coworker هم‌اکنون در حال اجراست. اگر این عملیات پیش از تأیید شدن لغو یا ناموفق شود، Coworker دوباره متوقف و غیرفعال نگه داشته می‌شود.'; en = 'Warning: Coworker is running now. If this operation is canceled or fails before it is verified, Coworker will be stopped and disabled again.' }
@@ -467,7 +466,7 @@ $script:CoworkerTextCatalog = @{
     'plugin.holdIntentChanged'  = @{ fa = 'ثبت نگه‌داشت بین بازبینی و قفل تغییر کرد؛ Coworker شروع نشد.'; en = 'The hold record changed after review; Coworker was not started.' }
     'plugin.holdIntentNotCleared' = @{ fa = 'ثبت نگه‌داشت پس از بررسی موفق پاک نشد؛ Coworker دوباره نگه داشته شد.'; en = 'The hold record could not be cleared after a passing check; Coworker was held again.' }
     'plugin.holdIntentKept'     = @{ fa = 'ثبت نگه‌داشت باز می‌ماند تا از منوی افزونه بازیابی شود.'; en = 'The hold record stays open; recover it from the plugin menu.' }
-    'plugin.holdStale'          = @{ fa = 'ثبت نگه‌داشت با مسیر اعلام‌شده یا برچسب Keeper نمی‌خواند؛ Coworker شروع نشد.'; en = 'The hold record does not match the declared path or Keeper tag; Coworker was not started.' }
+    'plugin.holdStale'          = @{ fa = 'ثبت نگه‌داشت با برچسب Keeper یا سرویس نمی‌خواند؛ Coworker شروع نشد.'; en = 'The hold record does not match the Keeper tag or service; Coworker was not started.' }
     'plugin.holdStateChanged'   = @{ fa = 'Coworker مطابق ثبت، متوقف و غیرفعال نیست؛ هیچ شروعی انجام نشد.'; en = 'Coworker is not stopped and disabled as recorded; nothing was started.' }
     'plugin.holdUnresolved'     = @{ fa = 'یک نگه‌داشت افزونه باز است. ابتدا آن را از منوی افزونه بازیابی کنید.'; en = 'A plugin hold is still open. Recover it from the plugin menu first.' }
     'plugin.recoverAttempt'     = @{ fa = 'یک تلاش ناتمام جایگزینی DLL باز است؛ ابتدا آن را رفع کنید.'; en = 'An interrupted DLL swap attempt is open; resolve it first.' }
@@ -1685,8 +1684,8 @@ function Invoke-CoworkerKeeperGate {
 
 function Write-CoworkerGateSummary {
     param([Parameter(Mandatory)] [pscustomobject] $Gate)
-    $passLines = @($Gate.Output | Where-Object { $_ -match 'PASS' }).Count
-    $failLines = @($Gate.Output | Where-Object { $_ -match 'FAIL' })
+    $passLines = @($Gate.Output | Where-Object { $_ -cmatch '\A\s*PASS\s' }).Count
+    $failLines = @($Gate.Output | Where-Object { $_ -cmatch '\A\s*FAIL\s' })
     foreach ($failure in $failLines) { Write-Host "  $failure" -ForegroundColor Red }
     if ($Gate.ExitCode -eq 0) {
         Write-CoworkerText -Key 'verify.gatePass' -Arguments @($passLines) -Color 'Green'
@@ -2262,8 +2261,8 @@ function Read-CoworkerSourceRelease {
         [Parameter(Mandatory)] [string] $Tag,
         [Parameter(Mandatory)] [string] $StagingRoot
     )
-    $zipPath = (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'maint.zipPrompt')).Trim('"')
-    $checksumPath = (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'maint.checksumPrompt')).Trim('"')
+    $zipPath = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'maint.zipPrompt')
+    $checksumPath = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'maint.checksumPrompt')
     return (Get-CoworkerSourceRelease -ZipPath $zipPath -ChecksumPath $checksumPath -Tag $Tag -StagingRoot $StagingRoot)
 }
 
@@ -3303,11 +3302,11 @@ function Invoke-CoworkerGuidedInstall {
 
         Write-CoworkerText -Key 'guided.backupIntro'
         # Each backup is captured as an immutable fact immediately before its own approval.
-        $mainBackupApproved = Get-CoworkerBackupFact -Path (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'guided.mainBackupPrompt')) `
+        $mainBackupApproved = Get-CoworkerBackupFact -Path (Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'guided.mainBackupPrompt')) `
             -SourcePath $mainDatabase -Label 'Main database backup' -SqliteDatabase
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.mainBackupQ')
         $mainBackup = $mainBackupApproved.Path
-        $creditBackup = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'guided.creditPrompt')
+        $creditBackup = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'guided.creditPrompt')
         if (-not (Test-Path -LiteralPath $creditBackup)) { throw (Get-CoworkerText -Key 'guided.creditMissing' -Arguments @($creditBackup)) }
         $creditBackupApproved = Get-CoworkerBackupFact -Path $creditBackup -SourcePath $mainDatabase -Label 'Credit Manager backup'
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.creditQ')
@@ -3477,27 +3476,119 @@ function Get-CoworkerCreditPaths {
     }
 }
 
-# Update and restore act only on the operator's declared DLL, never on a derived guess.
-function Get-CoworkerCreditDeclaredPaths {
-    param([switch] $RequireLiveDll)
-    $declared = Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)
-    if (-not $declared) { throw (Get-CoworkerText -Key 'plugin.noDeclaration') }
-    $paths = Get-CoworkerCreditPaths -ActivePath (Get-CmSanitizedActivePath -Path $declared)
-    if ($RequireLiveDll -and -not (Test-Path -LiteralPath $paths.ActivePath -PathType Leaf)) {
-        throw (Get-CoworkerText -Key 'plugin.declaredMissing' -Arguments @($paths.ActivePath))
+# The DLL is resolved on every run and never stored. Order: ask CPA, then derive it from the CPA
+# service, process or config.yaml, then ask the operator for this run only.
+function Read-CoworkerRequiredLine {
+    param([Parameter(Mandatory)] [string] $Prompt)
+    for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts; $attempt++) {
+        $value = (Read-CoworkerLine -Prompt $Prompt).Trim().Trim('"').Trim()
+        if ($value -ne '') { return $value }
+        Write-CoworkerText -Key 'prompt.valueRequired' -Color 'Yellow'
     }
+    throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'prompt.noValue'))
+}
+
+function Read-CoworkerReleaseTag {
+    for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts; $attempt++) {
+        $tag = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'plugin.tagPrompt')
+        try { return (Resolve-CreditManagerRelease -Version $tag) }
+        catch { Write-CoworkerText -Key 'plugin.tagInvalid' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow' }
+    }
+    throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'prompt.noValue'))
+}
+
+function Read-CoworkerCreditKey {
+    Write-CoworkerText -Key 'plugin.keyPurpose'
+    return (Read-CoworkerSecret -Prompt (Get-CoworkerText -Key 'secret.keyPrompt'))
+}
+
+# CPA may report the DLL path relative to its working directory or HTML-escaped, so the answer only
+# counts when the file exists on disk under one unambiguous reading.
+function Resolve-CoworkerCpaReportedPath {
+    param([Parameter(Mandatory)] [pscustomobject] $Listing)
+    if ([string]::IsNullOrWhiteSpace($Listing.Path)) { return $null }
+    $reported = $Listing.Path
+    if ([IO.Path]::IsPathRooted($reported)) {
+        if (Test-Path -LiteralPath $reported -PathType Leaf) { return $reported }
+        return $null
+    }
+    $roots = @($script:CpaInstallRoot)
+    if ($Listing.PluginsDir -and [IO.Path]::IsPathRooted($Listing.PluginsDir)) { $roots += [IO.Path]::GetDirectoryName($Listing.PluginsDir.TrimEnd('\', '/')) }
+    $hits = @($roots | Where-Object { $_ } | ForEach-Object { Join-Path $_ $reported } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -Unique)
+    if ($hits.Count -eq 1) { return $hits[0] }
+    return $null
+}
+
+function Resolve-CoworkerCreditTarget {
+    param(
+        [AllowNull()] [securestring] $ManagementKey,
+        [Parameter(Mandatory)] [pscustomobject] $Generation,
+        [switch] $AllowMissing
+    )
+    Write-CoworkerText -Key 'plugin.resolving'
+    $path = $null
+    $source = ''
+    $loadedSha256 = ''
+    if ($null -ne $ManagementKey) {
+        try {
+            $token = Convert-CoworkerSecureToPlain -Secure $ManagementKey
+            $listing = Invoke-CpaPluginListRequest -BaseUrl $script:ManagerCreditManagerBaseUrl -BearerToken $token
+            $path = Resolve-CoworkerCpaReportedPath -Listing $listing
+            if ($path) { $source = 'cpa'; $loadedSha256 = [string]$listing.Sha256 }
+        }
+        catch {
+            # A rejected key is known before any downtime; carrying on would only fail the pricing check
+            # after the swap and leave Coworker held.
+            if ($_.Exception.Message -match '\AHTTP 40[13]:') { throw (Get-CoworkerText -Key 'plugin.keyRejected') }
+            Write-CoworkerText -Key 'plugin.cpaUnreachable' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow'
+        }
+    }
+    $hits = @()
+    if (-not $path) {
+        try { $hits = @(Get-CmDerivedCreditTargets -ParserPath (Get-CoworkerBundledParserPath -Generation $Generation)) }
+        catch {
+            $hits = @()
+            Write-CoworkerText -Key 'plugin.deriveFailed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow'
+        }
+        if ($hits.Count -eq 1) { $path = [string]$hits[0]; $source = 'config' }
+    }
+    if (-not $path) {
+        if ($hits.Count -gt 1) {
+            Write-CoworkerText -Key 'plugin.ambiguous'
+            for ($n = 0; $n -lt $hits.Count; $n++) { Write-Host ("  [{0}] {1}" -f ($n + 1), $hits[$n]) }
+        }
+        else {
+            Write-CoworkerText -Key 'plugin.notFound' -Color 'Yellow'
+        }
+        $answer = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'plugin.pathPrompt')
+        if ($answer -match '\A\d+\z' -and [int]$answer -ge 1 -and [int]$answer -le $hits.Count) { $path = [string]$hits[[int]$answer - 1] }
+        else { $path = $answer }
+        $source = 'operator'
+    }
+    $full = Assert-CmTargetPath -Path $path -AllowMissing:$AllowMissing
+    $exists = Test-Path -LiteralPath $full -PathType Leaf
+    if ($source -ceq 'cpa' -and $loadedSha256 -and $exists) {
+        if ((Get-CmFileSha256 -Path $full) -ceq $loadedSha256) { $source = 'cpa-verified' }
+        else { Write-CoworkerText -Key 'plugin.loadedMismatch' -Color 'Yellow' }
+    }
+    $sourceLabel = switch ($source) {
+        'cpa-verified' { Get-CoworkerText -Key 'plugin.source.cpaVerified' }
+        'cpa'          { Get-CoworkerText -Key 'plugin.source.cpa' }
+        'config'       { Get-CoworkerText -Key 'plugin.source.config' }
+        default        { Get-CoworkerText -Key 'plugin.source.operator' }
+    }
+    Write-CoworkerText -Key 'plugin.targetLine' -Arguments @($full, $sourceLabel)
+    $paths = Get-CoworkerCreditPaths -ActivePath $full
+    $paths | Add-Member -NotePropertyName Exists -NotePropertyValue $exists -Force
+    $paths | Add-Member -NotePropertyName Source -NotePropertyValue $source -Force
     return $paths
 }
 
-# Resolution locates the attempt file through the declared DLL, or through the path the operator
-# names when nothing is declared (a first creation that never completed).
-function Get-CoworkerCreditAttemptTarget {
-    # While a hold record is open, only the target it recorded may be resolved.
-    $record = Read-CoworkerPluginHoldIntent
-    if ($null -ne $record) { return (Get-CmSanitizedActivePath -Path $record.ActivePath) }
-    $declared = Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)
-    if ($declared) { return (Get-CmSanitizedActivePath -Path $declared) }
-    return (Get-CmSanitizedActivePath -Path (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.targetPrompt')))
+# A leftover attempt file means a swap or restore never finished; changing the DLL on top of it
+# would destroy the evidence Resolve needs.
+function Assert-CoworkerCreditNoOpenAttempt {
+    param([Parameter(Mandatory)] [pscustomobject] $Paths)
+    if (Test-Path -LiteralPath $Paths.AttemptPath -PathType Leaf) { throw (Get-CoworkerText -Key 'plugin.recoverAttempt') }
 }
 
 function Get-CoworkerCreditFileHash {
@@ -3547,7 +3638,7 @@ function Get-CoworkerCreditCoworkerState {
     }
 }
 
-# The reviewed fingerprint covers everything the operator approved: the declared path and its live
+# The reviewed fingerprint covers everything the operator approved: the resolved path and its live
 # bytes, the staged candidate or restore source, the planned backup and Coworker's state. Any drift
 # before the first write refuses the change.
 function Get-CoworkerCreditFingerprint {
@@ -3558,7 +3649,7 @@ function Get-CoworkerCreditFingerprint {
         [Parameter(Mandatory)] [string[]] $ChangeFacts
     )
     $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
-    $facts = @("declared=$($Paths.ActivePath)", "active=$(Get-CoworkerCreditFileHash -Path $Paths.ActivePath)") +
+    $facts = @("target=$($Paths.ActivePath)", "active=$(Get-CoworkerCreditFileHash -Path $Paths.ActivePath)") +
         $ChangeFacts +
         @("coworker=$($coworker.Kind)", "running=$($coworker.Running)", "start=$($coworker.StartMode)")
     return ($facts -join '|')
@@ -3587,9 +3678,9 @@ function Read-CoworkerPluginHoldIntentText {
 
 function ConvertTo-CoworkerPluginHoldText {
     param([Parameter(Mandatory)] [hashtable] $Fields)
-    $document = [ordered]@{ Schema = 2; Owner = 'plugin-hold' }
+    $document = [ordered]@{ Schema = 3; Owner = 'plugin-hold' }
     foreach ($key in @('OperationId', 'Operation', 'ServiceName', 'KeeperTag', 'KeeperSha256', 'PriorStartMode',
-            'PriorDelayedAutoStart', 'PriorRunning', 'ActivePath', 'Binding', 'DeclarationHash',
+            'PriorDelayedAutoStart', 'PriorRunning', 'ActivePath',
             'OriginalSha256', 'CandidateSha256', 'Phase', 'Written')) {
         $document[$key] = $Fields[$key]
     }
@@ -3602,23 +3693,35 @@ function ConvertFrom-CoworkerPluginHoldIntent {
     $invalid = Get-CoworkerText -Key 'plugin.holdIntentInvalid'
     try { $record = $Text | ConvertFrom-Json -ErrorAction Stop }
     catch { throw $invalid }
-    if ($null -eq $record -or $record.Schema -ne 2 -or $record.Owner -cne 'plugin-hold') { throw $invalid }
+    if ($null -eq $record -or $record.Schema -notin @(2, 3) -or $record.Owner -cne 'plugin-hold') { throw $invalid }
     foreach ($name in @('OperationId', 'Operation', 'ServiceName', 'KeeperTag', 'KeeperSha256', 'PriorStartMode',
-            'ActivePath', 'Binding', 'DeclarationHash', 'OriginalSha256', 'CandidateSha256', 'Phase', 'Written')) {
+            'ActivePath', 'OriginalSha256', 'CandidateSha256', 'Phase', 'Written')) {
         if ([string]::IsNullOrWhiteSpace([string]$record.$name)) { throw $invalid }
     }
     if ($record.OperationId -cnotmatch '\A[0-9a-f]{32}\z' -or
         $record.Operation -cnotin @('update', 'create', 'restore') -or
-        $record.Binding -cnotin @('declared', 'none') -or
         $record.Phase -cnotin @('holding', 'held', 'resuming') -or
         $record.PriorStartMode -cnotin @('Auto', 'Manual') -or
         $record.PriorRunning -isnot [bool] -or $record.PriorRunning -ne $true -or
         $record.PriorDelayedAutoStart -isnot [bool] -or
         $record.OriginalSha256 -cnotmatch '\A(none|[0-9a-f]{64})\z' -or
-        $record.CandidateSha256 -cnotmatch '\A(none|[0-9a-f]{64})\z' -or
-        (($record.Binding -ceq 'none') -ne ($record.Operation -ceq 'create')) -or
-        ($record.Binding -ceq 'none' -and $record.DeclarationHash -cne 'none') -or
-        ($record.Binding -ceq 'declared' -and $record.DeclarationHash -cnotmatch '\A[0-9a-f]{64}\z')) {
+        $record.CandidateSha256 -cnotmatch '\A(none|[0-9a-f]{64})\z') {
+        throw $invalid
+    }
+    if ($record.Schema -eq 2) {
+        # Records written by earlier betas carry the retired declaration binding. They stay recoverable;
+        # the legacy fields are shape-checked and then ignored, and the next phase write saves schema 3.
+        foreach ($name in @('Binding', 'DeclarationHash')) {
+            if ([string]::IsNullOrWhiteSpace([string]$record.$name)) { throw $invalid }
+        }
+        if ($record.Binding -cnotin @('declared', 'none') -or
+            (($record.Binding -ceq 'none') -ne ($record.Operation -ceq 'create')) -or
+            ($record.Binding -ceq 'none' -and $record.DeclarationHash -cne 'none') -or
+            ($record.Binding -ceq 'declared' -and $record.DeclarationHash -cnotmatch '\A[0-9a-f]{64}\z')) {
+            throw $invalid
+        }
+    }
+    elseif (($record.OriginalSha256 -ceq 'none') -ne ($record.Operation -ceq 'create')) {
         throw $invalid
     }
     return [pscustomobject]@{
@@ -3631,8 +3734,6 @@ function ConvertFrom-CoworkerPluginHoldIntent {
         PriorStartMode        = [string]$record.PriorStartMode
         PriorDelayedAutoStart = [bool]$record.PriorDelayedAutoStart
         ActivePath            = [string]$record.ActivePath
-        Binding               = [string]$record.Binding
-        DeclarationHash       = [string]$record.DeclarationHash
         OriginalSha256        = [string]$record.OriginalSha256
         CandidateSha256       = [string]$record.CandidateSha256
         Phase                 = [string]$record.Phase
@@ -3687,33 +3788,18 @@ function Assert-CoworkerNoPluginHold {
     if ($null -ne (Read-CoworkerPluginHoldIntent)) { throw (Get-CoworkerText -Key 'plugin.holdUnresolved') }
 }
 
-function Get-CoworkerDeclarationHash {
-    $hash = Get-CoworkerFileSha256OrNull -Path (Get-CmDeclarationPath)
-    if ($null -eq $hash) { return 'none' }
-    return $hash
-}
-
-# Binds the record to the exact package, the bound service and the path it names. A declared binding
-# needs the same path and the same declaration bytes. A creation binding accepts no declaration, or a
-# declaration for the same path only.
+# Binds the record to the exact package and the bound service. The DLL path is the record's own;
+# nothing else is stored or consulted.
 function Assert-CoworkerHoldBinding {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Record,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    $stale = Get-CoworkerText -Key 'plugin.holdStale'
     if ($Record.KeeperTag -cne [string]$Generation.Tag -or $Record.KeeperSha256 -cne [string]$Generation.KeeperSha256 -or
         $Record.ServiceName -cne [string]$Layout.ServiceName) {
-        throw $stale
+        throw (Get-CoworkerText -Key 'plugin.holdStale')
     }
-    $declared = Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)
-    $pathBound = ($null -ne $declared) -and [string]::Equals([string]$declared, $Record.ActivePath, [System.StringComparison]::OrdinalIgnoreCase)
-    if ($Record.Binding -ceq 'declared') {
-        if (-not $pathBound -or (Get-CoworkerDeclarationHash) -cne $Record.DeclarationHash) { throw $stale }
-        return
-    }
-    if (($null -ne $declared) -and -not $pathBound) { throw $stale }
 }
 
 # The live DLL must be exactly the original or exactly the candidate the record names. Any other bytes
@@ -3837,13 +3923,6 @@ function Invoke-CoworkerCreditHold {
     }
     if (-not $Coworker.Trusted) { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
     [void](Get-CoworkerScStartMode -StartMode $Coworker.StartMode -DelayedAutoStart $Coworker.DelayedAutoStart)
-    $binding = 'declared'
-    $declarationHash = Get-CoworkerDeclarationHash
-    if ($Operation -ceq 'create') {
-        $binding = 'none'
-        $declarationHash = 'none'
-    }
-    elseif ($declarationHash -ceq 'none') { throw (Get-CoworkerText -Key 'plugin.noDeclaration') }
     $intentText = Write-CoworkerPluginHoldIntent -Fields @{
         OperationId           = [guid]::NewGuid().ToString('N')
         Operation             = $Operation
@@ -3854,8 +3933,6 @@ function Invoke-CoworkerCreditHold {
         PriorDelayedAutoStart = [bool]$Coworker.DelayedAutoStart
         PriorRunning          = $true
         ActivePath            = [string]$Paths.ActivePath
-        Binding               = $binding
-        DeclarationHash       = $declarationHash
         OriginalSha256        = $OriginalSha256
         CandidateSha256       = $CandidateSha256
         Phase                 = 'holding'
@@ -3943,9 +4020,15 @@ function Invoke-CoworkerCreditResume {
 # Pricing is the ground truth after restart: the probe is sent with the management key only as a
 # bearer header, and its verdict is printed through the shared validator's output.
 function Invoke-CoworkerCreditPricingGate {
-    param([Parameter(Mandatory)] [string] $Model)
-    Write-CoworkerText -Key 'secret.keyNote'
-    $key = Read-CoworkerSecret -Prompt (Get-CoworkerText -Key 'secret.keyPrompt')
+    param(
+        [Parameter(Mandatory)] [string] $Model,
+        [AllowNull()] [securestring] $ManagementKey
+    )
+    $key = $ManagementKey
+    if ($null -eq $key) {
+        Write-CoworkerText -Key 'secret.keyNote'
+        $key = Read-CoworkerSecret -Prompt (Get-CoworkerText -Key 'secret.keyPrompt')
+    }
     $verdict = Invoke-CoworkerPricingProbe -BaseUrl $script:ManagerCreditManagerBaseUrl -Model $Model -ManagementKey $key
     Write-CoworkerPricingVerdict -Verdict $verdict
     return $verdict
@@ -4031,7 +4114,7 @@ function Invoke-CoworkerCreditDowntime {
         [Parameter(Mandatory)] [string] $Operation,
         [Parameter(Mandatory)] [string] $OriginalSha256,
         [Parameter(Mandatory)] [string] $CandidateSha256,
-        [switch] $DeclareOnPass
+        [AllowNull()] [securestring] $ManagementKey
     )
     Write-CoworkerText -Key 'plugin.stopPrompt' -Color 'Yellow'
     Read-CoworkerTypedWord -Word 'STOPPED' -Question (Get-CoworkerText -Key 'plugin.stoppedQ')
@@ -4061,6 +4144,11 @@ function Invoke-CoworkerCreditDowntime {
         }
         $result = & $Change
         Write-CoworkerText -Key 'plugin.done' -Arguments @([string]$result.BackupPath) -Color 'Green'
+        # Cleanup of an unused file must never turn a finished swap into a failure report.
+        try {
+            if (Remove-CmLegacyDeclaration -AppRoot $script:CoworkerAppRoot) { Write-CoworkerText -Key 'plugin.legacyDeclarationRemoved' }
+        }
+        catch { Write-CoworkerText -Key 'plugin.legacyDeclarationKept' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow' }
     }
     catch {
         Write-CoworkerText -Key 'plugin.failedAfter' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
@@ -4073,7 +4161,7 @@ function Invoke-CoworkerCreditDowntime {
     Write-CoworkerText -Key 'plugin.startPrompt' -Color 'Yellow'
     try {
         Read-CoworkerTypedWord -Word 'STARTED' -Question (Get-CoworkerText -Key 'plugin.startedQ')
-        $verdict = Invoke-CoworkerCreditPricingGate -Model $Model
+        $verdict = Invoke-CoworkerCreditPricingGate -Model $Model -ManagementKey $ManagementKey
     }
     catch [System.OperationCanceledException] {
         Write-CoworkerText -Key 'plugin.heldUnverified' -Color 'Red'
@@ -4088,12 +4176,6 @@ function Invoke-CoworkerCreditDowntime {
         return 3
     }
 
-    if ($DeclareOnPass) {
-        Enter-CoworkerOperationLock
-        try { Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $Paths.ActivePath | Out-Null }
-        finally { Exit-CoworkerOperationLock }
-        Write-CoworkerText -Key 'plugin.declared' -Arguments @($Paths.ActivePath) -Color 'Green'
-    }
     if (-not $hold.Held) {
         Write-CoworkerText -Key 'plugin.notHeld'
         return 0
@@ -4109,13 +4191,17 @@ function Invoke-CoworkerCreditUpdate {
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
+    # Local refusals come first, so no secret is asked and no network is touched for a change that
+    # cannot run.
     Assert-Administrator
     Assert-CoworkerCreditNoJournal
-    $paths = Get-CoworkerCreditDeclaredPaths -RequireLiveDll
-    $release = Resolve-CreditManagerRelease -Version (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.tagPrompt'))
-    $model = Read-CoworkerPricingModel
     $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
     if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
+    $key = Read-CoworkerCreditKey
+    $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing
+    Assert-CoworkerCreditNoOpenAttempt -Paths $paths
+    $release = Read-CoworkerReleaseTag
+    $operation = if ($paths.Exists) { 'update' } else { 'create' }
 
     $stage = New-CoworkerCreditStage -Release $release
     try {
@@ -4123,68 +4209,27 @@ function Invoke-CoworkerCreditUpdate {
             Write-CoworkerText -Key 'plugin.noChange' -Color 'Green'
             return 0
         }
-        $backupName = 'credit-manager-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.dll'
-        $backupPath = Join-Path $paths.BackupDir $backupName
+        $model = Read-CoworkerPricingModel
+        $backupPath = '(none)'
+        if ($paths.Exists) {
+            $backupName = 'credit-manager-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.dll'
+            $backupPath = Join-Path $paths.BackupDir $backupName
+        }
         $snapshot = {
             Get-CoworkerCreditFingerprint -Paths $paths -Layout $Layout -Generation $Generation `
                 -ChangeFacts @("candidate=$(Get-CmFileSha256 -Path $stage.CandidatePath)", "backup=$backupPath")
         }
         $reviewed = & $snapshot
-        Write-CoworkerText -Key 'plugin.liveLine' -Arguments @(Get-CoworkerCreditFileHash -Path $paths.ActivePath)
+        if ($paths.Exists) { Write-CoworkerText -Key 'plugin.liveLine' -Arguments @(Get-CoworkerCreditFileHash -Path $paths.ActivePath) }
         Write-CoworkerText -Key 'plugin.candidateLine' -Arguments @($stage.Sha256)
-        Write-CoworkerCreditReview -Operation 'update' -Downtime
+        Write-CoworkerCreditReview -Operation $operation -Downtime
         Write-CoworkerCreditHoldNotice -Coworker $coworker
         Read-CoworkerTypedWord -Word 'UPDATE' -Question (Get-CoworkerText -Key 'plugin.updateQ')
 
         $change = { Invoke-CmDllSwap -TargetPath $paths.ActivePath -CandidatePath $stage.CandidatePath -BackupPath $backupPath -RecordPath $paths.SwapRecordPath }
         return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Coworker $coworker `
-                -Model $model -Change $change -Package $Package -Generation $Generation -Layout $Layout -Operation 'update' `
-                -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $stage.Sha256)
-    }
-    finally {
-        Remove-CoworkerCreditStage -Stage $stage
-    }
-}
-
-function Invoke-CoworkerCreditCreate {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout
-    )
-    Assert-Administrator
-    Assert-CoworkerCreditNoJournal
-    if ($null -ne (Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath))) {
-        throw (Get-CoworkerText -Key 'plugin.createWithDeclaration')
-    }
-    $target = Get-CmSanitizedActivePath -Path (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.createPrompt'))
-    if (Test-Path -LiteralPath $target) { throw (Get-CoworkerText -Key 'plugin.createExists') }
-    if ((Split-Path -Leaf $target) -cne 'credit-manager.dll') { throw (Get-CoworkerText -Key 'plugin.createLeaf') }
-    if (-not (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($target)) -PathType Container)) {
-        throw (Get-CoworkerText -Key 'plugin.createDir')
-    }
-    $release = Resolve-CreditManagerRelease -Version (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.tagPrompt'))
-    $model = Read-CoworkerPricingModel
-    $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
-    if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
-
-    $paths = Get-CoworkerCreditPaths -ActivePath $target
-    $stage = New-CoworkerCreditStage -Release $release
-    try {
-        $snapshot = {
-            Get-CoworkerCreditFingerprint -Paths $paths -Layout $Layout -Generation $Generation `
-                -ChangeFacts @("candidate=$(Get-CmFileSha256 -Path $stage.CandidatePath)", 'backup=(none)')
-        }
-        $reviewed = & $snapshot
-        Write-CoworkerText -Key 'plugin.candidateLine' -Arguments @($stage.Sha256)
-        Write-CoworkerCreditReview -Operation 'create' -Downtime
-        Write-CoworkerCreditHoldNotice -Coworker $coworker
-        Read-CoworkerTypedWord -Word 'CREATE' -Question (Get-CoworkerText -Key 'plugin.createQ')
-
-        $change = { Invoke-CmDllSwap -TargetPath $paths.ActivePath -CandidatePath $stage.CandidatePath -BackupPath '(none)' -RecordPath $paths.SwapRecordPath }
-        return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Coworker $coworker `
-                -Model $model -Change $change -Package $Package -Generation $Generation -Layout $Layout -Operation 'create' `
-                -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $stage.Sha256 -DeclareOnPass)
+                -Model $model -Change $change -Package $Package -Generation $Generation -Layout $Layout -Operation $operation `
+                -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $stage.Sha256 -ManagementKey $key)
     }
     finally {
         Remove-CoworkerCreditStage -Stage $stage
@@ -4199,7 +4244,11 @@ function Invoke-CoworkerCreditRestore {
     )
     Assert-Administrator
     Assert-CoworkerCreditNoJournal
-    $paths = Get-CoworkerCreditDeclaredPaths -RequireLiveDll
+    $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
+    if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
+    $key = Read-CoworkerCreditKey
+    $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation
+    Assert-CoworkerCreditNoOpenAttempt -Paths $paths
     $ledger = Read-CmBackupLedger -Path $paths.LedgerPath
     if ($ledger.Count -eq 0) {
         Write-CoworkerText -Key 'plugin.restoreNone' -Color 'Yellow'
@@ -4207,7 +4256,7 @@ function Invoke-CoworkerCreditRestore {
     }
     Write-CoworkerText -Key 'plugin.restoreList'
     foreach ($name in @($ledger.Keys | Sort-Object)) { Write-Host "  - $name" }
-    $chosen = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.restorePrompt')
+    $chosen = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'plugin.restorePrompt')
     if (-not $ledger.ContainsKey($chosen)) {
         Write-CoworkerText -Key 'plugin.restoreNotLedger' -Color 'Red'
         return 1
@@ -4219,8 +4268,6 @@ function Invoke-CoworkerCreditRestore {
         Write-CoworkerText -Key 'plugin.noChange' -Color 'Green'
         return 0
     }
-    $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
-    if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
     $model = Read-CoworkerPricingModel
 
     $snapshot = {
@@ -4235,7 +4282,7 @@ function Invoke-CoworkerCreditRestore {
     $change = { Invoke-CmDllRestore -TargetPath $paths.ActivePath -BackupPath $backupPath -RecordPath $paths.SwapRecordPath }
     return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Coworker $coworker `
             -Model $model -Change $change -Package $Package -Generation $Generation -Layout $Layout -Operation 'restore' `
-            -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $backupSha)
+            -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $backupSha -ManagementKey $key)
 }
 
 # Completes a hold for a record still in holding, or re-establishes one for a held record whose service
@@ -4275,8 +4322,7 @@ function Invoke-CoworkerCreditCompleteHold {
 
 # Closes an open hold from the plugin menu. Every refusal happens before any write, and each write
 # re-reads the exact record text under the lock. Completing a hold needs typed HOLD; resuming needs typed
-# RESUME and a passing pricing check after CPA is started by hand. A declaration for a creation is
-# written only after pricing passes and with typed DECLARE.
+# RESUME and a passing pricing check after CPA is started by hand.
 function Invoke-CoworkerCreditHoldRecovery {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Package,
@@ -4312,7 +4358,7 @@ function Invoke-CoworkerCreditHoldRecovery {
     Read-CoworkerTypedWord -Word 'RESUME' -Question (Get-CoworkerText -Key 'plugin.recoverQ')
 
     # Approval is given. Any abort from here, including a canceled prompt, a failed pricing check or a
-    # failed declaration, is re-held under the lock unless the service was already held.
+    # failed resume window, is re-held under the lock unless the service was already held.
     $hold = [pscustomobject]@{ StartMode = $record.PriorStartMode; DelayedAutoStart = $record.PriorDelayedAutoStart }
     $windowReached = $false
     $code = 2
@@ -4326,18 +4372,6 @@ function Invoke-CoworkerCreditHoldRecovery {
             $code = 3
         }
         else {
-            if ($record.Binding -ceq 'none' -and $liveState -ceq 'candidate' -and $null -eq (Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath))) {
-                Read-CoworkerTypedWord -Word 'DECLARE' -Question (Get-CoworkerText -Key 'plugin.declareNewQ')
-                Enter-CoworkerOperationLock
-                try {
-                    Assert-CoworkerCreditNoJournal
-                    if ((Read-CoworkerPluginHoldIntentText) -cne $text) { throw (Get-CoworkerText -Key 'plugin.holdIntentChanged') }
-                    Assert-CoworkerHoldLiveExpected -Record $record -Expected $liveState
-                    Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $record.ActivePath | Out-Null
-                }
-                finally { Exit-CoworkerOperationLock }
-                Write-CoworkerText -Key 'plugin.declared' -Arguments @($record.ActivePath) -Color 'Green'
-            }
             $windowReached = $true
             $code = Invoke-CoworkerCreditResumeWindow -Hold $hold -IntentText $text -Package $Package -Generation $Generation -Layout $Layout -Model $model `
                 -ExpectedLiveState $liveState -ExpectedShape $shape
@@ -4361,8 +4395,17 @@ function Invoke-CoworkerCreditHoldRecovery {
 # Finalizes only when the live DLL already holds the attempted candidate, or discards only when it
 # still holds the original. Any other state is refused and the attempt file is kept.
 function Invoke-CoworkerCreditResolve {
+    param([Parameter(Mandatory)] [pscustomobject] $Generation)
     Assert-Administrator
-    $paths = Get-CoworkerCreditPaths -ActivePath (Get-CoworkerCreditAttemptTarget)
+    # While a hold record is open, only the path it recorded may be resolved; otherwise the target is
+    # found like any other run, without a key and tolerating a DLL that never got written.
+    $record = Read-CoworkerPluginHoldIntent
+    if ($null -ne $record) { $paths = Get-CoworkerCreditPaths -ActivePath (Get-CmSanitizedActivePath -Path $record.ActivePath) }
+    else {
+        # Same resolution as update, so the attempt is looked for where the update left it.
+        $key = Read-CoworkerCreditKey
+        $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing
+    }
     $attempt = Read-CmSwapRecord -Path $paths.AttemptPath
     if ($null -eq $attempt) {
         Write-CoworkerText -Key 'plugin.noAttempt' -Color 'Yellow'
@@ -4406,32 +4449,6 @@ function Invoke-CoworkerCreditResolve {
     return 0
 }
 
-# Writes only the declaration file. It records the operator-verified path for later operations; it
-# does not prove that CPA loads that file.
-function Invoke-CoworkerCreditDeclare {
-    Assert-Administrator
-    $current = Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)
-    $currentText = if ($current) { [string]$current } else { Get-CoworkerText -Key 'status.none' }
-    Write-CoworkerText -Key 'plugin.declareCurrent' -Arguments @($currentText)
-    $path = Get-CmSanitizedActivePath -Path (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.declarePrompt'))
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-        throw (Get-CoworkerText -Key 'plugin.declaredMissing' -Arguments @($path))
-    }
-    Write-CoworkerCreditReview -Operation 'declare'
-    Read-CoworkerTypedWord -Word 'RECORD' -Question (Get-CoworkerText -Key 'plugin.declareQ')
-
-    Enter-CoworkerOperationLock
-    try {
-        Assert-CoworkerCreditNoJournal
-        Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $path | Out-Null
-    }
-    finally {
-        Exit-CoworkerOperationLock
-    }
-    Write-CoworkerText -Key 'plugin.declared' -Arguments @($path) -Color 'Green'
-    return 0
-}
-
 function Invoke-CoworkerCreditAction {
     param(
         [Parameter(Mandatory)] [string] $Id,
@@ -4440,13 +4457,11 @@ function Invoke-CoworkerCreditAction {
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
     try {
-        if ($Id -cin @('declare', 'update', 'create', 'restore')) { Assert-CoworkerNoPluginHold }
+        if ($Id -cin @('update', 'restore')) { Assert-CoworkerNoPluginHold }
         switch ($Id) {
-            'declare'      { $outcome = Invoke-CoworkerCreditDeclare }
             'update'       { $outcome = Invoke-CoworkerCreditUpdate -Package $Package -Generation $Generation -Layout $Layout }
-            'create'       { $outcome = Invoke-CoworkerCreditCreate -Package $Package -Generation $Generation -Layout $Layout }
             'restore'      { $outcome = Invoke-CoworkerCreditRestore -Package $Package -Generation $Generation -Layout $Layout }
-            'resolve'      { $outcome = Invoke-CoworkerCreditResolve }
+            'resolve'      { $outcome = Invoke-CoworkerCreditResolve -Generation $Generation }
             'recover-hold' { $outcome = Invoke-CoworkerCreditHoldRecovery -Package $Package -Generation $Generation -Layout $Layout }
             default   { throw "Unknown Credit Manager action '$Id'." }
         }
@@ -4463,7 +4478,7 @@ function Invoke-CoworkerCreditAction {
 }
 
 function Get-CoworkerCreditMenuActions {
-    $ids = @('declare', 'update', 'create', 'restore', 'resolve', 'back')
+    $ids = @('update', 'restore', 'resolve', 'back')
     if (Test-Path -LiteralPath (Get-CoworkerPluginHoldIntentPath) -PathType Leaf) { $ids = @('recover-hold') + $ids }
     return @($ids | ForEach-Object {
             [pscustomobject]@{ Id = $_; Label = (Get-CoworkerText -Key "plugin.sub.$_"); Enabled = $true; Reason = '' }
@@ -4486,7 +4501,8 @@ function Invoke-CoworkerCreditMaintenanceMenu {
     try {
         for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts -and $null -eq $action; $attempt++) {
             $choice = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'menu.choose')
-            if ($choice -match '\A\d+\z' -and [int]$choice -lt $actions.Count) { $action = $actions[[int]$choice] }
+            $choiceIndex = 0
+            if ($choice -cmatch '\A[0-9]{1,4}\z' -and [int]::TryParse($choice, [ref]$choiceIndex) -and $choiceIndex -lt $actions.Count) { $action = $actions[$choiceIndex] }
             else { Write-CoworkerText -Key 'menu.invalid' -Color 'Yellow' }
         }
     }

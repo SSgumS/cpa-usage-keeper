@@ -455,6 +455,9 @@ $managedFiles = @(
     'winsw.xml',
     'coworker-deploy-parser.exe'
 ) + @($script:CoworkerManagedScriptNames)
+# Earlier betas saved an operator-typed Credit Manager DLL path here; it is never read now.
+$legacyDeclaration = Join-Path $script:CoworkerAppRoot 'credit-manager-active-path.txt'
+if (Test-Path -LiteralPath $legacyDeclaration -PathType Leaf) { Remove-Item -LiteralPath $legacyDeclaration -Force }
 foreach ($name in $managedFiles) {
     $target = Join-Path $script:CoworkerAppRoot $name
     if (Test-Path -LiteralPath $target -PathType Leaf) {
@@ -478,6 +481,12 @@ if ($PurgeData) {
         Assert-CoworkerDeletionTarget -Path $script:CoworkerConfigRoot `
             -ExpectedCanonical (([IO.Path]::GetFullPath($script:CoworkerConfigRoot)).TrimEnd('\'))
         Remove-Item -LiteralPath $script:CoworkerConfigRoot -Recurse -Force -ErrorAction Stop
+    }
+    # Rollback archives coworker database copies here; PURGE promises to delete coworker data.
+    $preRollbackData = Join-Path $script:CoworkerAppRoot 'pre-rollback-data'
+    if (Test-Path -LiteralPath $preRollbackData) {
+        Assert-CoworkerDeletionTarget -Path $preRollbackData -ExpectedCanonical (([IO.Path]::GetFullPath($preRollbackData)).TrimEnd('\'))
+        Remove-Item -LiteralPath $preRollbackData -Recurse -Force -ErrorAction Stop
     }
     $envFile = Get-CoworkerEnvPath
     if (Test-Path -LiteralPath $envFile -PathType Leaf) {

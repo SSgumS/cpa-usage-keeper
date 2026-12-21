@@ -434,6 +434,60 @@ finally {
     $secure.Dispose()
 }
 
+# Web text decoding: GitHub release assets arrive as byte[] (octet-stream).
+Check 'web content decoder: bytes with and without BOM decode identically' {
+    $plain = [Text.Encoding]::UTF8.GetBytes('abc  file.zip')
+    $withBom = [byte[]](@(0xEF, 0xBB, 0xBF) + $plain)
+    Expect ((ConvertFrom-CoworkerWebContent -Content $plain) -ceq 'abc  file.zip') 'plain bytes mis-decoded'
+    Expect ((ConvertFrom-CoworkerWebContent -Content $withBom) -ceq 'abc  file.zip') 'BOM not stripped'
+}
+Check 'web content decoder: string passes through, null throws' {
+    Expect ((ConvertFrom-CoworkerWebContent -Content 'text') -ceq 'text') 'string changed'
+    $threw = $false
+    try { ConvertFrom-CoworkerWebContent -Content $null -Label 'checksums.txt' | Out-Null } catch { $threw = $_.Exception.Message -match 'checksums.txt returned no text content' }
+    Expect $threw 'null content did not throw the labelled error'
+}
+
+# CPA plugin list: v8 first, v0 on 404, entry picked by id, hash lowercased, auth failures named.
+function New-FakeHttpFailure {
+    param([int] $Status)
+    $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]$Status)
+    return [Microsoft.PowerShell.Commands.HttpResponseException]::new("HTTP $Status", $response)
+}
+Check 'plugin list: a v8 404 falls back to v0, picks the entry by id and lowercases the loaded hash' {
+    $script:pluginListUris = [System.Collections.Generic.List[string]]::new()
+    function Invoke-WebRequest {
+        [CmdletBinding()]
+        param([string] $Uri, [hashtable] $Headers, [switch] $UseBasicParsing, [int] $TimeoutSec, [int] $MaximumRedirection)
+        $script:pluginListUris.Add($Uri)
+        if ($Uri -like '*/v8/*') { throw (New-FakeHttpFailure -Status 404) }
+        $json = '{"plugins_dir":"plugins","plugins":[{"id":"other","path":"x.dll"},{"id":"credit-manager","path":"C:\\p\\credit-manager.dll","artifact_sha256":"' + ('AB' * 32) + '"}]}'
+        return [pscustomobject]@{ Content = [Text.Encoding]::UTF8.GetBytes($json) }
+    }
+    try {
+        $listing = Invoke-CpaPluginListRequest -BaseUrl 'http://127.0.0.1:8317' -BearerToken 'token'
+        Expect ($script:pluginListUris.Count -eq 2 -and $script:pluginListUris[0] -like '*/v8/management/plugins' -and $script:pluginListUris[1] -like '*/v0/management/plugins') "uris: $($script:pluginListUris -join ', ')"
+        Expect ($listing.Path -ceq 'C:\p\credit-manager.dll') "path $($listing.Path)"
+        Expect ($listing.Sha256 -ceq ('ab' * 32)) 'hash not lowercased'
+        Expect ($listing.PluginsDir -ceq 'plugins') 'plugins dir missing'
+    }
+    finally { Remove-Item -Path Function:\Invoke-WebRequest -ErrorAction SilentlyContinue }
+}
+Check 'plugin list: a 401 is reported as a rejected key and never echoes the token' {
+    function Invoke-WebRequest {
+        [CmdletBinding()]
+        param([string] $Uri, [hashtable] $Headers, [switch] $UseBasicParsing, [int] $TimeoutSec, [int] $MaximumRedirection)
+        throw (New-FakeHttpFailure -Status 401)
+    }
+    try {
+        $message = ''
+        try { Invoke-CpaPluginListRequest -BaseUrl 'http://127.0.0.1:8317' -BearerToken 'secret-token-value' | Out-Null } catch { $message = $_.Exception.Message }
+        Expect ($message -match '\AHTTP 401:') "message: $message"
+        Expect ($message -notlike '*secret-token-value*') 'the token leaked into the error'
+    }
+    finally { Remove-Item -Path Function:\Invoke-WebRequest -ErrorAction SilentlyContinue }
+}
+
 Write-Host "$($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) { exit 1 }
 exit 0

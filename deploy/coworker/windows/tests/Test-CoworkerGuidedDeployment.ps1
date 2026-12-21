@@ -2688,6 +2688,21 @@ Check 'controller run as a process without a verified package emits exactly one 
 Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $script:holdRecordRoot -Recurse -Force -ErrorAction SilentlyContinue
 
+Check 'gate summary counts only PASS gates and never prints a passing line as a failure' {
+    $script:written = [System.Collections.Generic.List[object]]::new()
+    function Write-Host {
+        param([Parameter(Position = 0)] $Object, $ForegroundColor, [switch] $NoNewline)
+        $script:written.Add([pscustomobject]@{ Text = [string]$Object; Color = [string]$ForegroundColor })
+    }
+    try {
+        $gate = [pscustomobject]@{ ExitCode = 0; Output = @('  PASS  SCM failure actions are restart 10s', '  PASS  firewall rule', '  PASS  pricing', 'All gates passed.') }
+        Write-CoworkerGateSummary -Gate $gate
+        Expect (-not @($script:written | Where-Object { $_.Color -ceq 'Red' }).Count) "a passing line was printed red: $(($script:written | ForEach-Object Text) -join ' | ')"
+        Expect (@($script:written | Where-Object { $_.Text -match '\b3\b' }).Count -ge 1) "the pass count was not 3: $(($script:written | ForEach-Object Text) -join ' | ')"
+    }
+    finally { Remove-Item -Path Function:\Write-Host -ErrorAction SilentlyContinue }
+}
+
 Write-Host ''
 Write-Host "$($script:passed) passed, $($script:failed) failed" -ForegroundColor $(if ($script:failed -eq 0) { 'Green' } else { 'Red' })
 if ($script:failed -gt 0) { exit 1 }

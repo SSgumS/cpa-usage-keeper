@@ -758,6 +758,49 @@ function Test-CreditManagerEffectivePricing {
     return [pscustomobject]@{ Ok = $true; Failure = $null; Warnings = @($warnings) }
 }
 
+# Asks the running CPA which plugins it loaded. v8 first (it also reports the loaded artifact hash),
+# then v0 for older builds. Failures are sanitized: a server can reflect the bearer token into its
+# reason phrase.
+function Invoke-CpaPluginListRequest {
+    param(
+        [Parameter(Mandatory)] [string] $BaseUrl,
+        [Parameter(Mandatory)] [string] $BearerToken,
+        [string] $PluginId = 'credit-manager',
+        [int] $TimeoutSec = 10
+    )
+    $headers = @{}
+    try {
+        $headers.Authorization = 'Bearer ' + $BearerToken
+        $response = $null
+        foreach ($route in @('/v8/management/plugins', '/v0/management/plugins')) {
+            try {
+                $response = Invoke-WebRequest -Uri ($BaseUrl.TrimEnd('/') + $route) -Headers $headers -UseBasicParsing `
+                    -TimeoutSec $TimeoutSec -MaximumRedirection 0
+                break
+            }
+            catch {
+                $httpResponse = $_.Exception.Response
+                if ($httpResponse -and [int] $httpResponse.StatusCode -eq 404) { continue }
+                if ($httpResponse -and [int] $httpResponse.StatusCode -in @(401, 403)) { throw "HTTP $([int] $httpResponse.StatusCode): CPA rejected the management key." }
+                throw 'Could not read the plugin list from CPA. Check that CPA is running and the management key is right.'
+            }
+        }
+    }
+    finally {
+        $headers.Clear()
+    }
+    if ($null -eq $response) { throw 'CPA does not serve a plugin list.' }
+    $content = ConvertFrom-CoworkerWebContent -Content $response.Content -Label 'plugin list'
+    try { $document = ConvertFrom-Json -InputObject $content -ErrorAction Stop }
+    catch { throw 'CPA returned an invalid plugin list.' }
+    $entry = @($document.plugins) | Where-Object { $null -ne $_ -and [string]$_.id -ceq $PluginId } | Select-Object -First 1
+    return [pscustomobject]@{
+        PluginsDir = [string]$document.plugins_dir
+        Path       = $(if ($entry) { [string]$entry.path } else { '' })
+        Sha256     = $(if ($entry -and $entry.artifact_sha256) { ([string]$entry.artifact_sha256).ToLowerInvariant() } else { '' })
+    }
+}
+
 # POSTs the pair set to pricing/effective and returns the parsed object. All
 # failures are sanitized: a server can reflect the bearer token into its HTTP
 # reason phrase, and exception text from Invoke-WebRequest carries it verbatim.
@@ -803,7 +846,7 @@ function Invoke-CreditManagerPricingRequest {
     }
     # A response without a text content type surfaces as bytes; decode rather
     # than stringify the byte array.
-    $content = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string] $response.Content }
+    $content = ConvertFrom-CoworkerWebContent -Content $response.Content -Label 'pricing/effective'
     if (-not $content.TrimStart().StartsWith('{')) {
         throw 'pricing/effective did not return a JSON object.'
     }
@@ -885,6 +928,31 @@ function Test-FileHash {
     }
 }
 
+# Invoke-WebRequest returns .Content as byte[] for non-text content types
+# (GitHub serves release assets as application/octet-stream), so every text
+# fetch decodes through here instead of casting.
+function ConvertFrom-CoworkerWebContent {
+    param(
+        [AllowNull()] $Content,
+        [string] $Label = 'The response'
+    )
+    if ($Content -is [byte[]]) {
+        $text = [Text.Encoding]::UTF8.GetString($Content)
+        return $text.TrimStart([char]0xFEFF)
+    }
+    if ($Content -is [string]) { return $Content }
+    throw "$Label returned no text content"
+}
+
+function Read-CoworkerWebText {
+    param(
+        [Parameter(Mandatory)] [string] $Uri,
+        [Parameter(Mandatory)] [string] $Label
+    )
+    $response = Invoke-WebRequest -Uri $Uri -UseBasicParsing
+    return ConvertFrom-CoworkerWebContent -Content $response.Content -Label $Label
+}
+
 # Release zips ship next to a checksums.txt covering every asset. Parsing the
 # matching row out of it is mechanical work no operator should do by hand.
 function Get-ReleaseChecksumRow {
@@ -910,7 +978,7 @@ function Assert-KeeperZipVerified {
     )
     if (-not $ExpectedSha256) {
         Write-Step 'Fetching release checksums'
-        $checksumsText = (Invoke-WebRequest -Uri "$($script:KeeperReleaseDownloadBase)/checksums.txt" -UseBasicParsing).Content
+        $checksumsText = Read-CoworkerWebText -Uri "$($script:KeeperReleaseDownloadBase)/checksums.txt" -Label 'checksums.txt'
         $ExpectedSha256 = Get-ReleaseChecksumRow -ChecksumsText $checksumsText -AssetName $script:KeeperAssetName
     }
     Test-FileHash -Path $ZipPath -ExpectedSha256 $ExpectedSha256 -Label 'Keeper release zip'

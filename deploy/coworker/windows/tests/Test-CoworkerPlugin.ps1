@@ -113,6 +113,8 @@ function Reset-PluginMocks {
         ReholdOutcome      = $null
         HoldCalls          = 0
         Package            = [pscustomobject]@{ Tag = 'v1.0.0' }
+        CpaList            = $null
+        DerivedTargets     = @()
     }
 }
 
@@ -196,6 +198,14 @@ function Invoke-CreditManagerPricingRequest {
     $script:m.Events.Add('pricing')
     return $script:m.PricingResponse
 }
+function Invoke-CpaPluginListRequest {
+    param([string] $BaseUrl, [string] $BearerToken, [string] $PluginId = 'credit-manager', [int] $TimeoutSec = 10)
+    $script:m.Events.Add('cpa-list')
+    if ($null -eq $script:m.CpaList) { throw 'Could not read the plugin list from CPA (synthetic).' }
+    return $script:m.CpaList
+}
+function Get-CmDerivedCreditTargets { param([string] $ParserPath) return @($script:m.DerivedTargets) }
+function Get-CoworkerBundledParserPath { param($Generation) return 'synthetic-parser.exe' }
 function Invoke-WebRequest {
     [CmdletBinding()]
     param([string] $Uri, [string] $OutFile, [switch] $UseBasicParsing)
@@ -203,7 +213,8 @@ function Invoke-WebRequest {
         Copy-Item -LiteralPath $script:m.ZipSource -Destination $OutFile
         return
     }
-    return [pscustomobject]@{ Content = $script:m.ChecksumsText }
+    # Real GitHub assets arrive as bytes (application/octet-stream).
+    return [pscustomobject]@{ Content = [Text.Encoding]::UTF8.GetBytes([string]$script:m.ChecksumsText) }
 }
 $script:realAtomicReplace = (Get-Command -Name Invoke-CoworkerAtomicFileReplace -CommandType Function).ScriptBlock
 function Invoke-CoworkerAtomicFileReplace {
@@ -213,9 +224,9 @@ function Invoke-CoworkerAtomicFileReplace {
 }
 
 # Fixture: an app folder with a trusted Coworker identity, a plugin folder with a live DLL that is
-# declared by default, and an empty protected staging root. Each test gets its own temp tree.
+# found by the derivation by default, and an empty protected staging root. Each test gets its own temp tree.
 function New-PluginFixture {
-    param([string] $LiveSeed = 'live-original', [switch] $NoLiveDll, [switch] $NoDeclaration)
+    param([string] $LiveSeed = 'live-original', [switch] $NoLiveDll)
     $root = Join-Path ([IO.Path]::GetTempPath()) ('coworker-plugin-' + [guid]::NewGuid().ToString('N'))
     $script:tempRoots.Add($root)
     $app = Join-Path $root 'app'
@@ -230,7 +241,7 @@ function New-PluginFixture {
     $live = Join-Path $targetDir 'credit-manager.dll'
     if (-not $NoLiveDll) {
         [IO.File]::WriteAllBytes($live, (New-SyntheticPe -Seed $LiveSeed))
-        if (-not $NoDeclaration) { Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $live | Out-Null }
+        $script:m.DerivedTargets = @($live)
     }
 
     $keeperSha = ('e' * 64)
@@ -313,7 +324,7 @@ Check 'plugin menu entry is offered whether or not any Keeper release pair is te
     New-Item -ItemType Directory -Force -Path $appRoot | Out-Null
     $script:CoworkerAppRoot = $appRoot
     $ids = @(Get-CoworkerCreditMenuActions | ForEach-Object Id)
-    Expect ($ids -join ',' -ceq 'declare,update,create,restore,resolve,back') "sub-menu ids: $($ids -join ',')"
+    Expect ($ids -join ',' -ceq 'update,restore,resolve,back') "sub-menu ids: $($ids -join ',')"
     Expect ($script:ManagerTestedReleasePairs.Count -eq 0) 'test precondition: no tested pairs in the real controller'
     [IO.File]::WriteAllText((Join-Path $appRoot 'plugin-hold-intent.json'), '{}')
     $ids = @(Get-CoworkerCreditMenuActions | ForEach-Object Id)
@@ -348,21 +359,56 @@ Check 'update: verified tag swaps the DLL, keeps the previous copy in the ledger
     Expect ($script:m.Answers.Count -eq 0) 'scripted answers left unused'
 }
 
-Check 'first creation writes the DLL at the named path and declares it only after a passing check' {
+Check 'a missing DLL is created at a path typed for this run only, and nothing is saved' {
     $f = New-PluginFixture -NoLiveDll
     $target = Join-Path $f.Target 'credit-manager.dll'
     $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
     $script:m.Identity.ServiceFound = $false
-    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'CREATE', 'STOPPED', 'STARTED')
+    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
 
-    $code = Invoke-PluginAction -Id 'create' -Fixture $f
+    $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 0) "exit code $code"
     Expect ((Get-Sha256 -Path $target) -ceq $newSha) 'created DLL does not match the verified tag build'
-    $declared = Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)
-    Expect ([string]$declared -ceq (Get-CmSanitizedActivePath -Path $target)) 'declaration not recorded after the passing check'
     $record = Read-CmSwapRecord -Path (Join-Path $f.Target 'credit-manager.swap-record.txt')
     Expect ($record.Fields['backup_path'] -ceq '(none)' -and $record.Fields['original_sha256'] -ceq 'none') 'first creation recorded a backup'
     Expect (-not (Test-Event 'hold')) 'an absent Coworker was held'
+    $saved = @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force -Recurse -File | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*$target*" })
+    Expect ($saved.Count -eq 0) 'the typed path was saved in the app root'
+    Expect (@($script:m.Events | Where-Object { $_ -ceq 'secret' }).Count -eq 1) 'the management key was asked more than once'
+}
+
+Check 'the DLL path CPA reports wins, is hash-verified and needs no path prompt' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    $script:m.DerivedTargets = @()
+    $script:m.CpaList = [pscustomobject]@{ PluginsDir = (Join-Path $f.Root 'plugins'); Path = $f.Live; Sha256 = (Get-Sha256 -Path $f.Live) }
+    $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
+    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
+
+    $code = Invoke-PluginAction -Id 'update' -Fixture $f
+    Expect ($code -eq 0) "exit code $code"
+    Expect ((Test-Event 'cpa-list') -and -not (Test-Prompted 'Full path')) 'CPA was not asked, or the operator was still asked for a path'
+    Expect ((Get-Sha256 -Path $f.Live) -ceq $newSha) 'the CPA-reported DLL was not updated'
+}
+
+Check 'a relative path reported by CPA that does not exist falls back to the derived location' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    $script:m.CpaList = [pscustomobject]@{ PluginsDir = 'plugins'; Path = 'plugins\windows\amd64\missing-credit-manager.dll'; Sha256 = '' }
+    $resolved = Resolve-CoworkerCreditTarget -ManagementKey (ConvertTo-SecureString -String 'k' -AsPlainText -Force) -Generation $f.Generation
+    Expect ($resolved.ActivePath -ceq (Get-CmSanitizedActivePath -Path $f.Live)) "resolved $($resolved.ActivePath)"
+    Expect ($resolved.Source -ceq 'config') "source $($resolved.Source)"
+}
+
+Check 'several derived locations are offered by number and only the choice is used' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    $otherDir = Join-Path $f.Root 'other'
+    New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
+    $other = Join-Path $otherDir 'credit-manager.dll'
+    [IO.File]::WriteAllBytes($other, (New-SyntheticPe -Seed 'other-build'))
+    $script:m.DerivedTargets = @($f.Live, $other)
+    Set-PluginAnswers @('2')
+    $resolved = Resolve-CoworkerCreditTarget -ManagementKey $null -Generation $f.Generation
+    Expect ($resolved.ActivePath -ceq (Get-CmSanitizedActivePath -Path $other)) "resolved $($resolved.ActivePath)"
+    Expect ($resolved.Source -ceq 'operator') "source $($resolved.Source)"
 }
 
 Check 'ledger restore copies back a backup whose bytes match its recorded hash' {
@@ -413,18 +459,19 @@ Check 'resolve: an attempt whose DLL is still the original is discarded and writ
     Expect ((Get-Sha256 -Path $f.Live) -ceq $originalSha) 'live DLL changed during resolution'
 }
 
-Check 'declaration: recording a path writes only the declaration and never touches the DLL' {
+Check 'a legacy declaration file is ignored and removed after a successful change' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    $other = Join-Path $f.Target 'verified-copy.dll'
-    [IO.File]::WriteAllBytes($other, (New-SyntheticPe -Seed 'verified-copy'))
-    $liveBefore = Get-Sha256 -Path $f.Live
-    Set-PluginAnswers @($other, 'RECORD')
+    $other = Join-Path $f.Root 'elsewhere.dll'
+    [IO.File]::WriteAllBytes($other, (New-SyntheticPe -Seed 'elsewhere'))
+    $legacy = Join-Path $script:CoworkerAppRoot 'credit-manager-active-path.txt'
+    [IO.File]::WriteAllText($legacy, "active_path=$other`nobserved_sha256=$(Get-Sha256 -Path $other)`n")
+    $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
+    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
 
-    $code = Invoke-PluginAction -Id 'declare' -Fixture $f
+    $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 0) "exit code $code"
-    Expect ([string](Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)) -ceq (Get-CmSanitizedActivePath -Path $other)) 'declaration not written'
-    Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'live DLL changed by a declaration'
-    Expect ($script:m.Events.Count -eq 0) 'a declaration touched Coworker or CPA boundaries'
+    Expect ((Get-Sha256 -Path $f.Live) -ceq $newSha) 'the resolved DLL was not updated'
+    Expect (-not (Test-Path -LiteralPath $legacy)) 'the legacy declaration survived a successful change'
 }
 
 # --- Refusals and consent before any downtime -------------------------------
@@ -474,13 +521,16 @@ Check 'an interrupted Keeper journal blocks the operation before any prompt' {
     Expect ($script:m.Prompts.Count -eq 0) 'prompted while a journal was pending'
 }
 
-Check 'update without a declared DLL is refused before any prompt' {
-    $f = New-PluginFixture -NoLiveDll -NoDeclaration
-    Set-PluginAnswers @()
+Check 'an empty path answer re-asks and a canceled prompt changes nothing' {
+    $f = New-PluginFixture -NoLiveDll
+    Set-PluginAnswers @('', 'c')
 
     $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:m.Prompts.Count -eq 0) 'prompted without a declared DLL'
+    Expect ($code -eq 0) "exit code $code"
+    $asked = @($script:m.Prompts | Where-Object { $_ -clike '*Full path*' })
+    Expect ($asked.Count -eq 2) "path prompted $($asked.Count) times"
+    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked before a target existed'
+    Expect (-not (Test-Path -LiteralPath $f.Live)) 'a DLL appeared'
 }
 
 Check 'an untrusted Coworker service is refused before approval and is never held' {
@@ -569,22 +619,21 @@ Check 'a restore name the ledger does not record is refused before any downtime 
     Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'live DLL changed for an unlisted backup'
 }
 
-Check 'create refuses an existing target, a wrong file name and a DLL that is already declared' {
-    $declared = New-PluginFixture -LiveSeed 'live-original'
+Check 'a target CPA would not load is refused before the tag is asked' {
+    $versioned = New-PluginFixture -LiveSeed 'live-original'
+    [IO.File]::WriteAllBytes((Join-Path $versioned.Target 'credit-manager-v1.0.0.dll'), (New-SyntheticPe -Seed 'versioned'))
     Set-PluginAnswers @()
-    Expect ((Invoke-PluginAction -Id 'create' -Fixture $declared) -eq 1) 'create ran with a declared DLL'
-    Expect ($script:m.Prompts.Count -eq 0) 'prompted for create with a declared DLL'
+    Expect ((Invoke-PluginAction -Id 'update' -Fixture $versioned) -eq 1) 'update ran with a versioned sibling CPA prefers'
+    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked for a refused target'
 
-    $existing = New-PluginFixture -NoLiveDll -NoDeclaration
-    $occupied = Join-Path $existing.Target 'credit-manager.dll'
-    [IO.File]::WriteAllBytes($occupied, (New-SyntheticPe -Seed 'occupied'))
-    Set-PluginAnswers @($occupied)
-    Expect ((Invoke-PluginAction -Id 'create' -Fixture $existing) -eq 1) 'create overwrote an existing file'
-    Expect (-not (Test-Prompted 'STOPPED')) 'reached the stop step for an existing target'
-
-    $wrongName = New-PluginFixture -NoLiveDll -NoDeclaration
+    $wrongName = New-PluginFixture -NoLiveDll
     Set-PluginAnswers @((Join-Path $wrongName.Target 'other.dll'))
-    Expect ((Invoke-PluginAction -Id 'create' -Fixture $wrongName) -eq 1) 'create accepted a non credit-manager.dll name'
+    Expect ((Invoke-PluginAction -Id 'update' -Fixture $wrongName) -eq 1) 'a non credit-manager.dll name was accepted'
+
+    $missingDir = New-PluginFixture -NoLiveDll
+    Set-PluginAnswers @((Join-Path $missingDir.Root 'no-such-folder\credit-manager.dll'))
+    Expect ((Invoke-PluginAction -Id 'update' -Fixture $missingDir) -eq 1) 'a missing folder was accepted'
+    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked for a missing folder'
 }
 
 Check 'an interrupted attempt that matches neither the candidate nor the original is kept untouched' {
@@ -666,7 +715,7 @@ Check 'a Coworker the operator stopped is neither held nor started' {
 
 Check 'the plugin menu exits cleanly on back and refuses invalid choices without any operation' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    Set-PluginAnswers @('5')
+    Set-PluginAnswers @('3')
     $code = Invoke-CoworkerCreditMaintenanceMenu -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
     Expect ($code -eq 0) "back exit code $code"
 
@@ -969,15 +1018,14 @@ Check 'a live DLL that drifted after the interruption refuses recovery before an
     Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'drift started Coworker or closed the record'
 }
 
-Check 'a declaration edited after the interruption refuses recovery before any start' {
+Check 'an open attempt file refuses update and restore before the tag is asked' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    [IO.File]::AppendAllText((Get-CmDeclarationPath), "`n")
+    $attempt = Get-CmAttemptRecordPath -RecordPath (Join-Path $f.Target 'credit-manager.swap-record.txt')
+    [IO.File]::WriteAllText($attempt, 'attempt')
     Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'an edited declaration was bound to a start'
+    Expect ((Invoke-PluginAction -Id 'update' -Fixture $f) -eq 1) 'update ran over an open attempt'
+    Expect ((Invoke-PluginAction -Id 'restore' -Fixture $f) -eq 1) 'restore ran over an open attempt'
+    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked'
 }
 
 Check 'an untrusted Coworker at recovery is refused before consent and is never started' {
@@ -1049,41 +1097,50 @@ Check 'a resuming record with a stopped Coworker at its prior mode starts it wit
     Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the stopped prior-mode Coworker was not started'
 }
 
-Check 'a creation interrupted before its declaration is recovered: the declaration waits for pricing and typed DECLARE' {
+Check 'a creation interrupted before the passing check is recovered without any declaration step' {
     $f = New-PluginFixture -NoLiveDll
     $target = Join-Path $f.Target 'credit-manager.dll'
     $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
-    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'CREATE', 'STOPPED', 'c')
-    $code = Invoke-PluginAction -Id 'create' -Fixture $f
+    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'UPDATE', 'STOPPED', 'c')
+    $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 3) "interrupted create exit code $code"
-    Expect ($null -eq (Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath))) 'a declaration was written before the passing check'
 
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED', 'DECLARE')
+    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
     $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
     Expect ($code -eq 0) "recovery exit code $code"
-    $declared = Read-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath)
-    Expect ([string]$declared -ceq (Get-CmSanitizedActivePath -Path $target)) 'the declaration was not written after DECLARE'
+    Expect (-not (Test-Prompted 'DECLARE') -and -not (Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot 'credit-manager-active-path.txt'))) 'recovery asked for or wrote a declaration'
     Expect ((Get-Sha256 -Path $target) -ceq $newSha) 'the created DLL changed during recovery'
     Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the creation recovery did not resume Coworker'
 }
 
-Check 'a creation whose declaration names another path after the interruption is refused before any start' {
+Check 'a schema-2 hold record from an earlier beta is still recoverable and is rewritten as schema 3' {
     $f = New-PluginFixture -NoLiveDll
     $target = Join-Path $f.Target 'credit-manager.dll'
     [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'CREATE', 'STOPPED', 'c')
-    [void](Invoke-PluginAction -Id 'create' -Fixture $f)
+    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'UPDATE', 'STOPPED', 'c')
+    [void](Invoke-PluginAction -Id 'update' -Fixture $f)
 
-    $otherDir = Join-Path $f.Root 'other'
-    New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
-    $other = Join-Path $otherDir 'credit-manager.dll'
-    [IO.File]::WriteAllBytes($other, (New-SyntheticPe -Seed 'other-build'))
-    Set-CmDeclaredActivePath -DeclarationPath (Get-CmDeclarationPath) -ActivePath $other | Out-Null
-    Set-PluginAnswers @()
+    $intentPath = Get-CoworkerPluginHoldIntentPath
+    $record = Get-Content -LiteralPath $intentPath -Raw | ConvertFrom-Json
+    $legacy = [ordered]@{}
+    foreach ($property in $record.PSObject.Properties) { $legacy[$property.Name] = $property.Value }
+    $legacy['Schema'] = 2
+    $legacy['Binding'] = 'none'
+    $legacy['DeclarationHash'] = 'none'
+    $legacyText = ConvertTo-Json -InputObject $legacy -Depth 4
+    [IO.File]::WriteAllText($intentPath, $legacyText, [Text.UTF8Encoding]::new($false))
+    Expect ((ConvertFrom-CoworkerPluginHoldIntent -Text $legacyText).Operation -ceq 'create') 'a valid schema-2 record was refused'
+    $rewritten = Get-Content -LiteralPath $intentPath -Raw
+    [void](Set-CoworkerPluginHoldPhase -ExpectedText $legacyText -Phase 'resuming')
+    $saved = Get-Content -LiteralPath $intentPath -Raw | ConvertFrom-Json
+    Expect ($saved.Schema -eq 3 -and $null -eq $saved.Binding -and $null -eq $saved.DeclarationHash) 'the next phase write did not save schema 3 without the legacy fields'
+    [IO.File]::WriteAllText($intentPath, $legacyText, [Text.UTF8Encoding]::new($false))
 
+    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
     $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'a creation bound to another path was started'
+    Expect ($code -eq 0) "recovery exit code $code"
+    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the legacy record did not resume Coworker'
+    Expect (-not (Test-IntentPresent)) 'the legacy record was not closed'
 }
 
 # A resuming record whose Coworker already runs with its prior start type, as a failed resume that could
@@ -1300,6 +1357,26 @@ Check 'regression: a running shape changed by hand during the STARTED prompt is 
 foreach ($root in $script:tempRoots) {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
+Check 'a Persian digit or an overflowing number in the plugin menu is refused and re-asked, never a crash' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    Set-PluginAnswers @('99999999999', [string][char]0x06F1, '3')
+    $code = Invoke-CoworkerCreditMaintenanceMenu -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
+    Expect ($code -eq 0) "exit code $code"
+    Expect ($script:m.Answers.Count -eq 0 -and $script:m.LockEnters -eq 0) 'the invalid numbers were not re-asked cleanly'
+}
+
+Check 'maintenance source prompts re-ask an empty answer and accept a quoted path' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    function Get-CoworkerSourceRelease { param($ZipPath, $ChecksumPath, $Tag, $StagingRoot) $script:m.Events.Add("source:$ZipPath|$ChecksumPath"); return 'ok' }
+    try {
+        Set-PluginAnswers @('', '"C:\drop\keeper.zip"', '', 'C:\drop\checksums.txt')
+        $null = Read-CoworkerSourceRelease -Tag 'v1.0.0' -StagingRoot $f.Staging
+        Expect (Test-Event 'source:C:\drop\keeper.zip|C:\drop\checksums.txt') "events: $($script:m.Events -join ', ')"
+        Expect ($script:m.Answers.Count -eq 0) 'answers left unused'
+    }
+    finally { Remove-Item -Path Function:\Get-CoworkerSourceRelease -ErrorAction SilentlyContinue }
+}
+
 Write-Host ''
 Write-Host "$script:passed passed, $script:failed failed"
 if ($script:failed -gt 0) { exit 1 }
