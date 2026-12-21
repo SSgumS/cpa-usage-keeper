@@ -2,7 +2,9 @@
 # Dot-sourced by every script in this folder; never run standalone.
 
 $script:CpaInstallRoot = 'C:\Program Files\CLIProxyAPI'
-$script:CoworkerAppRoot = "$($script:CpaInstallRoot)\cpa-usage-keeper-coworker"
+$script:CoworkerAppRootLeaf = 'cpa-usage-keeper-coworker'
+$script:CoworkerDefaultAppRoot = "$($script:CpaInstallRoot)\$($script:CoworkerAppRootLeaf)"
+$script:CoworkerAppRoot = $script:CoworkerDefaultAppRoot
 $script:CoworkerDefaultIncumbentAppRoot = "$($script:CpaInstallRoot)\cpa-usage-keeper"
 $script:IncumbentAppRoot = $script:CoworkerDefaultIncumbentAppRoot
 $script:CoworkerDefaultConfigRoot = ''
@@ -617,7 +619,7 @@ function Exit-CoworkerOperationLock {
 # Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
 # WinSWSha256 lines below (release-policy.yml, release-binaries.yml): keep each as
 # a single `$script:Name = 'value'` line.
-$script:KeeperVersion = 'v2.2.3-coworker-beta02'
+$script:KeeperVersion = 'v2.2.3-coworker-beta03'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
 # Credit Manager is an independently released CPA plugin: Keeper pins no plugin
@@ -3349,6 +3351,115 @@ $script:CoworkerDeploymentLocationNames = @('AppRoot', 'IncumbentAppRoot', 'Incu
 $script:CoworkerRecordDeleteRule = 'Delete deployment-locations.json only if no Coworker Keeper is installed; otherwise fix the cause above.'
 $script:CoworkerConfigRootLeaf = '.cpa-usage-keeper-coworker'
 
+# The coworker app folder holds the service executable, so it must be a folder only administrators
+# can replace. A folder inside a user profile (Downloads, Desktop, Documents) is writable by that user,
+# who could swap the executable the service runs as SYSTEM, so every profile folder is refused.
+# Off Windows there is no ProfileList and the profile rule is skipped.
+function Assert-CoworkerAppRootValue {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Path, [string] $Label = 'Coworker app folder')
+    $canonical = Assert-CoworkerLocationPath -Path $Path -Label $Label
+    if (($canonical.TrimEnd('\', '/') -split '[\\/]')[-1] -cne $script:CoworkerAppRootLeaf) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.appRootName' -Arguments @($script:CoworkerAppRootLeaf) `
+                -Message "The coworker app folder must be named $($script:CoworkerAppRootLeaf).")
+    }
+    if ((Test-Path -LiteralPath $canonical) -and -not (Test-Path -LiteralPath $canonical -PathType Container)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.appNotFolder' -Message 'The coworker app folder path exists and is not a folder.')
+    }
+    Assert-CoworkerNoReparsePointOnPath -Path $canonical
+    if (Test-CoworkerOnWindows) {
+        $publicFolder = [Environment]::GetEnvironmentVariable('PUBLIC')
+        foreach ($profilePath in (@(Get-CoworkerProfileListPaths) + @($publicFolder))) {
+            if ([string]$profilePath -and (Test-CoworkerPathWithin -Child $canonical -Parent ([string]$profilePath))) {
+                throw (New-CoworkerReasonException -Key 'loc.reason.appRootInProfile' `
+                        -Message 'The coworker app folder must not be inside a Windows user profile (Downloads, Desktop, Documents); a user could replace the service program there.')
+            }
+        }
+        $aclFacts = @(Get-CoworkerAppRootAclFacts -Path $canonical)
+        $aclVerdict = if ($aclFacts.Count -eq 0) { [pscustomobject]@{ Ok = $false; Path = $canonical; Sid = 'unknown' } } else { Test-CoworkerAppRootAclFacts -Facts $aclFacts }
+        if (-not $aclVerdict.Ok) {
+            $principal = switch ($aclVerdict.Sid) { 'S-1-5-32-545' { 'Users' } 'S-1-5-11' { 'Authenticated Users' } 'S-1-1-0' { 'Everyone' } default { $aclVerdict.Sid } }
+            throw (New-CoworkerReasonException -Key 'loc.reason.appRootAcl' -Arguments @($aclVerdict.Path, $principal) `
+                    -Message "The folder $($aclVerdict.Path) lets $principal write, delete or change permissions, so a standard user could replace the service program. Choose a folder only administrators can change, such as one inside Program Files.")
+        }
+    }
+    return $canonical
+}
+
+# ACL facts for the folders that decide who can replace the service program. The chain starts at the app
+# folder (or, when it does not exist yet, its nearest existing ancestor, which the new folder inherits from)
+# and runs to the volume root. Windows only; off Windows there are no facts.
+function Get-CoworkerAppRootAclFacts {
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-CoworkerOnWindows)) { return @() }
+    $current = $Path
+    $facts = [System.Collections.Generic.List[object]]::new()
+    while ($current) {
+        if (Test-Path -LiteralPath $current -PathType Container) {
+            $aces = @((Get-Acl -LiteralPath $current).Access | ForEach-Object {
+                    $sid = try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { [string]$_.IdentityReference }
+                    [pscustomobject]@{
+                        Sid = [string]$sid; Type = [string]$_.AccessControlType; Rights = [int64][int]$_.FileSystemRights
+                        Inheritance = [int]$_.InheritanceFlags; Propagation = [int]$_.PropagationFlags
+                    }
+                })
+            $ownerSid = try { (Get-Acl -LiteralPath $current).GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { '' }
+            $role = if ($facts.Count -gt 0) { 'Ancestor' } elseif ($current -ceq $Path) { 'Target' } else { 'Parent' }
+            $facts.Add([pscustomobject]@{ Path = $current; Role = $role; Owner = [string]$ownerSid; Aces = $aces })
+        }
+        $next = [IO.Path]::GetDirectoryName($current)
+        if ($next -ceq $current) { break }
+        $current = $next
+    }
+    return $facts.ToArray()
+}
+
+# Pure decision over the facts. Only Allow rules for principals other than SYSTEM, Administrators,
+# TrustedInstaller and CREATOR OWNER count. The target folder may carry no write, delete or permission
+# rights for anyone else. The parent that the new folder inherits from may not hand those rights down
+# (an inheritable Modify on a drive-root subfolder is the usual case) and may not let others delete or
+# re-permission it. Every higher ancestor may not let others delete or re-permission it, because that
+# would let them swap the folder chain.
+function Test-CoworkerAppRootAclFacts {
+    param([AllowEmptyCollection()] [object[]] $Facts = @())
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', 'S-1-3-0')
+    $destructive = [int64](0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000)
+    $writing = [int64](0x2 -bor 0x4 -bor 0x40000000 -bor 0x10000000)
+    foreach ($fact in @($Facts)) {
+        # An owner can always re-permission the folder, whatever its DACL says.
+        if ([string]$fact.Owner -notin ($trusted | Where-Object { $_ -cne 'S-1-3-0' })) {
+            return [pscustomobject]@{ Ok = $false; Path = [string]$fact.Path; Sid = [string]$fact.Owner }
+        }
+        foreach ($ace in @($fact.Aces)) {
+            if ($ace.Type -cne 'Allow' -or $ace.Sid -in $trusted) { continue }
+            $rights = [int64]$ace.Rights
+            $appliesToSelf = (([int]$ace.Propagation -band 2) -eq 0)
+            $flowsToChildren = (([int]$ace.Inheritance -band 3) -ne 0)
+            $violation = switch ($fact.Role) {
+                'Target' { ($appliesToSelf -or $flowsToChildren) -and ($rights -band ($destructive -bor $writing)) }
+                'Parent' { ($appliesToSelf -and ($rights -band $destructive)) -or ($flowsToChildren -and ($rights -band ($destructive -bor $writing))) }
+                default { $appliesToSelf -and ($rights -band $destructive) }
+            }
+            if ($violation) {
+                return [pscustomobject]@{ Ok = $false; Path = [string]$fact.Path; Sid = [string]$ace.Sid }
+            }
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Path = ''; Sid = '' }
+}
+
+# Default app folder for a given Main Keeper folder: a sibling folder named like the app leaf, so a CPA
+# installed in a custom place keeps its coworker beside it. Falls back to the machine default when the
+# sibling is not an allowed app folder (for example the CPA folder is inside a user profile).
+function Get-CoworkerDefaultAppRootFor {
+    param([AllowEmptyString()] [string] $IncumbentAppRoot)
+    if ([string]::IsNullOrWhiteSpace($IncumbentAppRoot)) { return $script:CoworkerDefaultAppRoot }
+    $parent = Get-CoworkerParentPath $IncumbentAppRoot
+    if (-not $parent) { return $script:CoworkerDefaultAppRoot }
+    $candidate = "$($parent.TrimEnd('\'))\$($script:CoworkerAppRootLeaf)"
+    try { return (Assert-CoworkerAppRootValue -Path $candidate) }
+    catch { return $script:CoworkerDefaultAppRoot }
+}
+
 function Assert-CoworkerCanonicalRecordedPath {
     param([AllowEmptyString()] [string] $Value, [string] $Name, [string] $Source)
     $canonical = Assert-CoworkerLocationPath -Path $Value -Label "Deployment locations $Name in $Source"
@@ -3375,11 +3486,21 @@ function Assert-CoworkerDeploymentLocationValues {
     if ($Locations.IncumbentWorkDir -cne '') {
         Assert-CoworkerCanonicalRecordedPath -Value $Locations.IncumbentWorkDir -Name 'IncumbentWorkDir' -Source $Source
     }
-    if (-not [string]::Equals($Locations.AppRoot, $script:CoworkerAppRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Deployment locations $Source names AppRoot '$($Locations.AppRoot)', not the coworker app folder. Refusing to use it."
+    try { Assert-CoworkerAppRootValue -Path $Locations.AppRoot -Label "Deployment locations AppRoot in $Source" | Out-Null }
+    catch {
+        throw "Deployment locations $Source names AppRoot '$($Locations.AppRoot)', which is not an allowed coworker app folder: $($_.Exception.Message) Refusing to use it. Fix: restore administrator-only write permissions on that folder and its parents, or choose a folder under Program Files, then re-run the guided install. $($script:CoworkerRecordDeleteRule)"
     }
     if ([IO.Path]::GetFileName($Locations.ConfigRoot) -cne $script:CoworkerConfigRootLeaf) {
         throw "Deployment locations $Source has ConfigRoot '$($Locations.ConfigRoot)'; its leaf must be $($script:CoworkerConfigRootLeaf)."
+    }
+    if (-not (Test-CoworkerPathsDisjoint -A $Locations.AppRoot -B $script:CoworkerProtectedStateRoot)) {
+        throw "Deployment locations $Source has AppRoot '$($Locations.AppRoot)' overlapping the protected state folder. The coworker's own roots must stay apart."
+    }
+    $mainDatabaseFolder = if ($Locations.MainSqlitePath) { [IO.Path]::GetDirectoryName($Locations.MainSqlitePath) } else { '' }
+    foreach ($foreign in @($Locations.IncumbentWorkDir, $mainDatabaseFolder)) {
+        if ($foreign -and -not (Test-CoworkerPathsDisjoint -A $Locations.AppRoot -B $foreign)) {
+            throw "Deployment locations $Source has AppRoot '$($Locations.AppRoot)' overlapping '$foreign'. The coworker's own roots must stay apart."
+        }
     }
     foreach ($root in @($Locations.ConfigRoot, $Locations.IncumbentAppRoot)) {
         foreach ($ownRoot in @($Locations.AppRoot, $script:CoworkerProtectedStateRoot)) {
@@ -3464,6 +3585,7 @@ function Import-CoworkerDeploymentLocations {
     param([string] $Path = $script:CoworkerDeploymentLocationsPath)
     $record = Read-CoworkerDeploymentLocations -Path $Path
     if ($null -eq $record) {
+        $script:CoworkerAppRoot = $script:CoworkerDefaultAppRoot
         $script:IncumbentAppRoot = $script:CoworkerDefaultIncumbentAppRoot
         $script:CoworkerConfigRoot = $script:CoworkerDefaultConfigRoot
         $script:IncumbentWorkDir = ''
@@ -3471,6 +3593,7 @@ function Import-CoworkerDeploymentLocations {
         $script:CoworkerLocationsFromRecord = $false
         return
     }
+    $script:CoworkerAppRoot = $record.AppRoot
     $script:IncumbentAppRoot = $record.IncumbentAppRoot
     $script:CoworkerConfigRoot = $record.ConfigRoot
     $script:IncumbentWorkDir = $record.IncumbentWorkDir
