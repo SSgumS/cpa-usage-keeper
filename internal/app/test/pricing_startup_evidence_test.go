@@ -265,6 +265,12 @@ func TestPricingFailedOverviewMigrationKeepsShellAndResumesOnRestart(t *testing.
 	}
 }
 
+// pricingSeedEventTime 返回种子请求的时间；相对当前日期取值，使其始终落在自定义区间 90 天上限之内。
+func pricingSeedEventTime() time.Time {
+	day := time.Now().In(time.Local).AddDate(0, 0, -10)
+	return time.Date(day.Year(), day.Month(), day.Day(), 10, 15, 0, 0, time.Local)
+}
+
 // seedPublishedPricingRuntime 从一条已汇总请求恢复费用改版前已发布物理列，供普通及故障启动共用。
 func seedPublishedPricingRuntime(t *testing.T, cfg config.Config) *gorm.DB {
 	t.Helper()
@@ -276,7 +282,7 @@ func seedPublishedPricingRuntime(t *testing.T, cfg config.Config) *gorm.DB {
 		t.Fatal(err)
 	}
 	zero, available := 0.0, true
-	event := entities.UsageEvent{EventKey: "old-usage", APIGroupKey: "old-key", Model: "old-model", Timestamp: time.Date(2026, 9, 23, 10, 15, 0, 0, time.Local), InputTokens: 100, TotalTokens: 100, CostUSD: &zero, CostAvailable: &available}
+	event := entities.UsageEvent{EventKey: "old-usage", APIGroupKey: "old-key", Model: "old-model", Timestamp: pricingSeedEventTime(), InputTokens: 100, TotalTokens: 100, CostUSD: &zero, CostAvailable: &available}
 	if _, _, err := repository.InsertUsageEvents(seed, []entities.UsageEvent{event}); err != nil {
 		t.Fatal(err)
 	}
