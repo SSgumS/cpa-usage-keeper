@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"cpa-usage-keeper/internal/helper"
 	"github.com/mattn/go-sqlite3"
 )
 
@@ -62,6 +63,81 @@ func (w *Writer) WriteDatabase(ctx context.Context, db *sql.DB, backupAt time.Ti
 		return "", fmt.Errorf("finalize backup file: %w", err)
 	}
 	return fullPath, nil
+}
+
+// CopyDatabaseFile 把源数据库复制为 destPath 处的单个文件，并在重命名前通过 integrity_check。
+// 源以只读 URI 打开且不经过 internal/repository 或 internal/app，因为它们会执行迁移并改写数据库。
+// 复制结果先写入 destPath.partial（权限 0600），任何失败或取消都会删除 .partial 与 .partial-journal。
+func CopyDatabaseFile(ctx context.Context, sourcePath, destPath string) error {
+	absoluteSource, err := filepath.Abs(sourcePath)
+	if err != nil {
+		return fmt.Errorf("resolve source database path: %w", err)
+	}
+	absoluteDest, err := filepath.Abs(destPath)
+	if err != nil {
+		return fmt.Errorf("resolve backup destination path: %w", err)
+	}
+	if _, err := os.Lstat(absoluteDest); err == nil {
+		return fmt.Errorf("backup destination already exists: %s", absoluteDest)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check backup destination: %w", err)
+	}
+
+	partialPath := absoluteDest + ".partial"
+	partialFile, err := os.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create backup partial file: %w", err)
+	}
+	if err := partialFile.Close(); err != nil {
+		return errors.Join(fmt.Errorf("close backup partial file: %w", err), removePartialFiles(partialPath))
+	}
+
+	if err := copyVerifiedDatabase(ctx, absoluteSource, partialPath); err != nil {
+		return errors.Join(err, removePartialFiles(partialPath))
+	}
+	if err := os.Rename(partialPath, absoluteDest); err != nil {
+		return errors.Join(fmt.Errorf("finalize backup file: %w", err), removePartialFiles(partialPath))
+	}
+	return nil
+}
+
+func copyVerifiedDatabase(ctx context.Context, absoluteSource, partialPath string) error {
+	sourceDB, err := sql.Open("sqlite3", helper.BuildSQLiteFileURI(absoluteSource)+"?mode=ro&_query_only=on&_busy_timeout=5000")
+	if err != nil {
+		return fmt.Errorf("open source database: %w", err)
+	}
+	defer sourceDB.Close()
+	if err := copySQLiteDatabase(ctx, sourceDB, partialPath); err != nil {
+		return err
+	}
+	return checkBackupIntegrity(ctx, partialPath)
+}
+
+// immutable=1 阻止 SQLite 在副本旁创建 -wal 与 -shm，检查后目录中只保留副本本身。
+func checkBackupIntegrity(ctx context.Context, path string) error {
+	checkDB, err := sql.Open("sqlite3", helper.BuildSQLiteFileURI(path)+"?mode=ro&immutable=1")
+	if err != nil {
+		return fmt.Errorf("open backup for integrity check: %w", err)
+	}
+	defer checkDB.Close()
+	var result string
+	if err := checkDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&result); err != nil {
+		return fmt.Errorf("run backup integrity check: %w", err)
+	}
+	if result != "ok" {
+		return fmt.Errorf("backup integrity check failed: %s", result)
+	}
+	return nil
+}
+
+func removePartialFiles(partialPath string) error {
+	var removeErr error
+	for _, path := range []string{partialPath, partialPath + "-journal"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErr = errors.Join(removeErr, fmt.Errorf("remove backup partial file %s: %w", path, err))
+		}
+	}
+	return removeErr
 }
 
 // copySQLiteDatabase 在源连接上固定读快照，避免并发 inbox 写入使分步备份反复从头复制。

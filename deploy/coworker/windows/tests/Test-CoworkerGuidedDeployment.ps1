@@ -16,6 +16,8 @@ param()
 $ErrorActionPreference = 'Stop'
 $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
+# Kept before the backup mock below replaces the function, so the real command can still be exercised.
+$script:realKeeperBackupCommand = (Get-Command -Name Invoke-CoworkerKeeperBackupCommand -CommandType Function).ScriptBlock
 
 # The plugin hold record sits under the app root on the system drive. Point it at a temp folder so the
 # menu gate never reads that drive; this suite never creates a hold record.
@@ -412,7 +414,7 @@ Check 'menu extension hook: registered action appears when available and dispatc
     $script:CoworkerMenuExtensions.Clear()
 }
 
-Check 'Main database: SQLite header, own database, and backup copy checks' {
+Check 'Main database: SQLite header and own database checks' {
     $root = Join-Path $tempRoot 'db-checks'
     New-Item -ItemType Directory -Path $root | Out-Null
     $layout = New-TestLayout -Root $root
@@ -424,12 +426,6 @@ Check 'Main database: SQLite header, own database, and backup copy checks' {
     [IO.File]::WriteAllText($plain, 'hello')
     Expect ((Assert-CoworkerMainDatabaseChoice -Path $plain -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $plain)) 'non-SQLite source refused'
     Expect ((Get-CoworkerMainDatabaseRisks -Path $plain -IncumbentWorkDir $root).Key -contains 'loc.warn.mainNotSqlite') 'non-SQLite source not reported'
-    Expect-Throw { Assert-CoworkerBackupCopy -BackupPath $good -SourcePath $good -Label 'backup' } 'separate copy'
-    $empty = Join-Path $root 'empty.db'
-    [IO.File]::WriteAllBytes($empty, [byte[]]::new(0))
-    Expect-Throw { Assert-CoworkerBackupCopy -BackupPath $empty -SourcePath $good -Label 'backup' } 'SQLite header|empty'
-    $copy = New-SqliteFixture -Path (Join-Path $root 'copy/app-copy.db')
-    Expect ((Assert-CoworkerBackupCopy -BackupPath $copy -SourcePath $good -Label 'backup') -ceq (ConvertTo-CoworkerManagerPath -Path $copy)) 'valid copy refused'
     $pathError = if ($IsWindows) { 'fully qualified path with a drive letter or UNC prefix' } else { 'absolute path' }
     Expect-Throw { Assert-CoworkerAbsoluteWindowsPath -Path 'relative.db' -Label 'path' } $pathError
 }
@@ -566,6 +562,7 @@ function Reset-Mocks {
         LockEnters = 0; LockDepth = 0; Answers = [System.Collections.Generic.Queue[object]]::new()
         Prompts = [System.Collections.Generic.List[string]]::new(); ReadyOk = $true; ReadyCalls = 0
         Acl = 'acl-initial'; Identity = $null; Generation = $null; AclFacts = $null
+        BackupCalls = [System.Collections.Generic.List[object]]::new(); BackupFailure = $null; BackupWritesSidecars = $false; BackupWritesEmpty = $false
     }
     $global:CoworkerStubInstallCalls = [System.Collections.Generic.List[object]]::new()
     $global:CoworkerStubInstalled = $false
@@ -609,6 +606,23 @@ function New-ExposureHits {
     return @(1..$Count | ForEach-Object { [pscustomobject]@{ Name = "{foreign-$_}"; DisplayName = "Foreign rule $_"; Reason = "profile 'Public' is wider than Private" } })
 }
 function Get-CoworkerAvailableFreeBytes { param([string] $Path) return [long]$script:mock.FreeBytes }
+# The keeper's copy is synthetic: it records the call, optionally leaves WAL sidecars beside the Main database,
+# and either writes the copy or fails with a partial file that the controller must remove.
+function Invoke-CoworkerKeeperBackupCommand {
+    param([string] $KeeperPath, [string] $SourcePath, [string] $DestinationPath)
+    $script:mock.BackupCalls.Add([pscustomobject]@{
+            KeeperPath = $KeeperPath; SourcePath = $SourcePath; DestinationPath = $DestinationPath
+            LockDepth = $script:mock.LockDepth; Receipts = $script:mock.Receipts.Count; SavedScopes = $script:mock.SavedScopes.Count
+        })
+    if ($script:mock.BackupWritesSidecars) {
+        foreach ($suffix in '-wal', '-shm') { [IO.File]::WriteAllText("$SourcePath$suffix", 'sidecar') }
+    }
+    if ($null -ne $script:mock.BackupFailure) {
+        [IO.File]::WriteAllText("$DestinationPath.partial", 'partial copy')
+        throw $script:mock.BackupFailure
+    }
+    [IO.File]::WriteAllText($DestinationPath, $(if ($script:mock.BackupWritesEmpty) { '' } else { 'SQLite format 3 copy' }))
+}
 function Get-CoworkerProfileListPaths { return @($script:mock.ProfileParent) }
 # The runner's temp folder is writable by its own user, so the real app-folder ACL check would refuse every fixture; decision logic stays real.
 function Get-CoworkerAppRootAclFacts {
@@ -766,7 +780,8 @@ function New-HappyFixture {
     $script:mock.FirewallRules = @(New-FirewallRuleFixture)
     $script:mock.ProfileParent = Split-Path -Parent $layout.ConfigRoot
     $script:mock.Generation = Get-CoworkerTrustedGeneration -Package $package
-    return [pscustomobject]@{ Root = $root; Layout = $layout; Package = $package; MainDatabase = $mainDatabase; EnvPath = $layout.IncumbentEnvPath; Work = $work }
+    $script:CoworkerProtectedStateRoot = Join-Path $root 'protected-state'
+    return [pscustomobject]@{ Root = $root; Layout = $layout; Package = $package; MainDatabase = $mainDatabase; EnvPath = $layout.IncumbentEnvPath; Work = $work; StateRoot = $script:CoworkerProtectedStateRoot }
 }
 
 # Installed host: service present, keeper file present, identity trusted or deliberately foreign.
@@ -779,16 +794,12 @@ function Set-InstalledFixture {
     $script:mock.Identity = if ($null -ne $Identity) { $Identity } else { New-TrustedIdentity -Layout $Fixture.Layout -Generation $script:mock.Generation }
 }
 
-# Review answers in order. Overrides are keyed by the 15-slot numbering below (index 14 is the final
+# Review answers in order. Overrides are keyed by the 12-slot numbering below (index 11 is the final
 # typed confirmation). Slot 1 is dropped before returning, because a valid Main database default is not asked.
 # The folder confirmation answer is prepended outside the numbering, so returned index N is slot N
-# for N >= 2 and the returned array has 15 entries: accept, continue, then slots 2..14.
+# for N >= 2 and the returned array has 12 entries: accept, continue, then slots 2..11.
 function New-ReviewSteps {
     param($Fixture, [hashtable] $Overrides = @{})
-    $backup = New-SqliteFixture -Path (Join-Path $Fixture.Root 'backup/app-backup.db') -Tail 'backup'
-    $creditBackup = Join-Path $Fixture.Root 'backup/credit-manager.txt'
-    New-Item -ItemType Directory -Path (Split-Path -Parent $creditBackup) -Force | Out-Null
-    [IO.File]::WriteAllText($creditBackup, 'credit manager backup')
     $steps = [object[]]@(
         'yes'                       # 0 continue to review
         ''                          # 1 Main database default (asked only when the default is invalid)
@@ -796,15 +807,12 @@ function New-ReviewSteps {
         'yes'                       # 3 inherited settings
         '192.168.10.20'             # 4 scope
         'yes'                       # 5 scope approval
-        $backup                     # 6 Main backup path
-        'yes'                       # 7 backup confirmation
-        $creditBackup               # 8 Credit Manager backup path
-        'yes'                       # 9 credit manager and window confirmation
-        'low'                       # 10 pricing model
-        'CANARY-MGMT-7f3a'          # 11 management key (secret)
-        'CANARY-LOGIN-9c1e'         # 12 login password (secret)
-        'CANARY-LOGIN-9c1e'         # 13 login password confirmation
-        'INSTALL'                   # 14 final confirmation
+        'yes'                       # 6 maintenance window confirmation
+        'low'                       # 7 pricing model
+        'CANARY-MGMT-7f3a'          # 8 management key (secret)
+        'CANARY-LOGIN-9c1e'         # 9 login password (secret)
+        'CANARY-LOGIN-9c1e'         # 10 login password confirmation
+        'INSTALL'                   # 11 final confirmation
     )
     foreach ($index in $Overrides.Keys) { $steps[[int]$index] = $Overrides[$index] }
     $answers = [System.Collections.Generic.List[object]]::new($steps)
@@ -1876,6 +1884,19 @@ Check 'locations: valid defaults ask no location question, and the installer get
     Expect ($arguments.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $fixture.MainDatabase)) 'Main database not passed canonical'
 }
 
+Check 'maintenance window: declining the window question exits 0 with no change' {
+    $fixture = New-HappyFixture -Name 'window-decline'
+    $steps = New-ReviewSteps -Fixture $fixture
+    Set-SessionAnswers -Items (@($script:menuInstall) + @($steps[0..5]) + @('no', 'no', 'no'))
+    $run = Invoke-GuidedSessionEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'op.canceled' -Language 'en'))) 'cancel not printed'
+    $window = Get-CoworkerText -Key 'guided.windowQ' -Language 'en'
+    Expect (@($script:mock.Prompts | Where-Object { $_.StartsWith($window, [StringComparison]::Ordinal) }).Count -eq 3) 'window question not asked three times'
+    Expect ($script:mock.PricingCalls.Count -eq 0) 'pricing probe ran after the window was declined'
+    Expect-NoInstallChange -Context 'window declined'
+}
+
 Check 'cancel at the scope prompt makes no change and returns 0' {
     $fixture = New-HappyFixture -Name 'cancel'
     $steps = New-ReviewSteps -Fixture $fixture -Overrides @{ 4 = 'c' }
@@ -1937,7 +1958,7 @@ Check 'loop: an unexpected throw outside an operation ends the session with the 
 Check 'ACL drift between review and final confirmation stops before any change (exit 1)' {
     $fixture = New-HappyFixture -Name 'acl-drift'
     $drift = { $script:mock.Acl = 'acl-changed-after-review'; 'INSTALL' }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $drift }))
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 11 =$drift }))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 1) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after ACL drift'
@@ -1968,98 +1989,10 @@ Check 'Main folder: an ACL change after the listing is shown and before its appr
     Expect ($script:mock.SavedScopes.Count -eq 0) 'scope saved after the folder ACL changed'
 }
 
-Check 'backup facts: link, live-database alias and empty copies are refused; content changes alter the fingerprint' {
-    $fixture = New-HappyFixture -Name 'backup-facts'
-    $backup = New-SqliteFixture -Path (Join-Path $fixture.Root 'bf/app-backup.db') -Tail 'one'
-    $link = Join-Path $fixture.Root 'bf/link.db'
-    New-Item -ItemType SymbolicLink -Path $link -Target $backup | Out-Null
-    Expect-Throw -Body { Get-CoworkerBackupFact -Path $link -SourcePath $fixture.MainDatabase -Label 'Main database backup' -SqliteDatabase } -Pattern 'link or reparse point'
-    Expect-Throw -Body { Get-CoworkerBackupFact -Path $fixture.MainDatabase -SourcePath $fixture.MainDatabase -Label 'Credit Manager backup' } -Pattern 'separate copy'
-    $empty = Join-Path $fixture.Root 'bf/empty.txt'
-    [IO.File]::WriteAllText($empty, '')
-    Expect-Throw -Body { Get-CoworkerBackupFact -Path $empty -SourcePath $fixture.MainDatabase -Label 'Credit Manager backup' } -Pattern 'is empty'
-    $first = Get-CoworkerBackupFact -Path $backup -SourcePath $fixture.MainDatabase -Label 'Main database backup' -SqliteDatabase
-    [IO.File]::WriteAllBytes($backup, [Text.Encoding]::ASCII.GetBytes("SQLite format 3`0two"))
-    $second = Get-CoworkerBackupFact -Path $backup -SourcePath $fixture.MainDatabase -Label 'Main database backup' -SqliteDatabase
-    Expect ($first.Sha256 -cne $second.Sha256) 'content change did not change the recorded hash'
-}
-
-Check 'backup replaced after approval stops before any change (exit 1)' {
-    $fixture = New-HappyFixture -Name 'backup-replaced'
-    $script:replacedBackupPath = Join-Path $fixture.Root 'backup/app-backup.db'
-    $replace = {
-        [IO.File]::WriteAllBytes($script:replacedBackupPath, [Text.Encoding]::ASCII.GetBytes("SQLite format 3`0replaced"))
-        'INSTALL'
-    }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $replace }))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the backup was replaced'
-    Expect ($script:mock.SavedScopes.Count -eq 0) 'scope was persisted after the backup was replaced'
-}
-
-Check 'backup deleted after approval aborts under the lock before any change (exit 1)' {
-    $fixture = New-HappyFixture -Name 'backup-deleted'
-    $script:deletedBackupPath = Join-Path $fixture.Root 'backup/app-backup.db'
-    $delete = {
-        Remove-Item -LiteralPath $script:deletedBackupPath -Force
-        'INSTALL'
-    }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $delete }))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the backup was deleted'
-    Expect ($script:mock.SavedScopes.Count -eq 0) 'scope was persisted after the backup was deleted'
-    Expect ($script:mock.Receipts.Count -eq 0) 'receipt was written after the backup was deleted'
-}
-
-Check 'Main backup replaced during its own approval is refused before any change (exit 1)' {
-    $fixture = New-HappyFixture -Name 'main-replaced-at-approval'
-    $script:replacedBackupPath = Join-Path $fixture.Root 'backup/app-backup.db'
-    $replace = {
-        [IO.File]::WriteAllBytes($script:replacedBackupPath, [Text.Encoding]::ASCII.GetBytes("SQLite format 3`0during-approval"))
-        'yes'
-    }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 7 = $replace }))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the Main backup changed during approval'
-    Expect ($script:mock.Receipts.Count -eq 0) 'receipt written after the Main backup changed during approval'
-}
-
-Check 'Main backup replaced between its approval and the final review is refused (exit 1)' {
-    $fixture = New-HappyFixture -Name 'main-replaced-before-review'
-    $script:replacedBackupPath = Join-Path $fixture.Root 'backup/app-backup.db'
-    $creditPath = Join-Path $fixture.Root 'backup/credit-manager.txt'
-    $replace = {
-        [IO.File]::WriteAllBytes($script:replacedBackupPath, [Text.Encoding]::ASCII.GetBytes("SQLite format 3`0between"))
-        $creditPath
-    }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 8 = $replace }))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the Main backup changed before review'
-    Expect ($script:mock.SavedScopes.Count -eq 0) 'scope persisted after the Main backup changed before review'
-}
-
-Check 'Credit Manager backup replaced after its approval is refused before any change (exit 1)' {
-    $fixture = New-HappyFixture -Name 'credit-replaced-after-approval'
-    $script:replacedCreditPath = Join-Path $fixture.Root 'backup/credit-manager.txt'
-    $replace = {
-        [IO.File]::WriteAllText($script:replacedCreditPath, 'credit manager backup replaced')
-        'low'
-    }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 10 = $replace }))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the Credit Manager backup changed'
-    Expect ($script:mock.Receipts.Count -eq 0) 'receipt written after the Credit Manager backup changed'
-}
-
 Check 'an adapter change between review and final confirmation does not stop the install' {
     $fixture = New-HappyFixture -Name 'adapter-change'
     $change = { $script:mock.Adapters = @([pscustomobject]@{ IPAddress = '192.168.10.6'; PrefixLength = 24; Category = 'Private' }); 'INSTALL' }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $change }))
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 11 =$change }))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 1) 'an adapter change stopped the install'
@@ -2082,7 +2015,7 @@ Check 'locations drift: incumbent folder becomes a link between review and INSTA
         New-Item -ItemType SymbolicLink -Path $script:driftIncumbentRoot -Target $moved | Out-Null
         'INSTALL'
     }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $turnIntoLink }))
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 11 =$turnIntoLink }))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 1) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the incumbent folder became a link'
@@ -2097,7 +2030,7 @@ Check 'locations drift: incumbent .env deleted between review and INSTALL -> exi
         Remove-Item -LiteralPath $script:driftEnvPath -Force
         'INSTALL'
     }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $deleteEnv }))
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 11 =$deleteEnv }))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 1) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after the incumbent .env was deleted'
@@ -2105,25 +2038,184 @@ Check 'locations drift: incumbent .env deleted between review and INSTALL -> exi
     Expect ($script:mock.Receipts.Count -eq 0) 'receipt written after the incumbent .env was deleted'
 }
 
+Check 'Main database backup: one copy under the lock, before any receipt or scope, to the path the review shows' {
+    $fixture = New-HappyFixture -Name 'backup-happy'
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+    $output = & { Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout } *>&1
+    $text = $output | Out-String
+    $codes = @($output | Where-Object { $_ -is [int] })
+    Expect ($codes.Count -eq 1 -and $codes[0] -eq 0) "exit codes: $($codes -join ','); output: $text"
+    Expect ($script:mock.BackupCalls.Count -eq 1) "backup calls: $($script:mock.BackupCalls.Count)"
+    $call = $script:mock.BackupCalls[0]
+    Expect ($call.LockDepth -ge 1) 'backup ran outside the operation lock'
+    Expect ($call.Receipts -eq 0 -and $call.SavedScopes -eq 0) 'backup ran after a receipt or scope change'
+    Expect ($call.SourcePath -ceq (ConvertTo-CoworkerManagerPath -Path $fixture.MainDatabase)) 'backup source is not the Main database'
+    Expect ($call.KeeperPath -ceq (Join-Path $script:mock.Generation.Root $script:ManagerKeeperBinaryName)) 'backup did not run the keeper from the package root'
+    Expect ($call.DestinationPath.StartsWith((Get-CoworkerMainBackupFolder), [StringComparison]::OrdinalIgnoreCase)) 'copy is not in the protected backup folder'
+    Expect ($call.DestinationPath -match '[\\/]app-\d{8}T\d{6}Z\.db$') "copy name is not app-<UTC stamp>.db: $($call.DestinationPath)"
+    Expect ($text.Contains($call.DestinationPath)) 'review does not show the path the backup received'
+    Expect ($text.Contains($fixture.StateRoot)) 'preview does not show where the copy goes'
+    Expect (Test-Path -LiteralPath $call.DestinationPath -PathType Leaf) 'copy missing after install'
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $fixture.MainDatabase)) 'installer did not receive the Main database'
+}
+
+Check 'Main database backup: a cancel at INSTALL or a drift before it takes no copy and creates no backup folder' {
+    $cancel = New-HappyFixture -Name 'backup-cancel'
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $cancel -Overrides @{ 11 = 'no' }))
+    $cancelCode = Invoke-CoworkerManagerSession -Package $cancel.Package -Layout $cancel.Layout 6>$null 3>$null
+    Expect ($cancelCode -eq 0) "cancel exit $cancelCode"
+    Expect ($script:mock.BackupCalls.Count -eq 0) 'copy taken after a cancel at INSTALL'
+    Expect (-not (Test-Path -LiteralPath (Get-CoworkerMainBackupFolder))) 'backup folder created after a cancel at INSTALL'
+
+    $acl = New-HappyFixture -Name 'backup-acl-drift'
+    $aclDrift = { $script:mock.Acl = 'acl-changed-before-backup'; 'INSTALL' }
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $acl -Overrides @{ 11 = $aclDrift }))
+    $aclCode = Invoke-CoworkerManagerSession -Package $acl.Package -Layout $acl.Layout 6>$null 3>$null
+    Expect ($aclCode -eq 1) "ACL drift exit $aclCode"
+    Expect ($script:mock.BackupCalls.Count -eq 0) 'copy taken after ACL drift'
+    Expect (-not (Test-Path -LiteralPath (Get-CoworkerMainBackupFolder))) 'backup folder created after ACL drift'
+
+    $folder = New-HappyFixture -Name 'backup-folder-drift'
+    $folderDir = Split-Path -Parent $folder.MainDatabase
+    $addFile = { [IO.File]::WriteAllText((Join-Path $folderDir 'added-before-backup.txt'), 'appeared'); 'INSTALL' }
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $folder -Overrides @{ 11 = $addFile }))
+    $folderCode = Invoke-CoworkerManagerSession -Package $folder.Package -Layout $folder.Layout 6>$null 3>$null
+    Expect ($folderCode -eq 1) "folder drift exit $folderCode"
+    Expect ($script:mock.BackupCalls.Count -eq 0) 'copy taken after the Main folder listing changed'
+    Expect (-not (Test-Path -LiteralPath (Get-CoworkerMainBackupFolder))) 'backup folder created after the Main folder listing changed'
+}
+
+Check 'Main database backup failure stops the install with exit 1, no receipt, scope or install call, and no partial file' {
+    $fixture = New-HappyFixture -Name 'backup-failure'
+    $script:mock.BackupFailure = 'copy failed (synthetic)'
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+    $output = & { Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout } *>&1
+    $text = $output | Out-String
+    $codes = @($output | Where-Object { $_ -is [int] })
+    Expect ($codes.Count -eq 1 -and $codes[0] -eq 1) "exit $($codes -join ',')"
+    Expect ($text.Contains('copy failed (synthetic)')) 'backup failure not reported'
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'installer called after a failed backup'
+    Expect ($script:mock.Receipts.Count -eq 0) 'receipt written after a failed backup'
+    Expect ($script:mock.SavedScopes.Count -eq 0) 'scope saved after a failed backup'
+    Expect ($script:mock.LockDepth -eq 0) 'lock not released after a failed backup'
+    $folder = Get-CoworkerMainBackupFolder
+    Expect (@(Get-ChildItem -LiteralPath $folder -Filter '*.partial*' -Force).Count -eq 0) 'partial file left behind'
+    Expect (@(Get-ChildItem -LiteralPath $folder -Filter '*.db' -Force).Count -eq 0) 'copy left behind after a failed backup'
+}
+
+Check 'Main database backup: short free space refuses before any secret prompt (exit 1)' {
+    $fixture = New-HappyFixture -Name 'backup-space'
+    $script:mock.FreeBytes = 1
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+    $output = @(Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>&1 3>&1)
+    $code = $output[-1]
+    Expect ($code -eq 1) "exit $code"
+    $required = [math]::Ceiling((Get-CoworkerMainCopyBudgetBytes -DatabasePath $fixture.MainDatabase) / 1MB)
+    $refusal = Get-CoworkerText -Key 'backup.noSpace' -Arguments @($script:CoworkerProtectedStateRoot, $required) -Language 'fa'
+    Expect (($output | Out-String -Width 4096).Contains($refusal)) 'space refusal is not in the session language'
+    $keyPrompt = Get-CoworkerText -Key 'secret.keyPrompt' -Language 'fa'
+    Expect (@($script:mock.Prompts | Where-Object { $_ -ceq $keyPrompt }).Count -eq 0) 'management key asked before the space check'
+    Expect ($script:mock.BackupCalls.Count -eq 0 -and $global:CoworkerStubInstallCalls.Count -eq 0) 'change after short free space'
+}
+
+Check 'Main database backup: an empty copy is refused in the session language (exit 1)' {
+    $fixture = New-HappyFixture -Name 'backup-empty'
+    $script:mock.BackupWritesEmpty = $true
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+    $output = @(Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>&1 3>&1)
+    $code = $output[-1]
+    Expect ($code -eq 1) "exit $code"
+    $refusal = Get-CoworkerText -Key 'backup.empty' -Arguments @($script:mock.BackupCalls[0].DestinationPath) -Language 'fa'
+    Expect (($output | Out-String -Width 4096).Contains($refusal)) 'empty-copy refusal is not in the session language'
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran without a copy'
+}
+
+Check 'Main database backup: WAL and SHM files the copy leaves beside the Main database do not stop the install' {
+    $fixture = New-HappyFixture -Name 'backup-sidecars'
+    $script:mock.BackupWritesSidecars = $true
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
+    Expect ($code -eq 0) "exit $code"
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) 'install did not run after the copy left sidecars'
+}
+
+Check 'Main database backup: an install failure after a good copy exits 2 and keeps the copy' {
+    $fixture = New-HappyFixture -Name 'backup-install-failure'
+    $global:CoworkerStubInstallFailure = 'install script stopped (synthetic)'
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture))
+    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
+    Expect ($code -eq 2) "exit $code"
+    Expect ($script:mock.BackupCalls.Count -eq 1) 'copy not taken before the install failure'
+    Expect (Test-Path -LiteralPath $script:mock.BackupCalls[0].DestinationPath -PathType Leaf) 'copy removed after the install failure'
+}
+
+Check 'Main database backup: an abandoned partial copy is swept and an older copy is kept' {
+    $fixture = New-HappyFixture -Name 'backup-sweep'
+    $folder = Get-CoworkerMainBackupFolder
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $folder 'app-20260101T000000Z.db'), 'older copy')
+    [IO.File]::WriteAllText((Join-Path $folder 'app-20260101T000000Z.db.partial'), 'abandoned')
+    $destination = Join-Path $folder 'app-20260102T000000Z.db'
+    Invoke-CoworkerMainBackup -Generation $script:mock.Generation -MainDatabasePath $fixture.MainDatabase -BackupPath $destination 6>$null
+    Expect (-not (Test-Path -LiteralPath (Join-Path $folder 'app-20260101T000000Z.db.partial'))) 'abandoned partial kept'
+    Expect ((Get-Content -LiteralPath (Join-Path $folder 'app-20260101T000000Z.db') -Raw) -ceq 'older copy') 'older copy changed'
+    Expect (Test-Path -LiteralPath $destination -PathType Leaf) 'new copy missing'
+}
+
+Check 'Main database backup: the real command passes source then destination, and a non-zero keeper exit reports its output' {
+    $stubRoot = Join-Path $tempRoot 'backup-command'
+    New-Item -ItemType Directory -Path $stubRoot | Out-Null
+    $argsFile = Join-Path $stubRoot 'args.txt'
+    $okStub = Join-Path $stubRoot 'keeper-ok.ps1'
+    [IO.File]::WriteAllText($okStub, @'
+param([Parameter(ValueFromRemainingArguments = $true)] [string[]] $Rest)
+Set-Content -LiteralPath $env:COWORKER_TEST_BACKUP_ARGS -Value ($Rest -join "`n") -Encoding utf8
+exit 0
+'@)
+    $failStub = Join-Path $stubRoot 'keeper-fail.ps1'
+    [IO.File]::WriteAllText($failStub, "Write-Output 'database is locked'`nexit 1")
+    $source = Join-Path $stubRoot 'app.db'
+    $destination = Join-Path $stubRoot 'copy.db'
+    $env:COWORKER_TEST_BACKUP_ARGS = $argsFile
+    try {
+        & $script:realKeeperBackupCommand -KeeperPath $okStub -SourcePath $source -DestinationPath $destination
+        $received = @(Get-Content -LiteralPath $argsFile)
+        Expect ($received.Count -eq 4 -and $received[0] -ceq '--backup-database' -and $received[1] -ceq $source -and
+            $received[2] -ceq '--backup-output' -and $received[3] -ceq $destination) "argument order: $($received -join ' | ')"
+        Expect-Throw -Body { & $script:realKeeperBackupCommand -KeeperPath $failStub -SourcePath $source -DestinationPath $destination } -Pattern 'database is locked'
+    }
+    finally { Remove-Item Env:COWORKER_TEST_BACKUP_ARGS -ErrorAction SilentlyContinue }
+}
+
+Check 'Main database backup: the keeper defines both flags the controller passes' {
+    $keeperMain = Get-Content -LiteralPath (Join-Path $windowsDir '../../../cmd/server/main.go') -Raw
+    Expect ($keeperMain.Contains('flag.String("backup-database"') -and $keeperMain.Contains('flag.String("backup-output"')) 'keeper does not define both flags'
+    $controller = Get-Content -LiteralPath (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1') -Raw
+    Expect ($controller.Contains("'--backup-database'") -and $controller.Contains("'--backup-output'")) 'controller does not pass both flags'
+}
+
+Check 'Main database backup: new copy texts exist in both languages with matching placeholders, and removed keys are gone' {
+    foreach ($key in @('guided.windowQ', 'guided.backup', 'review.db', 'backup.started', 'backup.saved', 'backup.failed', 'backup.empty', 'backup.noSpace', 'loc.warn.freeSpace')) {
+        Expect ($script:CoworkerTextCatalog.ContainsKey($key)) "catalog has no $key"
+        Expect ([string]$script:CoworkerTextCatalog[$key]['en'] -ne '') "$key has no English text"
+        Expect ([regex]::IsMatch([string]$script:CoworkerTextCatalog[$key]['fa'], '[\u0600-\u06FF]')) "$key has no Persian text"
+        $placeholders = { param($language) @([regex]::Matches([string]$script:CoworkerTextCatalog[$key][$language], '\{\d\}') | ForEach-Object Value | Sort-Object -Unique) -join ',' }
+        Expect ((& $placeholders 'en') -ceq (& $placeholders 'fa')) "$key placeholders differ between English and Persian"
+    }
+    foreach ($removed in @('guided.backupIntro', 'guided.mainBackupPrompt', 'guided.mainBackupQ', 'guided.creditPrompt', 'guided.creditMissing', 'guided.creditQ')) {
+        Expect (-not $script:CoworkerTextCatalog.ContainsKey($removed)) "removed key $removed is still in the catalog"
+    }
+}
+
 Check 'malformed scope answers re-ask and a valid one is accepted' {
     $fixture = New-HappyFixture -Name 'malformed-scope'
     $steps = New-ReviewSteps -Fixture $fixture
-    $items = @($steps[0..3]) + @('Any', '0.0.0.0/0', '8.8.8.8', '192.168.10.0/24,8.8.8.8') + @($steps[4..14])
+    $items = @($steps[0..3]) + @('Any', '0.0.0.0/0', '8.8.8.8', '192.168.10.0/24,8.8.8.8') + @($steps[4..11])
     Set-SessionAnswers -Items (@($script:menuInstall) + $items)
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
     Expect ($script:mock.SavedScopes.Count -eq 1 -and $script:mock.SavedScopes[0] -ceq '192.168.10.20') 'valid scope not used'
-}
-
-Check 'malformed Main backup refuses before any change' {
-    $fixture = New-HappyFixture -Name 'bad-backup'
-    $notSqlite = Join-Path $fixture.Root 'backup/not-a-db.db'
-    New-Item -ItemType Directory -Path (Split-Path -Parent $notSqlite) -Force | Out-Null
-    [IO.File]::WriteAllText($notSqlite, 'plain text backup')
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 6 = $notSqlite }))
-    $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0 -and $script:mock.Receipts.Count -eq 0) 'change after bad backup'
 }
 
 Check 'pricing rejection blocks the install before the final confirmation' {
@@ -2420,7 +2512,7 @@ Check 'retained data: consent names the retained files, then the install complet
     New-Item -ItemType Directory -Path $fixture.Layout.ConfigRoot -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'old-settings.env'), 'OLD=1')
     $steps = New-ReviewSteps -Fixture $fixture
-    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], $steps[1], 'yes') + @($steps[2..14]))
+    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], $steps[1], 'yes') + @($steps[2..11]))
     $output = & { Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout } *>&1
     $text = $output | Out-String
     $codes = @($output | Where-Object { $_ -is [int] })
@@ -2433,8 +2525,8 @@ Check 'retained data that changes after review stops the install (exit 1)' {
     $fixture = New-HappyFixture -Name 'retained-drift'
     New-Item -ItemType Directory -Path $fixture.Layout.ConfigRoot -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'old-settings.env'), 'OLD=1')
-    $steps = New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = { [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'late.env'), 'LATE=1'); 'INSTALL' } }
-    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], $steps[1], 'yes') + @($steps[2..14]))
+    $steps = New-ReviewSteps -Fixture $fixture -Overrides @{ 11 ={ [IO.File]::WriteAllText((Join-Path $fixture.Layout.ConfigRoot 'late.env'), 'LATE=1'); 'INSTALL' } }
+    Set-SessionAnswers -Items (@($script:menuInstall, $steps[0], $steps[1], 'yes') + @($steps[2..11]))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 1) "exit $code"
     Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after retained data changed'
@@ -2443,7 +2535,7 @@ Check 'retained data that changes after review stops the install (exit 1)' {
 Check 'login password entered twice: mismatch re-asks both entries; the confirmed value is the one installed' {
     $fixture = New-HappyFixture -Name 'password-retype'
     $steps = New-ReviewSteps -Fixture $fixture
-    $items = @($steps[0..11]) + @('CANARY-LOGIN-9c1e', 'typo-not-same', 'CANARY-LOGIN-9c1e', 'CANARY-LOGIN-9c1e') + @($steps[14])
+    $items = @($steps[0..8]) + @('CANARY-LOGIN-9c1e', 'typo-not-same', 'CANARY-LOGIN-9c1e', 'CANARY-LOGIN-9c1e') + @($steps[11])
     Set-SessionAnswers -Items (@($script:menuInstall) + $items)
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"
@@ -2455,7 +2547,7 @@ Check 'login password entered twice: mismatch re-asks both entries; the confirme
 Check 'login password that never matches three times cancels with 0 and installs nothing' {
     $fixture = New-HappyFixture -Name 'password-never'
     $steps = New-ReviewSteps -Fixture $fixture
-    $items = @($steps[0..11]) + @('a1', 'a2', 'b1', 'b2', 'c1', 'c2')
+    $items = @($steps[0..8]) + @('a1', 'a2', 'b1', 'b2', 'c1', 'c2')
     Set-SessionAnswers -Items (@($script:menuInstall) + $items)
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
     Expect ($code -eq 0) "exit $code"

@@ -4565,16 +4565,3 @@ function Test-CoworkerDeletionTargetStable {
     if ($ObservedIsReparse) { return $false }
     return ($ObservedCanonical -ieq $ExpectedCanonical)
 }
-
-# Pure. An approved backup is still the same bytes at the same path when every fact matches.
-function Assert-CoworkerBackupFactUnchanged {
-    param(
-        [Parameter(Mandatory)] $Approved,
-        [Parameter(Mandatory)] $Current,
-        [Parameter(Mandatory)] [string] $Label
-    )
-    if ($Approved.Path -cne $Current.Path -or $Approved.Sha256 -cne $Current.Sha256 -or
-        [long]$Approved.Length -ne [long]$Current.Length -or $Approved.LastWriteUtc -cne $Current.LastWriteUtc) {
-        throw "$Label changed after it was approved. Nothing was changed; start the review again."
-    }
-}

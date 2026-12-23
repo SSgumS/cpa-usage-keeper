@@ -222,7 +222,7 @@ $script:CoworkerTextCatalog = @{
     'loc.warn.pluginFolderMissing' = @{ fa = 'پوشهٔ {0} وجود ندارد و ساخته خواهد شد. CPA فقط DLL را از plugins.dir خود بارگذاری می‌کند.'; en = 'Folder {0} does not exist; it will be created. CPA loads the DLL only from its plugins.dir.' }
     'loc.warn.pluginVersionedFile' = @{ fa = 'CPA همچنان فایل نسخه‌دار {0} را در {1} به‌جای credit-manager.dll بارگذاری می‌کند؛ این جایگزینی تغییری در آنچه CPA بارگذاری می‌کند نمی‌دهد.'; en = 'CPA will keep loading the versioned file {0} in {1} over credit-manager.dll — this swap will not change what CPA loads.' }
     'loc.warn.pluginShadowed' = @{ fa = 'CPA همچنان {0} را پیش از {1} بارگذاری می‌کند؛ این جایگزینی تغییری در آنچه CPA بارگذاری می‌کند نمی‌دهد.'; en = 'CPA will keep loading {0} before {1} — this swap will not change what CPA loads.' }
-    'loc.warn.freeSpace' = @{ fa = 'فضای آزاد {0} بایت کمتر از {1} بایتی است که همکار برای آماده‌سازی پایگاه داده اصلی لازم دارد؛ همگام‌سازی تا آزاد شدن فضا صبر می‌کند.'; en = 'Free space {0} bytes is below the {1} bytes the coworker needs to stage the Main database; sync will wait until space is freed.' }
+    'loc.warn.freeSpace' = @{ fa = 'فضای آزاد {0} بایت کمتر از {1} بایتی است که برای کپی‌های پایگاه داده اصلی لازم است (همگام‌سازی و نسخهٔ پشتیبان نصب)؛ همگام‌سازی تا آزاد شدن فضا صبر می‌کند.'; en = 'Free space {0} bytes is below the {1} bytes needed for Main database copies (sync staging and the install backup); sync will wait until space is freed.' }
     'loc.warn.freeSpaceUnknown' = @{ fa = 'فضای آزاد پوشه اندازه‌گیری نشد.'; en = 'Free space could not be measured.' }
     'loc.warn.inspectFailed' = @{ fa = 'بررسی {0} ممکن نشد: {1}'; en = 'Could not inspect {0}: {1}' }
     'loc.thing.appFolder'         = @{ fa = 'پوشهٔ برنامهٔ همکار'; en = 'the app folder' }
@@ -260,12 +260,13 @@ $script:CoworkerTextCatalog = @{
     'guided.scopeNone' = @{ fa = 'محدودهٔ قابل‌قبولی وارد نشد.'; en = 'No acceptable network scope was entered.' }
     'guided.scopeQ'    = @{ fa = 'TCP {0} روی پروفایل‌های Domain و Private با محدودهٔ {1} و HTTP بدون رمزنگاری را تأیید می‌کنید؟'; en = 'Approve TCP {0} on the Domain and Private profiles, scope {1}, unencrypted HTTP?' }
     'guided.exposureWarn' = @{ fa = 'هشدار: قوانین فایروال دیگر تغییر داده نشدند. {0}'; en = 'Warning: other firewall rules were not changed. {0}' }
-    'guided.backupIntro' = @{ fa = 'پیش از ادامه باید نسخهٔ SQLite قابل‌اعتماد از app.db اصلی و نسخهٔ Credit Manager آماده باشد.'; en = 'A verified SQLite copy of the Main database and a Credit Manager copy must exist before continuing.' }
-    'guided.mainBackupPrompt' = @{ fa = 'مسیر کامل نسخهٔ پشتیبان app.db اصلی'; en = 'Full path to the verified Main database backup' }
-    'guided.mainBackupQ' = @{ fa = 'تأیید می‌کنید این نسخه از پایگاه زنده گرفته شده و قابل بازیابی است؟'; en = 'Confirm this backup was made from the live database and is restorable.' }
-    'guided.creditPrompt' = @{ fa = 'مسیر کامل نسخهٔ پشتیبان Credit Manager'; en = 'Full path to the Credit Manager backup' }
-    'guided.creditMissing' = @{ fa = 'نسخهٔ پشتیبان Credit Manager در {0} پیدا نشد.'; en = 'Credit Manager backup was not found at {0}.' }
-    'guided.creditQ'   = @{ fa = 'تأیید می‌کنید نسخهٔ Credit Manager قابل بازیابی است و پنجرهٔ نگهداری باز است؟'; en = 'Confirm the Credit Manager backup is restorable and the maintenance window is open.' }
+    'guided.windowQ' = @{ fa = 'آیا بازهٔ نگهداری باز است؟ لازم نیست CPA یا Main Keeper را متوقف کنید.'; en = 'Is the maintenance window open? You do not need to stop CPA or Main Keeper.' }
+    'guided.backup' = @{ fa = '  کپی می‌شود  پایگاه داده اصلی (حدود {0} مگابایت) پیش از هر تغییر دیگر در {1} ذخیره می‌شود و Main Keeper همچنان اجرا می‌ماند. این نسخه سابقهٔ مصرف شما را دارد، فقط Administrators و SYSTEM می‌توانند آن را بخوانند، و نصب یا حذف آن را پاک نمی‌کند.'; en = '  Will copy  the Main database (about {0} MB) into {1} before any other change; Main Keeper keeps running. The copy holds your usage history, only Administrators and SYSTEM can read it, and neither install nor removal deletes it.' }
+    'backup.started' = @{ fa = 'در حال کپی و بررسی پایگاه داده اصلی. برای پایگاه بزرگ ممکن است چند دقیقه طول بکشد.'; en = 'Copying and checking the Main database. This can take several minutes for a large database.' }
+    'backup.saved' = @{ fa = 'نسخهٔ پشتیبان پایگاه داده اصلی ذخیره و بررسی شد: {0} ({1} مگابایت). تا وقتی خودتان پاکش نکنید می‌ماند.'; en = 'Main database backup saved and checked: {0} ({1} MB). It is kept until you delete it.' }
+    'backup.failed' = @{ fa = 'پشتیبان‌گیری از پایگاه داده اصلی ناموفق بود: {0}'; en = 'Main database backup failed: {0}' }
+    'backup.empty' = @{ fa = 'پشتیبان‌گیری از پایگاه داده اصلی ناموفق بود: فایل نسخه {0} وجود ندارد یا خالی است.'; en = 'Main database backup failed: the copy file {0} is missing or empty.' }
+    'backup.noSpace' = @{ fa = 'وجود {1} مگابایت فضای خالی در درایو {0} برای کپی پایگاه داده اصلی تأیید نشد. هیچ نسخه‌ای ساخته نشد.'; en = 'Could not confirm {1} MB of free space on the drive of {0} for the Main database copy. No copy was made.' }
     'secret.keyNote'   = @{ fa = 'کلید مدیریت CPA یک‌بار و پنهان پرسیده می‌شود و فقط به‌عنوان Bearer استفاده می‌شود.'; en = 'The CPA management key is requested once, hidden, and sent only as a bearer header.' }
     'secret.keyPrompt' = @{ fa = 'کلید مدیریت CPA (پنهان)'; en = 'CPA management key (hidden)' }
     'secret.loginPrompt' = @{ fa = 'رمز ورود مدیر Coworker (پنهان)'; en = 'Coworker admin login password (hidden)' }
@@ -279,7 +280,7 @@ $script:CoworkerTextCatalog = @{
     'pricing.blocked'  = @{ fa = 'بررسی قیمت ناموفق بود. هیچ تغییری داده نشد.'; en = 'Pricing check failed. Nothing was changed.' }
     'review.heading'   = @{ fa = 'اثرانگشت بررسی: {0}'; en = 'Review fingerprint: {0}' }
     'review.summary'   = @{ fa = 'بسته {0}، محدوده {1} ({2} بازه، {3} آدرس)، مدل {4}.'; en = 'Package {0}, scope {1} ({2} range(s), {3} address(es)), model {4}.' }
-    'review.db'        = @{ fa = 'app.db اصلی: {0}؛ نسخهٔ پشتیبان: {1}.'; en = 'Main database {0}; backup {1}.' }
+    'review.db'        = @{ fa = 'app.db اصلی: {0}؛ پس از INSTALL ابتدا در این مسیر کپی می‌شود: {1}.'; en = 'Main database {0}; after INSTALL it is first copied to {1}.' }
     'review.installQ'  = @{ fa = 'برای تغییر این سیستم INSTALL را تایپ کنید، یا برای لغو «c»'; en = "Type INSTALL to change this host now, or 'c' to cancel" }
     'review.installBad' = @{ fa = 'تأیید نهایی «INSTALL» نبود.'; en = "Final confirmation was not 'INSTALL'." }
     'drift.values'     = @{ fa = 'میزبان یا مقدارهای تأییدشده بعد از بررسی تغییر کرده‌اند. هیچ تغییری داده نشد. نصب را دوباره برای بررسی وضعیت فعلی اجرا کنید.'; en = 'The host or the approved values changed after review. Nothing was changed. Run the guided install again to review the current state.' }
@@ -1160,7 +1161,7 @@ function Read-CoworkerNetworkScope {
 }
 
 # ---------------------------------------------------------------------------
-# Main database and backup checks. Only the SQLite header and file identity are read.
+# Main database checks. Only the SQLite header and file identity are read.
 # ---------------------------------------------------------------------------
 
 function Assert-CoworkerMainDatabaseChoice {
@@ -1180,65 +1181,97 @@ function Assert-CoworkerMainDatabaseChoice {
     return $canonical
 }
 
-function Assert-CoworkerBackupCopy {
-    param(
-        [Parameter(Mandatory)] [string] $BackupPath,
-        [Parameter(Mandatory)] [string] $SourcePath,
-        [Parameter(Mandatory)] [string] $Label
-    )
-    $canonical = Assert-CoworkerAbsoluteWindowsPath -Path $BackupPath -Label $Label
-    if ($canonical -ieq (ConvertTo-CoworkerManagerPath -Path $SourcePath)) {
-        throw "$Label must be a separate copy, not the live database."
+# ---------------------------------------------------------------------------
+# Main database backup. The keeper binary copies the database online and checks the copy; the controller
+# chooses the protected folder, checks the free space, and stops the install when the copy is not whole.
+# ---------------------------------------------------------------------------
+
+# Read only: sizes of the Main database and its WAL. The -shm file is not copied, so it is not counted.
+function Get-CoworkerMainDatabaseFootprint {
+    param([Parameter(Mandatory)] [string] $DatabasePath)
+    $walPath = "$DatabasePath-wal"
+    return [pscustomobject]@{
+        DatabaseBytes = [long](Get-Item -LiteralPath $DatabasePath -Force).Length
+        WalBytes      = if (Test-Path -LiteralPath $walPath -PathType Leaf) { [long](Get-Item -LiteralPath $walPath -Force).Length } else { 0L }
     }
-    if (-not (Test-Path -LiteralPath $canonical -PathType Leaf)) { throw "$Label was not found at $canonical." }
-    $item = Get-Item -LiteralPath $canonical -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Label is a link or reparse point. Use a plain copy." }
-    if ($item.Length -le 0) { throw "$Label is empty." }
-    if (-not (Test-CoworkerSqliteFileHeader -Path $canonical)) { throw "$Label does not start with the SQLite header; it is not a SQLite database copy." }
-    return $canonical
 }
 
-# Plain copy (for example the Credit Manager backup): a non-empty regular file that is not
-# a link and not the live Main database or one of its SQLite sidecars.
-function Assert-CoworkerPlainBackupCopy {
-    param(
-        [Parameter(Mandatory)] [string] $BackupPath,
-        [Parameter(Mandatory)] [string] $SourcePath,
-        [Parameter(Mandatory)] [string] $Label
-    )
-    $canonical = Assert-CoworkerAbsoluteWindowsPath -Path $BackupPath -Label $Label
-    $live = ConvertTo-CoworkerManagerPath -Path $SourcePath
-    foreach ($sidecar in @('', '-wal', '-shm')) {
-        if ($canonical -ieq ($live + $sidecar)) { throw "$Label must be a separate copy, not the live database." }
-    }
-    if (-not (Test-Path -LiteralPath $canonical -PathType Leaf)) { throw "$Label was not found at $canonical." }
-    $item = Get-Item -LiteralPath $canonical -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Label is a link or reparse point. Use a plain copy." }
-    if ($item.Length -le 0) { throw "$Label is empty." }
-    return $canonical
+# Free space one Main database copy needs: the staging rule the keeper's sync uses.
+function Get-CoworkerMainCopyBudgetBytes {
+    param([Parameter(Mandatory)] [string] $DatabasePath)
+    $footprint = Get-CoworkerMainDatabaseFootprint -DatabasePath $DatabasePath
+    return Get-CoworkerRequiredStagingBytes -DatabaseBytes $footprint.DatabaseBytes -WalBytes $footprint.WalBytes
 }
 
-# Validated copy with its integrity facts. The SHA-256 proves content; path and modification
-# time prove identity. Any replacement or removal changes or breaks the approved fingerprint.
-function Get-CoworkerBackupFact {
+function Test-CoworkerSameDriveRoot {
+    param([Parameter(Mandatory)] [string] $Left, [Parameter(Mandatory)] [string] $Right)
+    return [string]::Equals([IO.Path]::GetPathRoot($Left), [IO.Path]::GetPathRoot($Right), [StringComparison]::OrdinalIgnoreCase)
+}
+
+# The protected folder that holds the installer's copies. Calling this creates nothing.
+function Get-CoworkerMainBackupFolder {
+    return (Join-Path $script:CoworkerProtectedStateRoot 'main-database-backup')
+}
+
+# Boundary: the only call that runs the keeper's backup command. Both streams are captured; a non-zero
+# exit stops the install with the sanitized output.
+function Invoke-CoworkerKeeperBackupCommand {
+    param(
+        [Parameter(Mandatory)] [string] $KeeperPath,
+        [Parameter(Mandatory)] [string] $SourcePath,
+        [Parameter(Mandatory)] [string] $DestinationPath
+    )
+    $output = & $KeeperPath '--backup-database' $SourcePath '--backup-output' $DestinationPath *>&1
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        $summary = Get-CoworkerSanitizedText -Text (@($output | ForEach-Object { [string]$_ }) -join ' ')
+        throw (Get-CoworkerText -Key 'backup.failed' -Arguments @($summary))
+    }
+}
+
+# Removes partial copies named `<FileName>.partial*` (the copy and its SQLite journal) from the folder.
+function Remove-CoworkerBackupPartialFiles {
+    param([Parameter(Mandatory)] [string] $Folder, [string] $FileName = '*')
+    Get-ChildItem -LiteralPath $Folder -Filter "$FileName.partial*" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force
+}
+
+# Copies the Main database into the protected folder and checks the result before reporting success.
+# Runs under the operation lock, after the drift check and before any change; a throw stops the install.
+# The shared volume check reports in English only; the operator reads this refusal in the session language.
+function Assert-CoworkerMainBackupSpace {
     param(
         [Parameter(Mandatory)] [string] $Path,
-        [Parameter(Mandatory)] [string] $SourcePath,
-        [Parameter(Mandatory)] [string] $Label,
-        [switch] $SqliteDatabase
+        [Parameter(Mandatory)] [string] $DatabasePath
     )
-    $canonical = if ($SqliteDatabase) {
-        Assert-CoworkerBackupCopy -BackupPath $Path -SourcePath $SourcePath -Label $Label
+    $required = Get-CoworkerMainCopyBudgetBytes -DatabasePath $DatabasePath
+    try { Assert-CoworkerVolumeBudget -Path $Path -RequiredBytes $required }
+    catch { throw (Get-CoworkerText -Key 'backup.noSpace' -Arguments @($Path, [math]::Ceiling($required / 1MB))) }
+}
+
+function Invoke-CoworkerMainBackup {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Generation,
+        [Parameter(Mandatory)] [string] $MainDatabasePath,
+        [Parameter(Mandatory)] [string] $BackupPath
+    )
+    New-CoworkerProtectedDirectory -Path $script:CoworkerProtectedStateRoot | Out-Null
+    $folder = Get-CoworkerMainBackupFolder
+    New-CoworkerProtectedDirectory -Path $folder | Out-Null
+    # The lock proves no other copy is running, so any partial file here was abandoned.
+    Remove-CoworkerBackupPartialFiles -Folder $folder
+    Assert-CoworkerMainBackupSpace -Path $folder -DatabasePath $MainDatabasePath
+    Write-CoworkerText -Key 'backup.started' -Color 'Cyan'
+    try {
+        Invoke-CoworkerKeeperBackupCommand -KeeperPath (Join-Path $Generation.Root $script:ManagerKeeperBinaryName) `
+            -SourcePath $MainDatabasePath -DestinationPath $BackupPath
+        $copy = Get-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $copy -or $copy.Length -le 0) {
+            throw (Get-CoworkerText -Key 'backup.empty' -Arguments @($BackupPath))
+        }
+        Write-CoworkerText -Key 'backup.saved' -Arguments @($BackupPath, [math]::Round($copy.Length / 1MB)) -Color 'Green'
     }
-    else {
-        Assert-CoworkerPlainBackupCopy -BackupPath $Path -SourcePath $SourcePath -Label $Label
-    }
-    $item = Get-Item -LiteralPath $canonical -Force
-    return [ordered]@{
-        Path         = $canonical
-        Sha256       = (Get-FileHash -LiteralPath $canonical -Algorithm SHA256).Hash.ToLowerInvariant()
-        Length       = [long]$item.Length
-        LastWriteUtc = $item.LastWriteTimeUtc.ToString('o')
+    finally {
+        Remove-CoworkerBackupPartialFiles -Folder $folder -FileName (Split-Path -Leaf $BackupPath)
     }
 }
 
@@ -1459,10 +1492,9 @@ function Assert-CoworkerInstallDestination {
         [Parameter(Mandatory)] [string] $IncumbentAppPort,
         [switch] $ShowWarnings
     )
-    $mainBytes = [long](Get-Item -LiteralPath $MainDatabasePath -Force).Length
-    $walPath = "$MainDatabasePath-wal"
-    $walBytes = if (Test-Path -LiteralPath $walPath -PathType Leaf) { [long](Get-Item -LiteralPath $walPath -Force).Length } else { 0L }
-    $requiredBytes = Get-CoworkerRequiredStagingBytes -DatabaseBytes $mainBytes -WalBytes $walBytes
+    $copyBudget = Get-CoworkerMainCopyBudgetBytes -DatabasePath $MainDatabasePath
+    # The install backup lands on the state root; on the same volume it spends the same free space as sync staging.
+    $requiredBytes = if (Test-CoworkerSameDriveRoot -Left $Layout.ConfigRoot -Right $script:CoworkerProtectedStateRoot) { $copyBudget * 2 } else { $copyBudget }
     $freeBytes = Get-CoworkerAvailableFreeBytes -Path $Layout.ConfigRoot
     $freeBytesKnown = ($null -ne $freeBytes)
     $portInUse = [bool](Test-CoworkerPortListener -Port $Layout.Port)
@@ -1523,8 +1555,6 @@ function Get-CoworkerInstallSnapshot {
         [Parameter(Mandatory)] [pscustomobject] $Inspection,
         [Parameter(Mandatory)] [string] $MainDatabasePath,
         [Parameter(Mandatory)] [pscustomobject] $MainFolderApproved,
-        [Parameter(Mandatory)] $MainBackupApproved,
-        [Parameter(Mandatory)] $CreditManagerBackupApproved,
         [Parameter(Mandatory)] [string] $ScopeCanonical,
         [Parameter(Mandatory)] [string] $PricingModel
     )
@@ -1534,11 +1564,6 @@ function Get-CoworkerInstallSnapshot {
     # The folder listing and ACL shown at the Read approval must still hold; a change refuses here.
     $mainFolderNow = Get-CoworkerMainFolderFact -DatabasePath $MainDatabasePath
     Assert-CoworkerMainFolderUnchanged -Approved $MainFolderApproved -Current $mainFolderNow
-    # Each backup is re-read now and must match the fact captured immediately before its approval.
-    $mainBackupNow = Get-CoworkerBackupFact -Path $MainBackupApproved.Path -SourcePath $MainDatabasePath -Label 'Main database backup' -SqliteDatabase
-    Assert-CoworkerBackupFactUnchanged -Approved $MainBackupApproved -Current $mainBackupNow -Label 'Main database backup'
-    $creditBackupNow = Get-CoworkerBackupFact -Path $CreditManagerBackupApproved.Path -SourcePath $MainDatabasePath -Label 'Credit Manager backup'
-    Assert-CoworkerBackupFactUnchanged -Approved $CreditManagerBackupApproved -Current $creditBackupNow -Label 'Credit Manager backup'
     return [ordered]@{
         PackageTag              = $Generation.Tag
         PackageSha256           = $Generation.PackageSha256
@@ -1559,8 +1584,6 @@ function Get-CoworkerInstallSnapshot {
         MainDatabasePath        = $MainDatabasePath
         MainDatabaseFolderNames = @($mainFolderNow.Names)
         MainDatabaseFolderAcl   = $mainFolderNow.Acl
-        MainBackup              = $mainBackupNow
-        CreditManagerBackup     = $creditBackupNow
         NetworkScope            = $ScopeCanonical
         PricingModel            = $PricingModel
         Port                    = $Layout.Port
@@ -3316,6 +3339,9 @@ function Invoke-CoworkerGuidedInstall {
         Write-Host ''
         Write-CoworkerText -Key 'guided.why'
         Write-Host (Get-CoworkerText -Key 'guided.keep')
+        $copyFootprint = Get-CoworkerMainDatabaseFootprint -DatabasePath $locations.MainDatabase
+        Write-Host (Get-CoworkerText -Key 'guided.backup' -Arguments @(
+                [math]::Round(($copyFootprint.DatabaseBytes + $copyFootprint.WalBytes) / 1MB), (Get-CoworkerMainBackupFolder)))
         Write-Host (Get-CoworkerText -Key 'guided.create' -Arguments @($Layout.ServiceName, $Layout.AppRoot, $Layout.ConfigRoot))
         Write-Host (Get-CoworkerText -Key 'guided.grant')
         Write-Host (Get-CoworkerText -Key 'guided.open' -Arguments @($Layout.Port))
@@ -3355,17 +3381,9 @@ function Invoke-CoworkerGuidedInstall {
         if ($foreignSummary) { Write-CoworkerText -Key 'guided.exposureWarn' -Arguments @($foreignSummary) -Color 'Yellow' }
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.scopeQ' -Arguments @($Layout.Port, $scope.Canonical))
 
-        Write-CoworkerText -Key 'guided.backupIntro'
-        # Each backup is captured as an immutable fact immediately before its own approval.
-        $mainBackupApproved = Get-CoworkerBackupFact -Path (Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'guided.mainBackupPrompt')) `
-            -SourcePath $mainDatabase -Label 'Main database backup' -SqliteDatabase
-        Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.mainBackupQ')
-        $mainBackup = $mainBackupApproved.Path
-        $creditBackup = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'guided.creditPrompt')
-        if (-not (Test-Path -LiteralPath $creditBackup)) { throw (Get-CoworkerText -Key 'guided.creditMissing' -Arguments @($creditBackup)) }
-        $creditBackupApproved = Get-CoworkerBackupFact -Path $creditBackup -SourcePath $mainDatabase -Label 'Credit Manager backup'
-        Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.creditQ')
-        $creditBackup = $creditBackupApproved.Path
+        Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.windowQ')
+        # Space is checked before any secret is asked, so a short volume costs the operator no typing.
+        Assert-CoworkerMainBackupSpace -Path $script:CoworkerProtectedStateRoot -DatabasePath $locations.MainDatabase
 
         $pricingModel = Read-CoworkerPricingModel
         Write-CoworkerText -Key 'secret.keyNote'
@@ -3385,22 +3403,22 @@ function Invoke-CoworkerGuidedInstall {
             throw (Get-CoworkerText -Key 'secret.loginInvalid')
         }
 
+        # Built last so the file name carries the time of the review; the copy is created only after INSTALL.
+        $mainBackupPath = Join-Path (Get-CoworkerMainBackupFolder) ('app-' + [DateTime]::UtcNow.ToString('yyyyMMdd\THHmmss\Z') + '.db')
         $approved = @{
             Scope = $scope.Canonical; Model = $pricingModel; MainDatabase = $mainDatabase
-            MainBackup = $mainBackup; CreditBackup = $creditBackup
-            MainBackupApproved = $mainBackupApproved; CreditBackupApproved = $creditBackupApproved
-            MainFolderApproved = $mainFolderApproved
+            MainFolderApproved = $mainFolderApproved; MainBackupPath = $mainBackupPath
         }
         $reviewSnapshot = Get-CoworkerInstallSnapshot -Layout $Layout -Generation $Generation -Status $status -Inspection $inspection `
-            -MainDatabasePath $mainDatabase -MainFolderApproved $mainFolderApproved -MainBackupApproved $mainBackupApproved `
-            -CreditManagerBackupApproved $creditBackupApproved -ScopeCanonical $scope.Canonical -PricingModel $pricingModel
+            -MainDatabasePath $mainDatabase -MainFolderApproved $mainFolderApproved `
+            -ScopeCanonical $scope.Canonical -PricingModel $pricingModel
         $fingerprint = Get-CoworkerSnapshotFingerprint -Snapshot $reviewSnapshot
 
         Write-Host ''
         Write-CoworkerText -Key 'review.heading' -Arguments @($fingerprint) -Color 'Cyan'
         Write-CoworkerText -Key 'guided.fingerprintNote'
         Write-CoworkerText -Key 'review.summary' -Arguments @($Package.Tag, $scope.Canonical, $scope.RangeCount, $scope.Count, $pricingModel)
-        Write-CoworkerText -Key 'review.db' -Arguments @($mainDatabase, $mainBackup)
+        Write-CoworkerText -Key 'review.db' -Arguments @($mainDatabase, $mainBackupPath)
         $typed = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'review.installQ')
         if ($typed -cne 'INSTALL') { throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'review.installBad')) }
 
@@ -3438,14 +3456,16 @@ function Invoke-CoworkerInstallExecution {
         $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
         $inspection = Get-CoworkerInstallInspection -Layout $Layout -ParserPath (Get-CoworkerBundledParserPath -Generation $Generation)
         $currentSnapshot = Get-CoworkerInstallSnapshot -Layout $Layout -Generation $Generation -Status $status -Inspection $inspection `
-            -MainDatabasePath $Approved.MainDatabase -MainFolderApproved $Approved.MainFolderApproved -MainBackupApproved $Approved.MainBackupApproved `
-            -CreditManagerBackupApproved $Approved.CreditBackupApproved -ScopeCanonical $Approved.Scope -PricingModel $Approved.Model
+            -MainDatabasePath $Approved.MainDatabase -MainFolderApproved $Approved.MainFolderApproved `
+            -ScopeCanonical $Approved.Scope -PricingModel $Approved.Model
         if ((Get-CoworkerSnapshotFingerprint -Snapshot $currentSnapshot) -cne $ReviewFingerprint) {
             Write-CoworkerText -Key 'drift.values' -Color 'Red'
             return 1
         }
         Assert-CoworkerInstallDestination -Layout $Layout -MainDatabasePath $Approved.MainDatabase `
             -IncumbentWorkDir $inspection.IncumbentWorkDir -IncumbentAppPort $inspection.IncumbentAppPort
+
+        Invoke-CoworkerMainBackup -Generation $Generation -MainDatabasePath $Approved.MainDatabase -BackupPath $Approved.MainBackupPath
 
         $intent = @{
             State = 'intent'; Operation = 'install'; Tag = $Package.Tag; PackageSha256 = $Package.Sha256

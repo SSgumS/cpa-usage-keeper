@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"cpa-usage-keeper/internal/app"
+	"cpa-usage-keeper/internal/backup"
 	"cpa-usage-keeper/internal/logging"
 	"cpa-usage-keeper/internal/version"
 	"github.com/sirupsen/logrus"
@@ -19,6 +20,8 @@ func main() {
 
 	envFile := flag.String("env", "", "path to env file")
 	appHost := flag.String("host", "", "listen host (overrides APP_HOST)")
+	backupSourcePath := flag.String("backup-database", "", "copy this database to --backup-output and exit")
+	backupOutputPath := flag.String("backup-output", "", "destination file for --backup-database")
 	var showVersion bool
 	flag.BoolVar(&showVersion, "v", false, "print version and exit")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
@@ -26,6 +29,13 @@ func main() {
 	if showVersion {
 		fmt.Println(version.Version)
 		return
+	}
+	if *backupSourcePath != "" || *backupOutputPath != "" {
+		if *backupSourcePath == "" || *backupOutputPath == "" {
+			fmt.Fprintln(os.Stderr, "--backup-database and --backup-output must be given together")
+			os.Exit(2)
+		}
+		os.Exit(runDatabaseBackup(*backupSourcePath, *backupOutputPath))
 	}
 
 	application, err := app.NewWithOptions(app.Options{EnvFile: *envFile, AppHost: *appHost})
@@ -44,4 +54,15 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+// 备份命令不初始化应用，因此不需要 env 文件；Ctrl+C 通过取消 ctx 清理未完成的副本。
+func runDatabaseBackup(sourcePath, outputPath string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := backup.CopyDatabaseFile(ctx, sourcePath, outputPath); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }

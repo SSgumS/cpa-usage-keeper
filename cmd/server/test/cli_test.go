@@ -2,6 +2,7 @@ package test
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 func TestCLI(t *testing.T) {
@@ -70,6 +73,76 @@ func TestCLI(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("database backup flags", func(t *testing.T) {
+		sourcePath := filepath.Join(t.TempDir(), "app.db")
+		createBackupSourceDatabase(t, sourcePath)
+
+		t.Run("copies the database and exits zero", func(t *testing.T) {
+			outputPath := filepath.Join(t.TempDir(), "copy.db")
+			command := exec.Command(binaryPath, "--backup-database", sourcePath, "--backup-output", outputPath)
+			command.Dir = t.TempDir()
+			command.Env = []string{}
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("run backup: %v\n%s", err, output)
+			}
+			db, err := sql.Open("sqlite3", outputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var count int
+			if err := db.QueryRow(`SELECT count(*) FROM records`).Scan(&count); err != nil {
+				t.Fatalf("count copied records: %v", err)
+			}
+			if count != 1 {
+				t.Fatalf("copied record count = %d, want 1", count)
+			}
+		})
+
+		t.Run("requires both flags", func(t *testing.T) {
+			for _, args := range [][]string{
+				{"--backup-database", sourcePath},
+				{"--backup-output", filepath.Join(t.TempDir(), "copy.db")},
+			} {
+				command := exec.Command(binaryPath, args...)
+				command.Dir = t.TempDir()
+				command.Env = []string{}
+				var stderr bytes.Buffer
+				command.Stderr = &stderr
+				err := command.Run()
+				exitErr, ok := err.(*exec.ExitError)
+				if !ok || exitErr.ExitCode() != 2 {
+					t.Fatalf("run %v: expected exit code 2, got %v", args, err)
+				}
+				if !strings.Contains(stderr.String(), "--backup-database and --backup-output must be given together") {
+					t.Fatalf("run %v: unexpected stderr %q", args, stderr.String())
+				}
+			}
+		})
+
+		t.Run("reports a failed copy on one stderr line and exits one", func(t *testing.T) {
+			outputPath := filepath.Join(t.TempDir(), "copy.db")
+			missingSource := filepath.Join(t.TempDir(), "missing.db")
+			command := exec.Command(binaryPath, "--backup-database", missingSource, "--backup-output", outputPath)
+			command.Dir = t.TempDir()
+			command.Env = []string{}
+			var stderr bytes.Buffer
+			command.Stderr = &stderr
+			err := command.Run()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit code 1 for missing source, got %v", err)
+			}
+			message := strings.TrimSpace(stderr.String())
+			if message == "" || strings.Contains(message, "\n") {
+				t.Fatalf("expected one stderr line, got %q", stderr.String())
+			}
+			if _, statErr := os.Stat(outputPath); !os.IsNotExist(statErr) {
+				t.Fatalf("expected no output file after failed copy, stat error = %v", statErr)
+			}
+		})
 	})
 
 	t.Run("host flag", func(t *testing.T) {
@@ -142,6 +215,21 @@ func TestCLI(t *testing.T) {
 			}
 		}
 	})
+}
+
+func createBackupSourceDatabase(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO records (name) VALUES ('source')`); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func buildCLI(t *testing.T) string {

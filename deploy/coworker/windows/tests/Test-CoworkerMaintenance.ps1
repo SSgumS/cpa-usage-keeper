@@ -732,12 +732,6 @@ Check 'WinSW identifier is read from winsw.xml; missing or unparseable files yie
     Expect ((Get-CoworkerWinSwIdentifier -AppRoot $folder) -ceq '') 'malformed winsw.xml produced an identifier'
 }
 
-Check 'backup facts: a changed fact refuses, an identical fact passes' {
-    $approved = [pscustomobject]@{ Path = 'C:\x\b.db'; Sha256 = ('a' * 64); Length = 10; LastWriteUtc = '2026-12-16T00:00:00.0000000Z' }
-    Assert-CoworkerBackupFactUnchanged -Approved $approved -Current ([pscustomobject]@{ Path = 'C:\x\b.db'; Sha256 = ('a' * 64); Length = 10; LastWriteUtc = '2026-12-16T00:00:00.0000000Z' }) -Label 'Backup'
-    Expect-Throw -Body { Assert-CoworkerBackupFactUnchanged -Approved $approved -Current ([pscustomobject]@{ Path = 'C:\x\b.db'; Sha256 = ('b' * 64); Length = 10; LastWriteUtc = '2026-12-16T00:00:00.0000000Z' }) -Label 'Backup' } -Pattern 'changed after it was approved'
-}
-
 Check 'removal ownership: a started removal does not prove an absent service' {
     $receipt = [pscustomobject]@{ State = 'removing'; Operation = 'removal'; Step = 'started'; ServiceName = $layout.ServiceName; AppRoot = $layout.AppRoot; ConfigRoot = $layout.ConfigRoot }
     Expect ((Get-CoworkerRemovalOwnership -Layout $layout -Receipt $receipt -ServiceState 'Absent' -TrustState 'NotApplicable') -ceq 'Unproven') 'started removal proved an absent service'

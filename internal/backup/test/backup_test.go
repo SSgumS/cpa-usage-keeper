@@ -376,6 +376,212 @@ func TestCleanupIgnoresMissingDirectory(t *testing.T) {
 	}
 }
 
+func TestCopyDatabaseFileCopiesLiveWALWithUncheckpointedRows(t *testing.T) {
+	sourcePath := filepath.Join(t.TempDir(), "app.db")
+	writerDB := openTestSQLiteDB(t, sourcePath)
+	mustExec(t, writerDB, `PRAGMA journal_mode=WAL`)
+	mustExec(t, writerDB, `CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	mustExec(t, writerDB, `INSERT INTO records (name) VALUES ('first'), ('second')`)
+	if _, err := os.Stat(sourcePath + "-wal"); err != nil {
+		t.Fatalf("expected committed rows in a live WAL beside the source: %v", err)
+	}
+	backupDir := t.TempDir()
+	destPath := filepath.Join(backupDir, "app-20260416T123456Z.db")
+
+	if err := backup.CopyDatabaseFile(context.Background(), sourcePath, destPath); err != nil {
+		t.Fatalf("CopyDatabaseFile returned error: %v", err)
+	}
+
+	assertDirectoryNames(t, backupDir, "app-20260416T123456Z.db")
+	assertRecordCount(t, destPath, 2)
+}
+
+func TestCopyDatabaseFileCopiesClosedDatabase(t *testing.T) {
+	sourcePath := filepath.Join(t.TempDir(), "app.db")
+	sourceDB, err := sql.Open("sqlite3", sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, sourceDB, `CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	mustExec(t, sourceDB, `INSERT INTO records (name) VALUES ('only')`)
+	if err := sourceDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backupDir := t.TempDir()
+	destPath := filepath.Join(backupDir, "copy.db")
+
+	if err := backup.CopyDatabaseFile(context.Background(), sourcePath, destPath); err != nil {
+		t.Fatalf("CopyDatabaseFile returned error: %v", err)
+	}
+
+	assertDirectoryNames(t, backupDir, "copy.db")
+	assertRecordCount(t, destPath, 1)
+}
+
+func TestCopyDatabaseFileAcceptsSpacesAndHashInPaths(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "main folder #1")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sourcePath := filepath.Join(root, "app #1.db")
+	sourceDB := openTestSQLiteDB(t, sourcePath)
+	mustExec(t, sourceDB, `CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	mustExec(t, sourceDB, `INSERT INTO records (name) VALUES ('hashed')`)
+	destPath := filepath.Join(root, "copy #2.db")
+
+	if err := backup.CopyDatabaseFile(context.Background(), sourcePath, destPath); err != nil {
+		t.Fatalf("CopyDatabaseFile returned error: %v", err)
+	}
+
+	assertRecordCount(t, destPath, 1)
+}
+
+func TestCopyDatabaseFileMissingSourceIsNotCreated(t *testing.T) {
+	backupDir := t.TempDir()
+	sourcePath := filepath.Join(t.TempDir(), "missing.db")
+
+	if err := backup.CopyDatabaseFile(context.Background(), sourcePath, filepath.Join(backupDir, "copy.db")); err == nil {
+		t.Fatal("expected missing source to fail")
+	}
+
+	if _, err := os.Stat(sourcePath); !os.IsNotExist(err) {
+		t.Fatalf("expected missing source to stay missing, stat error = %v", err)
+	}
+	assertDirectoryNames(t, backupDir)
+}
+
+func TestCopyDatabaseFileRejectsNonSQLiteSource(t *testing.T) {
+	sourcePath := filepath.Join(t.TempDir(), "not-a-database.db")
+	if err := os.WriteFile(sourcePath, []byte(strings.Repeat("x", 4096)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backupDir := t.TempDir()
+
+	if err := backup.CopyDatabaseFile(context.Background(), sourcePath, filepath.Join(backupDir, "copy.db")); err == nil {
+		t.Fatal("expected non-SQLite source to fail")
+	}
+
+	assertDirectoryNames(t, backupDir)
+}
+
+func TestCopyDatabaseFileLeavesExistingDestinationUntouched(t *testing.T) {
+	sourcePath := filepath.Join(t.TempDir(), "app.db")
+	sourceDB := openTestSQLiteDB(t, sourcePath)
+	mustExec(t, sourceDB, `CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	backupDir := t.TempDir()
+	destPath := filepath.Join(backupDir, "copy.db")
+	if err := os.WriteFile(destPath, []byte("previous copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := backup.CopyDatabaseFile(context.Background(), sourcePath, destPath); err == nil {
+		t.Fatal("expected existing destination to fail")
+	}
+
+	content, err := os.ReadFile(destPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "previous copy" {
+		t.Fatalf("existing destination was modified: %q", content)
+	}
+	assertDirectoryNames(t, backupDir, "copy.db")
+}
+
+func TestCopyDatabaseFileCancelledContextLeavesNoFiles(t *testing.T) {
+	sourcePath := filepath.Join(t.TempDir(), "app.db")
+	sourceDB := openTestSQLiteDB(t, sourcePath)
+	mustExec(t, sourceDB, `CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	backupDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := backup.CopyDatabaseFile(ctx, sourcePath, filepath.Join(backupDir, "copy.db"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CopyDatabaseFile error = %v, want context canceled", err)
+	}
+
+	assertDirectoryNames(t, backupDir)
+}
+
+func TestCopyDatabaseFileRejectsDamagedPage(t *testing.T) {
+	sourcePath := filepath.Join(t.TempDir(), "app.db")
+	sourceDB := openTestSQLiteDB(t, sourcePath)
+	mustExec(t, sourceDB, `CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
+	mustExec(t, sourceDB, `CREATE INDEX records_name ON records(name)`)
+	mustExec(t, sourceDB, `INSERT INTO records (name) VALUES ('alpha'), ('beta'), ('gamma')`)
+	var indexRootPage, pageSize int
+	if err := sourceDB.QueryRow(`SELECT rootpage FROM sqlite_master WHERE name = 'records_name'`).Scan(&indexRootPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceDB.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	damagePageType(t, sourcePath, indexRootPage, pageSize)
+	backupDir := t.TempDir()
+
+	err := backup.CopyDatabaseFile(context.Background(), sourcePath, filepath.Join(backupDir, "copy.db"))
+	if err == nil || !strings.Contains(err.Error(), "integrity") {
+		t.Fatalf("CopyDatabaseFile error = %v, want integrity failure", err)
+	}
+
+	assertDirectoryNames(t, backupDir)
+}
+
+func damagePageType(t *testing.T, path string, pageNumber, pageSize int) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	// B-tree 页首字节是页类型；写入 0 使 integrity_check 报告无效页，而 SQLite 的 backup 步骤仍按页复制。
+	if _, err := file.WriteAt([]byte{0}, int64(pageNumber-1)*int64(pageSize)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustExec(t *testing.T, db *sql.DB, query string) {
+	t.Helper()
+	if _, err := db.Exec(query); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func assertDirectoryNames(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("directory %s entries = %v, want %v", dir, got, want)
+	}
+}
+
+func assertRecordCount(t *testing.T, path string, want int) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var got int
+	if err := db.QueryRow(`SELECT count(*) FROM records`).Scan(&got); err != nil {
+		t.Fatalf("count records in %s: %v", path, err)
+	}
+	if got != want {
+		t.Fatalf("record count = %d, want %d", got, want)
+	}
+}
+
 func openTestSQLiteDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite3", path)
