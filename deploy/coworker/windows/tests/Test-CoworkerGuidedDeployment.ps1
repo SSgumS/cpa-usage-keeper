@@ -2153,7 +2153,9 @@ Check 'Main database backup: an install failure after a good copy exits 2 and ke
 Check 'Main database backup: an abandoned partial copy is swept and an older copy is kept' {
     $fixture = New-HappyFixture -Name 'backup-sweep'
     $folder = Get-CoworkerMainBackupFolder
-    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    # The first copy creates the folder: on Windows a folder with inherited rules is refused.
+    Invoke-CoworkerMainBackup -Generation $script:mock.Generation -MainDatabasePath $fixture.MainDatabase `
+        -BackupPath (Join-Path $folder 'app-20260101T000000Z.db') 6>$null
     [IO.File]::WriteAllText((Join-Path $folder 'app-20260101T000000Z.db'), 'older copy')
     [IO.File]::WriteAllText((Join-Path $folder 'app-20260101T000000Z.db.partial'), 'abandoned')
     $destination = Join-Path $folder 'app-20260102T000000Z.db'
