@@ -391,7 +391,11 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Repair-CoworkerStateRoot -Path $ownerShaped -StateRoot $ownerShaped
             Assert-CoworkerProtectedDirectoryAtPath -Path $ownerShaped
             # The child inherits the protected shape, which drops a non-elevated user's own access to it.
-            if ($isElevated) { Assert-CoworkerProtectedDirectoryAtPath -Path $stagingChild }
+            if ($isElevated) {
+                $childSids = @((Get-Acl -LiteralPath $stagingChild).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                        ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ','
+                Expect ($childSids -ceq 'S-1-5-18,S-1-5-32-544') "staging subfolder kept other principals: $childSids"
+            }
         }
         finally { icacls.exe $ownerShaped /reset /T /C | Out-Null }
 
@@ -1287,7 +1291,7 @@ function sc.exe { $global:LASTEXITCODE = [int]$env:STUB_SC_EXIT }
         Expect ((Get-CoworkerConfigRootRisks -Path 'D:\data\.cpa-usage-keeper-coworker' -ProfileSnapshot $unknownProfiles).Key -notcontains 'loc.warn.configRootVolumeRoot') 'a data folder on a drive root drew the whole-drive warning'
     }
     Check 'links: a link on the Main database or the incumbent .env is reported as a reading link' {
-        $seam = { param([string] $Path) if ($Path -like '*app.db') { return '/srv/work/app.db' } if ($Path -like '*/.env') { return '/srv/incumbent/.env' } return '' }
+        $seam = { param([string] $Path) if ($Path -like '*app.db') { return '/srv/work/app.db' } if ($Path -like '*.env') { return '/srv/incumbent/.env' } return '' }
         Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerReparseComponent' = $seam } -Body {
             $profiles = [pscustomobject]@{ Known = $true; Paths = @(); Reason = '' }
             $mainKeys = @((Get-CoworkerMainDatabaseRisks -Path '/srv/work/app.db' -IncumbentWorkDir '/srv/work' -ProfileSnapshot $profiles).Key)
@@ -1382,7 +1386,8 @@ function sc.exe { $global:LASTEXITCODE = [int]$env:STUB_SC_EXIT }
     Check 'locations record: a non-standard AppRoot name or ConfigRoot leaf reads silently' {
         Use-LocationsFixture {
             $caseDir = Join-Path $locationsFixtureRoot 'nonstandard-record'
-            New-Item -ItemType Directory -Path $caseDir | Out-Null
+            # An elevated Windows read requires the record folder to be protected, as the installer creates it.
+            New-CoworkerProtectedDirectory -Path $caseDir | Out-Null
             $recordPath = Join-Path $caseDir 'deployment-locations.json'
             $document = New-LocationsDocument -Overrides @{
                 AppRoot    = Join-Path $locationsFixtureRoot 'other-app'
