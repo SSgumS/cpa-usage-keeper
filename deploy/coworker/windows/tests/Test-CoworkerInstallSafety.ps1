@@ -392,9 +392,10 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Assert-CoworkerProtectedDirectoryAtPath -Path $ownerShaped
             # The child inherits the protected shape, which drops a non-elevated user's own access to it.
             if ($isElevated) {
-                $childSids = @((Get-Acl -LiteralPath $stagingChild).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
-                        ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ','
-                Expect ($childSids -ceq 'S-1-5-18,S-1-5-32-544') "staging subfolder kept other principals: $childSids"
+                $childRules = @((Get-Acl -LiteralPath $stagingChild).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+                $seen = @($childRules | ForEach-Object { '{0} inherited={1}' -f $_.IdentityReference.Value, $_.IsInherited }) -join '; '
+                $inherited = @($childRules | Where-Object IsInherited | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ','
+                Expect ($inherited -ceq 'S-1-5-18,S-1-5-32-544') "staging subfolder did not inherit the protected shape: $seen"
             }
         }
         finally { icacls.exe $ownerShaped /reset /T /C | Out-Null }
