@@ -177,7 +177,7 @@ function New-FirewallRuleFixture {
         [string] $Direction = 'Inbound',
         [string] $Action = 'Allow',
         [string] $Enabled = 'True',
-        [string] $Profile = 'Private',
+        [string] $Profile = 'Domain, Private',
         [string] $Protocol = 'TCP',
         [string] $LocalPort = '8319',
         [string[]] $RemoteAddress = @('192.168.10.20'),
@@ -422,7 +422,8 @@ Check 'Main database: SQLite header, own database, and backup copy checks' {
     Expect ((Assert-CoworkerMainDatabaseChoice -Path $good -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $good)) 'valid source refused'
     $plain = Join-Path $root 'plain.txt'
     [IO.File]::WriteAllText($plain, 'hello')
-    Expect-Throw { Assert-CoworkerMainDatabaseChoice -Path $plain -Layout $layout } 'SQLite header'
+    Expect ((Assert-CoworkerMainDatabaseChoice -Path $plain -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $plain)) 'non-SQLite source refused'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $plain -IncumbentWorkDir $root).Key -contains 'loc.warn.mainNotSqlite') 'non-SQLite source not reported'
     Expect-Throw { Assert-CoworkerBackupCopy -BackupPath $good -SourcePath $good -Label 'backup' } 'separate copy'
     $empty = Join-Path $root 'empty.db'
     [IO.File]::WriteAllBytes($empty, [byte[]]::new(0))
@@ -540,6 +541,19 @@ Check 'verified package: tampered bundle or keeper, missing inventory, wrong gen
 # implementations for this test process only. Every mock records what it saw.
 # ---------------------------------------------------------------------------
 $script:mock = @{}
+function Invoke-WithGuidedSeams {
+    param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
+    $saved = @{}
+    foreach ($name in $Seams.Keys) {
+        $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
+        Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
+    }
+    try { return (& $Body) }
+    finally {
+        foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
+    }
+}
+
 function Reset-Mocks {
     $script:mock = @{
         ServicePresence = 'Absent'; ServiceRunState = 'Stopped'; Journal = $null; Receipt = $null
@@ -551,7 +565,7 @@ function Reset-Mocks {
         PricingJson = ''; PricingCalls = [System.Collections.Generic.List[object]]::new()
         LockEnters = 0; LockDepth = 0; Answers = [System.Collections.Generic.Queue[object]]::new()
         Prompts = [System.Collections.Generic.List[string]]::new(); ReadyOk = $true; ReadyCalls = 0
-        Acl = 'acl-initial'; Identity = $null; Generation = $null
+        Acl = 'acl-initial'; Identity = $null; Generation = $null; AclFacts = $null
     }
     $global:CoworkerStubInstallCalls = [System.Collections.Generic.List[object]]::new()
     $global:CoworkerStubInstalled = $false
@@ -584,7 +598,6 @@ function Save-CoworkerProtectedNetworkScope {
     $script:mock.SavedScopes.Add([string]$Scope.Canonical)
     $script:mock.Scope = ConvertTo-CoworkerNetworkScope -Text $Scope.Canonical
 }
-function Get-CoworkerConnectedIPv4Adapters { return , @($script:mock.Adapters) }
 function Get-CoworkerForeignExposure {
     [CmdletBinding()]
     param([int] $Port, [string] $AllowedRemoteAddress)
@@ -598,7 +611,11 @@ function New-ExposureHits {
 function Get-CoworkerAvailableFreeBytes { param([string] $Path) return [long]$script:mock.FreeBytes }
 function Get-CoworkerProfileListPaths { return @($script:mock.ProfileParent) }
 # The runner's temp folder is writable by its own user, so the real app-folder ACL check would refuse every fixture; decision logic stays real.
-function Get-CoworkerAppRootAclFacts { param([string] $Path) return @([pscustomobject]@{ Path = $Path; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
+function Get-CoworkerAppRootAclFacts {
+    param([string] $Path)
+    if ($null -ne $script:mock.AclFacts) { return @($script:mock.AclFacts) }
+    return @([pscustomobject]@{ Path = $Path; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() })
+}
 function Test-CoworkerPortListener { param([int] $Port) return [bool]$script:mock.PortInUse }
 function Read-DotenvEntries {
     param([string] $EnvFilePath, [string] $ParserPath)
@@ -692,8 +709,8 @@ function Get-NetFirewallServiceFilter {
 function New-NetFirewallRule {
     [CmdletBinding()]
     param([string] $Name, [string] $DisplayName, [string] $Direction, [string] $Protocol, $LocalPort,
-        [string[]] $RemoteAddress, [string] $Action, [string] $Profile)
-    $rule = New-FirewallRuleFixture -Name $Name -Direction $Direction -Action $Action -Profile $Profile -Protocol $Protocol `
+        [string[]] $RemoteAddress, [string] $Action, [string[]] $Profile)
+    $rule = New-FirewallRuleFixture -Name $Name -Direction $Direction -Action $Action -Profile ($Profile -join ', ') -Protocol $Protocol `
         -LocalPort "$LocalPort" -RemoteAddress $RemoteAddress
     $script:mock.FirewallRules = @($script:mock.FirewallRules) + @($rule)
     $script:mock.FirewallWrites.Add("new:$Name")
@@ -702,14 +719,14 @@ function New-NetFirewallRule {
 function Set-NetFirewallRule {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline = $true)] $InputObject, [string] $Name, [string] $Direction, [string] $Action, $Enabled,
-        [string] $Profile, [string] $Protocol, $LocalPort, [string[]] $RemoteAddress, $RemotePort, $LocalAddress)
+        [string[]] $Profile, [string] $Protocol, $LocalPort, [string[]] $RemoteAddress, $RemotePort, $LocalAddress)
     process {
         $target = if ($InputObject) { $InputObject } else { @($script:mock.FirewallRules | Where-Object { $_.Name -ceq $Name })[0] }
         $script:mock.FirewallWrites.Add("set:$($target.Name)")
         $target.Direction = $Direction
         $target.Action = $Action
         $target.Enabled = "$Enabled"
-        $target.Profile = $Profile
+        $target.Profile = $Profile -join ', '
         $target.PortFilter.Protocol = $Protocol
         $target.PortFilter.LocalPort = @($LocalPort | ForEach-Object { "$_" })
         $target.PortFilter.RemotePort = @($RemotePort | ForEach-Object { "$_" })
@@ -845,7 +862,7 @@ function New-IncumbentEnvFolder {
     return $Path
 }
 
-Check 'locations: incumbent validator refuses relative, missing, no .env, symlinked, inside own roots; accepts a valid folder' {
+Check 'locations: incumbent validator refuses relative, missing, no .env and inside own roots; warns on a symlinked folder and accepts a valid one' {
     $fixture = New-LocationFixture -Name 'locations-incumbent'
     $layout = $fixture.Layout
     $valid = New-IncumbentEnvFolder -Path (Join-Path $fixture.Root 'incumbent-ok') -WorkDir $fixture.WorkDir
@@ -862,7 +879,8 @@ Check 'locations: incumbent validator refuses relative, missing, no .env, symlin
     Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path 'relative\incumbent' -Layout $layout -ParserPath 'unused-parser.exe' } 'absolute|fully qualified'
     Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path (Join-Path $fixture.Root 'incumbent-missing') -Layout $layout -ParserPath 'unused-parser.exe' } 'not found'
     Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path $noEnv -Layout $layout -ParserPath 'unused-parser.exe' } '\.env'
-    Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path $link -Layout $layout -ParserPath 'unused-parser.exe' } 'symbolic link or junction'
+    Expect ((Get-CoworkerIncumbentRisks -Path $link).Key -contains 'loc.warn.reparsePointRead') 'a link to the incumbent folder was not reported'
+    Expect ((Assert-CoworkerIncumbentFolderChoice -Path $link -Layout $layout -ParserPath 'unused-parser.exe').Path -ceq (ConvertTo-CoworkerManagerPath -Path $link)) 'a link to the incumbent folder was refused'
     Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path $inApp -Layout $layout -ParserPath 'unused-parser.exe' } 'overlaps'
     Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path $inConfig -Layout $layout -ParserPath 'unused-parser.exe' } 'overlaps'
 
@@ -875,28 +893,35 @@ Check 'locations: incumbent validator refuses relative, missing, no .env, symlin
     finally { $script:CoworkerProtectedStateRoot = $protectedSaved }
 }
 
-Check 'locations: Main DB refuses outside WORK_DIR, reparse, non-SQLite, profile-root directory, coworker folders' {
+Check 'locations: Main DB warns on outside WORK_DIR, a link, non-SQLite and a profile-root folder; refuses coworker folders and the coworker database' {
     $fixture = New-LocationFixture -Name 'locations-main-db'
     $layout = $fixture.Layout
     $work = $fixture.WorkDir
     $good = New-SqliteFixture -Path (Join-Path $work 'app.db')
-    Expect ((Assert-CoworkerMainDatabaseLocation -Path $good -Layout $layout -IncumbentWorkDir $work) -ceq (ConvertTo-CoworkerManagerPath -Path $good)) 'valid Main database refused'
+    Expect ((Assert-CoworkerMainDatabaseLocation -Path $good -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $good)) 'valid Main database refused'
 
     $outside = New-SqliteFixture -Path (Join-Path $fixture.Root 'elsewhere/app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $outside -Layout $layout -IncumbentWorkDir $work } 'WORK_DIR'
+    Expect ((Assert-CoworkerMainDatabaseLocation -Path $outside -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $outside)) 'outside Main database refused'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $outside -IncumbentWorkDir $work).Key -contains 'loc.warn.mainOutsideWorkDir') 'outside WORK_DIR not reported'
     $link = Join-Path $work 'linked.db'
     New-Item -ItemType SymbolicLink -Path $link -Target $good | Out-Null
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $link -Layout $layout -IncumbentWorkDir $work } 'symbolic link or junction'
+    Expect ((Assert-CoworkerMainDatabaseLocation -Path $link -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $link)) 'link to another database refused'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $link -IncumbentWorkDir $work).Key -contains 'loc.warn.reparsePointRead') 'link not reported'
     $plain = Join-Path $work 'plain.db'
     [IO.File]::WriteAllText($plain, 'not sqlite')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $plain -Layout $layout -IncumbentWorkDir $work } 'SQLite header'
+    Expect ((Assert-CoworkerMainDatabaseLocation -Path $plain -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $plain)) 'non-SQLite file refused'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $plain -IncumbentWorkDir $work).Key -contains 'loc.warn.mainNotSqlite') 'non-SQLite file not reported'
     $profileDatabase = New-SqliteFixture -Path (Join-Path $fixture.ProfileParent 'app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $profileDatabase -Layout $layout -IncumbentWorkDir $fixture.ProfileParent } 'protected Windows folder'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $profileDatabase -IncumbentWorkDir $fixture.ProfileParent).Key -contains 'loc.warn.mainProtectedFolder') 'profile-root database not reported'
     $ownFolder = New-SqliteFixture -Path (Join-Path $layout.ConfigRoot 'sub/app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $ownFolder -Layout $layout -IncumbentWorkDir $fixture.ProfileParent } 'own folders'
+    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $ownFolder -Layout $layout } 'own folders'
+    $ownDatabase = New-SqliteFixture -Path (Join-Path $layout.ConfigRoot 'app.db')
+    $linkToOwn = Join-Path $work 'linked-to-own.db'
+    New-Item -ItemType SymbolicLink -Path $linkToOwn -Target $ownDatabase | Out-Null
+    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $linkToOwn -Layout $layout } 'coworker database itself'
 }
 
-Check 'locations: ConfigRoot refuses a non-ProfileList parent, wrong leaf, file, incumbent overlap; accepts valid' {
+Check 'locations: ConfigRoot accepts a non-ProfileList parent and a wrong leaf with warnings; refuses an incumbent overlap and a file' {
     $fixture = New-LocationFixture -Name 'locations-config-root'
     $layout = $fixture.Layout
     $valid = $layout.ConfigRoot
@@ -904,8 +929,11 @@ Check 'locations: ConfigRoot refuses a non-ProfileList parent, wrong leaf, file,
 
     $otherParent = Join-Path $fixture.Root 'not-a-profile'
     New-Item -ItemType Directory -Path $otherParent | Out-Null
-    Expect-Throw { Assert-CoworkerConfigRootChoice -Path (Join-Path $otherParent '.cpa-usage-keeper-coworker') -Layout $layout -IncumbentWorkDir $fixture.WorkDir } 'ProfileList'
-    Expect-Throw { Assert-CoworkerConfigRootChoice -Path (Join-Path $fixture.ProfileParent 'cpa-data') -Layout $layout -IncumbentWorkDir $fixture.WorkDir } 'must be named'
+    $outsideProfile = Join-Path $otherParent '.cpa-usage-keeper-coworker'
+    Expect ((Assert-CoworkerConfigRootChoice -Path $outsideProfile -Layout $layout -IncumbentWorkDir $fixture.WorkDir) -ceq (ConvertTo-CoworkerManagerPath -Path $outsideProfile)) 'a data folder outside a profile was refused'
+    $wrongLeaf = Join-Path $fixture.ProfileParent 'cpa-data'
+    Expect ((Assert-CoworkerConfigRootChoice -Path $wrongLeaf -Layout $layout -IncumbentWorkDir $fixture.WorkDir) -ceq (ConvertTo-CoworkerManagerPath -Path $wrongLeaf)) 'a data folder with another name was refused'
+    Expect ((Get-CoworkerConfigRootRisks -Path $wrongLeaf).Key -contains 'loc.warn.configRootName') 'wrong data folder name not reported'
 
     $incumbentOverlap = $layout | Select-Object *
     $incumbentOverlap.IncumbentAppRoot = $fixture.ProfileParent
@@ -921,73 +949,66 @@ Check 'locations: Main DB refuses a \\?\ device-prefix path before any other rul
     $fixture = New-LocationFixture -Name 'locations-main-device-prefix'
     $layout = $fixture.Layout
     $database = New-SqliteFixture -Path (Join-Path $fixture.WorkDir 'app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path ('\\?\' + $database) -Layout $layout -IncumbentWorkDir $fixture.WorkDir } 'device prefix'
+    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path ('\\?\' + $database) -Layout $layout } 'device prefix'
 }
 
 Check 'locations: Main DB refuses a \\.\ device-prefix path before any other rule' {
     $fixture = New-LocationFixture -Name 'locations-main-device-dot'
     $layout = $fixture.Layout
     $database = New-SqliteFixture -Path (Join-Path $fixture.WorkDir 'app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path ('\\.\' + $database) -Layout $layout -IncumbentWorkDir $fixture.WorkDir } 'device prefix'
+    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path ('\\.\' + $database) -Layout $layout } 'device prefix'
 }
 
-Check 'locations: Main DB refuses a WORK_DIR with a \\?\ device prefix' {
+Check 'locations: a WORK_DIR with a \\?\ device prefix is unusable, so the Main database is asked without a default' {
     $fixture = New-LocationFixture -Name 'locations-work-dir-device'
     $layout = $fixture.Layout
     $database = New-SqliteFixture -Path (Join-Path $fixture.WorkDir 'app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $database -Layout $layout -IncumbentWorkDir ('\\?\' + $fixture.WorkDir) } 'device prefix'
+    Expect ((Assert-CoworkerMainDatabaseLocation -Path $database -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $database)) 'device-prefixed WORK_DIR refused the Main database'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $database -IncumbentWorkDir ('\\?\' + $fixture.WorkDir)).Key -contains 'loc.warn.workDirUnknown') 'device-prefixed WORK_DIR not reported'
 }
 
-Check 'locations: incumbent validator refuses a WORK_DIR with a \\.\ device prefix read from the .env' {
+Check 'locations: an incumbent .env with a \\.\ device-prefixed WORK_DIR is accepted and the Main database is asked without a default' {
     $fixture = New-LocationFixture -Name 'locations-incumbent-device-work-dir'
     $layout = $fixture.Layout
     $incumbent = Join-Path $fixture.Root 'incumbent-device-work-dir'
     New-Item -ItemType Directory -Path $incumbent | Out-Null
     [IO.File]::WriteAllLines((Join-Path $incumbent '.env'), @(('WORK_DIR=//./' + ($fixture.WorkDir -replace '\\', '/')), 'APP_PORT=8317'))
-    Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path $incumbent -Layout $layout -ParserPath 'unused-parser.exe' } 'device prefix'
+    $result = Assert-CoworkerIncumbentFolderChoice -Path $incumbent -Layout $layout -ParserPath 'unused-parser.exe'
+    Expect ($result.Path -ceq (ConvertTo-CoworkerManagerPath -Path $incumbent)) 'incumbent with a device-prefixed WORK_DIR refused'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path (Join-Path $fixture.WorkDir 'app.db') -IncumbentWorkDir ([string]$result.Inspection.IncumbentWorkDir)).Key -contains 'loc.warn.workDirUnknown') 'device-prefixed WORK_DIR not reported'
 }
 
-Check 'locations: an empty incumbent WORK_DIR keeps the Main database containment rule' {
+Check 'relative WORK_DIR: the choice functions accept an app and data folder beside the current folder' {
+    $fixture = New-LocationFixture -Name 'relative-work-choice'
+    $holder = Join-Path $fixture.Root 'holder'
+    $app = Join-Path $holder 'cpa-usage-keeper-coworker'
+    $data = Join-Path $holder '.cpa-usage-keeper-coworker'
+    New-Item -ItemType Directory -Path $app -Force | Out-Null
+    Push-Location -LiteralPath $holder
+    try {
+        Expect (-not [string]::IsNullOrEmpty((Assert-CoworkerAppRootChoice -Path $app -Layout $fixture.Layout -IncumbentWorkDir '.'))) 'app folder beside the current folder was refused'
+        Expect (-not [string]::IsNullOrEmpty((Assert-CoworkerConfigRootChoice -Path $data -Layout $fixture.Layout -IncumbentWorkDir '.'))) 'data folder beside the current folder was refused'
+    }
+    finally { Pop-Location }
+}
+Check 'locations: an empty incumbent WORK_DIR accepts the Main database with a workDirUnknown warning' {
     $fixture = New-LocationFixture -Name 'locations-empty-work-dir'
     $layout = $fixture.Layout
     $good = New-SqliteFixture -Path (Join-Path $fixture.Root 'elsewhere/app.db')
-    Expect-Throw { Assert-CoworkerMainDatabaseLocation -Path $good -Layout $layout -IncumbentWorkDir '' } 'WORK_DIR'
+    Expect ((Assert-CoworkerMainDatabaseLocation -Path $good -Layout $layout) -ceq (ConvertTo-CoworkerManagerPath -Path $good)) 'Main database refused without WORK_DIR'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path $good -IncumbentWorkDir '').Key -contains 'loc.warn.workDirUnknown') 'empty WORK_DIR not reported'
 }
 
-Check 'locations: an incumbent .env without WORK_DIR is refused with the reason and the fix' {
+Check 'locations: an incumbent .env without WORK_DIR is accepted; the risk names the missing WORK_DIR' {
     $fixture = New-LocationFixture -Name 'locations-no-work-dir-validator'
     $layout = $fixture.Layout
     $noWork = Join-Path $fixture.Root 'incumbent-no-work'
     New-Item -ItemType Directory -Path $noWork | Out-Null
     [IO.File]::WriteAllLines((Join-Path $noWork '.env'), @('APP_PORT=8317'))
-    Expect-Throw { Assert-CoworkerIncumbentFolderChoice -Path $noWork -Layout $layout -ParserPath 'unused-parser.exe' } 'WORK_DIR must be set in the incumbent \.env.*set WORK_DIR'
-}
-
-Check 'guided: an incumbent .env without WORK_DIR is refused early, the Main database is never asked, and the give-up cancels with 0 before any change' {
-    $previousLanguage = $script:CoworkerActiveLanguage
-    $script:CoworkerActiveLanguage = 'en'
-    $fixture = New-HappyFixture -Name 'no-work-dir-give-up'
-    [IO.File]::WriteAllLines($fixture.EnvPath, @('APP_PORT=8317', 'OIDC_CLIENT_SECRET=CANARY-OIDC-5d2b', 'HTTPS_PROXY=http://proxy.invalid/'))
-    $noWork = Join-Path $fixture.Root 'incumbent-no-work'
-    New-Item -ItemType Directory -Path $noWork | Out-Null
-    [IO.File]::WriteAllLines((Join-Path $noWork '.env'), @('APP_PORT=8317'))
-    Set-Answers -Items @($noWork, $noWork, $noWork)
-    $output = & { Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout } *>&1
-    $text = $output | Out-String
-    $codes = @($output | Where-Object { $_ -is [int] })
-    Expect ($codes.Count -eq 1 -and $codes[0] -eq 0) "exit $($codes -join ',')"
-    Expect ($text -match 'WORK_DIR must be set in the incumbent \.env') 'reason not printed'
-    Expect ($text -match 'set WORK_DIR in that \.env') 'fix not printed'
-    Expect ($text.Contains((Get-CoworkerText -Key 'op.canceled'))) 'cancel not printed'
-    $mainPrompts = @($script:mock.Prompts | Where-Object { $_ -ceq (Get-CoworkerText -Key 'loc.mainDbPrompt') })
-    Expect ($mainPrompts.Count -eq 0) "Main database asked $($mainPrompts.Count) times"
-    Expect ($script:mock.Prompts.Count -eq 3) "asked $($script:mock.Prompts.Count) times, expected 3 incumbent attempts"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'installer called'
-    Expect ($script:mock.Receipts.Count -eq 0) 'receipt written'
-    Expect ($script:mock.SavedScopes.Count -eq 0) 'scope saved'
-    Expect ($script:mock.LockEnters -eq 0) 'operation lock taken'
-    Expect (-not (Test-Path -LiteralPath $fixture.Layout.ConfigRoot)) 'coworker data folder created'
-    $script:CoworkerActiveLanguage = $previousLanguage
+    $result = Assert-CoworkerIncumbentFolderChoice -Path $noWork -Layout $layout -ParserPath 'unused-parser.exe'
+    Expect ($result.Path -ceq (ConvertTo-CoworkerManagerPath -Path $noWork)) 'incumbent without WORK_DIR refused'
+    Expect ([string]::IsNullOrEmpty([string]$result.Inspection.IncumbentWorkDir)) 'WORK_DIR not empty'
+    Expect ((Get-CoworkerMainDatabaseRisks -Path (Join-Path $fixture.WorkDir 'app.db') -IncumbentWorkDir '').Key -contains 'loc.warn.workDirUnknown') 'missing WORK_DIR not reported'
 }
 
 Check 'resolve location: a default path with a control character is printed without it' {
@@ -1013,31 +1034,71 @@ function Invoke-LocationResolution {
     return [pscustomobject]@{ Result = $script:locationResult; Error = $script:locationError; Text = $text }
 }
 
+Check 'guided: an incumbent .env without WORK_DIR is accepted, the Main database is asked with no default, and the summary warns' {
+    Reset-Mocks
+    $previousLanguage = $script:CoworkerActiveLanguage
+    $script:CoworkerActiveLanguage = 'en'
+    $fixture = New-LocationFixture -Name 'no-work-dir-warning'
+    $noWork = Join-Path $fixture.Root 'incumbent-no-work'
+    New-Item -ItemType Directory -Path $noWork | Out-Null
+    [IO.File]::WriteAllLines((Join-Path $noWork '.env'), @('APP_PORT=8317'))
+    $typedDatabase = New-SqliteFixture -Path (Join-Path $fixture.Root 'typed-main/app.db')
+    $script:mock.Prompts.Clear()
+    Set-Answers -Items @($noWork, $typedDatabase)
+    $run = Invoke-LocationResolution -Layout $fixture.Layout -Generation ([pscustomobject]@{ BundleDir = $fixture.Root })
+    Expect ($null -eq $run.Error) "resolution failed: $($run.Error.Exception.Message)"
+    Expect ($run.Result.Layout.IncumbentAppRoot -ceq (ConvertTo-CoworkerManagerPath -Path $noWork)) 'incumbent without WORK_DIR was not accepted'
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.none'))) 'the Main database default was not shown as none'
+    $mainPrompts = @($script:mock.Prompts | Where-Object { $_ -ceq (Get-CoworkerText -Key 'loc.mainDbPrompt') })
+    Expect ($mainPrompts.Count -eq 1) "Main database asked $($mainPrompts.Count) times"
+    Expect ($run.Result.MainDatabase -ceq (ConvertTo-CoworkerManagerPath -Path $typedDatabase)) 'the typed Main database was not used'
+    $warnings = @(Get-CoworkerLocationWarnings -Locations $run.Result)
+    Expect ($warnings.Key -contains 'loc.warn.workDirUnknown') 'WORK_DIR warning missing'
+    $summary = & { Write-CoworkerLocationSummary -Summary $run.Result.Summary -Warnings $warnings } *>&1 | Out-String
+    Expect ($summary -match 'WARNING: .*WORK_DIR in the Main Keeper \.env is not set') "warning not printed in the summary: $summary"
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'installer called before approval'
+    $script:CoworkerActiveLanguage = $previousLanguage
+}
+
 Check 'reason text: every location reason and label key has English and Persian text' {
     $reasonKeys = @(
         'loc.reason.pathEmpty', 'loc.reason.pathDevicePrefix', 'loc.reason.pathUnc', 'loc.reason.pathShortName',
         'loc.reason.pathNotFullyQualified', 'loc.reason.pathNotAbsolute', 'loc.reason.reparsePoint',
         'loc.reason.incumbentNotFound', 'loc.reason.incumbentNoEnv', 'loc.reason.incumbentOverlapsAppRoot',
-        'loc.reason.incumbentOverlapsConfigRoot', 'loc.reason.incumbentOverlapsProtected', 'loc.reason.workDirMissing',
-        'loc.reason.mainSameAsOwn', 'loc.reason.mainNotFound', 'loc.reason.mainNotSqlite', 'loc.reason.mainOutsideWorkDir',
-        'loc.reason.mainInsideOwn', 'loc.reason.mainProtectedFolder', 'loc.reason.configRootName',
-        'loc.reason.configRootNotProfile', 'loc.reason.configRootParentMissing', 'loc.reason.configRootNotFolder',
-        'loc.reason.configOverlapsAppRoot', 'loc.reason.configOverlapsIncumbentApp', 'loc.reason.configOverlapsWorkDir',
-        'loc.reason.configOverlapsProtected',
-        'loc.reason.appRootName', 'loc.reason.appRootInProfile', 'loc.reason.appRootAcl', 'loc.reason.appOverlapsIncumbent',
-        'loc.reason.appOverlapsProtected', 'loc.reason.appNotFolder', 'loc.labelAppRoot', 'loc.appRootPrompt', 'loc.fixAppRoot', 'loc.heading',
+        'loc.reason.incumbentOverlapsConfigRoot', 'loc.reason.incumbentOverlapsProtected', 'loc.defaultInvalid',
+        'loc.reason.mainSameAsOwn', 'loc.reason.mainNotFound', 'loc.reason.mainInsideOwn',
+        'loc.reason.configRootNotFolder', 'loc.reason.configOverlapsAppRoot', 'loc.reason.configOverlapsIncumbentApp',
+        'loc.reason.configOverlapsWorkDir', 'loc.reason.configOverlapsProtected',
+        'loc.reason.appOverlapsIncumbent', 'loc.reason.appOverlapsProtected', 'loc.reason.appNotFolder',
+        'loc.reason.appRootForeignFile', 'loc.reason.configRootForeignDb', 'loc.reason.driveMissing',
+        'loc.warn.appRootName', 'loc.warn.appRootAcl', 'loc.warn.appRootNotEmpty',
+        'loc.warn.configRootName', 'loc.warn.configRootNotProfile', 'loc.warn.configRootVolumeRoot',
+        'loc.warn.workDirUnknown', 'loc.warn.mainNotSqlite', 'loc.warn.mainOutsideWorkDir', 'loc.warn.mainProtectedFolder',
+        'loc.warn.reparsePoint', 'loc.warn.freeSpace', 'loc.warn.freeSpaceUnknown', 'loc.warn.inspectFailed', 'loc.warning',
+        'loc.labelAppRoot', 'loc.appRootPrompt', 'loc.fixAppRoot', 'loc.heading',
         'loc.reasonLabel.incumbent', 'loc.reasonLabel.workDir', 'loc.reasonLabel.mainDb', 'loc.reasonLabel.configRoot',
         'loc.confirmNote', 'loc.confirmPrompt', 'loc.confirmInvalid'
     )
+    $reasonKeys = @($reasonKeys) + @($script:CoworkerInspectThingText.Keys | ForEach-Object { "loc.thing.$_" })
     foreach ($key in $reasonKeys) {
         Expect ($script:CoworkerTextCatalog.ContainsKey($key)) "catalog has no $key"
         Expect ([string]$script:CoworkerTextCatalog[$key]['en'] -ne '') "$key has no English text"
         Expect ([regex]::IsMatch([string]$script:CoworkerTextCatalog[$key]['fa'], '[\u0600-\u06FF]')) "$key has no Persian text"
     }
-    foreach ($key in @('loc.reason.appRootAcl', 'loc.reason.appRootName', 'guided.create', 'loc.summary', 'loc.confirmPrompt', 'loc.confirmInvalid')) {
+    Expect (-not $script:CoworkerTextCatalog.ContainsKey('loc.warn.appRootInProfile')) 'the profile warning text is still in the catalog'
+    foreach ($key in @('loc.warn.appRootAcl', 'loc.warn.appRootName', 'guided.create', 'loc.summary', 'loc.confirmPrompt', 'loc.confirmInvalid')) {
         $placeholders = { param($language) @([regex]::Matches([string]$script:CoworkerTextCatalog[$key][$language], '\{\d\}') | ForEach-Object Value | Sort-Object -Unique) -join ',' }
         Expect ((& $placeholders 'en') -ceq (& $placeholders 'fa')) "$key placeholders differ between English and Persian"
     }
+}
+
+Check 'location warnings: a Persian inspection row names the probe in Persian, and the English row matches the installer message' {
+    $risk = New-CoworkerInspectFailedRisk -Location 'AppRoot' -Thing 'appOwnerAcl' -Reason 'access denied (synthetic)'
+    $persian = Get-CoworkerLocationWarningText -Warning $risk -Language 'fa'
+    Expect ($persian -notmatch 'owner and ACL') "English probe name in a Persian row: $persian"
+    Expect ([regex]::IsMatch($persian, '[\u0600-\u06FF]')) 'Persian inspection row has no Persian text'
+    $english = Get-CoworkerLocationWarningText -Warning $risk -Language 'en'
+    Expect ($english -ceq $risk.Message) "English inspection row differs from the installer message: $english"
 }
 
 Check 'reason text: English keeps the validator wording; a Persian session prints the Persian reason' {
@@ -1080,7 +1141,6 @@ Check 'locations: a missing incumbent default shows the reason; each bad answer 
         @{ Answer = 'relative\incumbent'; Reason = 'absolute|fully qualified' }
         @{ Answer = (Join-Path $fixture.Root 'incumbent-missing'); Reason = 'not found' }
         @{ Answer = $noEnv; Reason = '\.env' }
-        @{ Answer = $link; Reason = 'symbolic link or junction' }
         @{ Answer = $inApp; Reason = 'overlaps' }
         @{ Answer = $inConfig; Reason = 'overlaps' }
     )
@@ -1126,20 +1186,27 @@ Check 'locations: give-up on each location names the checked paths and the fix, 
             Answers = @((Join-Path $tempRoot 'give-up-elsewhere/a.db'), (Join-Path $tempRoot 'give-up-elsewhere/b.db'), (Join-Path $tempRoot 'give-up-elsewhere/c.db')); FixKey = 'loc.fixMainDb'
         }
         @{
-            Name = 'configRoot'; Arrange = { param($fixture) $fixture.Layout.ConfigRoot = Join-Path $fixture.Root 'profile/cpa-data' }
-            Answers = @('relative\.cpa-usage-keeper-coworker', (Join-Path $tempRoot 'give-up-profile/cpa-data'), (Join-Path $tempRoot 'give-up-profile/nested/.cpa-usage-keeper-coworker')); FixKey = 'loc.fixConfigRoot'
+            Name = 'configRoot'
+            Arrange = { param($fixture)
+                $fixture.Layout.ConfigRoot = Join-Path $fixture.Root 'profile/.cpa-usage-keeper-coworker'
+                New-Item -ItemType Directory -Path (Split-Path -Parent $fixture.Layout.ConfigRoot) -Force | Out-Null
+                [IO.File]::WriteAllText($fixture.Layout.ConfigRoot, 'not a folder')
+            }
+            Answers = { param($fixture) @('relative\.cpa-usage-keeper-coworker', (Join-Path $fixture.Work '.cpa-usage-keeper-coworker'), $fixture.Layout.ConfigRoot) }
+            FixKey = 'loc.fixConfigRoot'
         }
     )
     foreach ($case in $cases) {
         $fixture = New-HappyFixture -Name "give-up-$($case.Name)"
         & $case.Arrange $fixture
-        Set-Answers -Items $case.Answers
+        $answers = if ($case.Answers -is [scriptblock]) { @(& $case.Answers $fixture) } else { @($case.Answers) }
+        Set-Answers -Items $answers
         $output = & { Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout } *>&1
         $text = $output | Out-String
         $codes = @($output | Where-Object { $_ -is [int] })
         Expect ($codes.Count -eq 1 -and $codes[0] -eq 0) "$($case.Name): exit $($codes -join ',')"
         Expect ($text.Contains((Get-CoworkerText -Key $case.FixKey))) "$($case.Name): fix not printed"
-        Expect ($text.Contains($case.Answers[-1])) "$($case.Name): last checked path not printed"
+        Expect ($text.Contains($answers[-1])) "$($case.Name): last checked path not printed"
         Expect ($text.Contains((Get-CoworkerText -Key 'op.canceled'))) "$($case.Name): cancel not printed"
         Expect ($script:mock.Prompts.Count -eq 3) "$($case.Name): asked $($script:mock.Prompts.Count) times"
         Expect ($global:CoworkerStubInstallCalls.Count -eq 0) "$($case.Name): installer called"
@@ -1156,6 +1223,7 @@ Check 'locations: every location prompt comes before the first approval, and non
     $fixture.Layout.IncumbentAppRoot = Join-Path $fixture.Root 'incumbent-missing'
     $fixture.Layout.IncumbentEnvPath = Join-Path $fixture.Layout.IncumbentAppRoot '.env'
     $fixture.Layout.ConfigRoot = Join-Path $fixture.Root 'profile/cpa-data'
+    [IO.File]::WriteAllText($fixture.Layout.ConfigRoot, 'not a folder')
     Set-Answers -Items @($validIncumbent, $validConfigRoot, $script:locationsAccept, 'yes', 'c')
     $output = & { Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout } *>&1
     $codes = @($output | Where-Object { $_ -is [int] })
@@ -1180,6 +1248,7 @@ Check 'locations: a valid ConfigRoot answer recomputes the install state, so ret
     New-Item -ItemType Directory -Path $validConfigRoot -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $validConfigRoot 'old-settings.env'), 'OLD=1')
     $fixture.Layout.ConfigRoot = Join-Path $fixture.Root 'profile/cpa-data'
+    [IO.File]::WriteAllText($fixture.Layout.ConfigRoot, 'not a folder')
     Set-Answers -Items @($validConfigRoot, $script:locationsAccept, 'yes', 'c')
     $output = & { Invoke-CoworkerGuidedInstall -Package $fixture.Package -Generation $script:mock.Generation -Layout $fixture.Layout } *>&1
     $text = $output | Out-String
@@ -1286,15 +1355,127 @@ Check 'folders: changing the app folder by number reprints the list and installs
 Check 'folders: an invalid replacement is refused with its reason and asked again' {
     $fixture = New-HappyFixture -Name 'folders-invalid-app'
     $alt = Join-Path $fixture.Root 'alt/cpa-usage-keeper-coworker'
-    Set-Answers -Items @('4', 'relative\cpa-usage-keeper-coworker', (Join-Path $fixture.Root 'alt/wrong-name'), $alt, $script:locationsAccept, 'c')
+    Set-Answers -Items @('4', 'relative\cpa-usage-keeper-coworker', (Join-Path $fixture.Work 'cpa-usage-keeper-coworker'), $alt, $script:locationsAccept, 'c')
     $run = Invoke-GuidedInstallEnglish -Fixture $fixture
     Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
     Expect ([regex]::Matches($run.Text, 'Refused: ').Count -eq 2) "refusals printed: $([regex]::Matches($run.Text, 'Refused: ').Count)"
     Expect ($run.Text -match 'absolute|fully qualified') 'relative path reason not printed'
-    Expect ($run.Text -match 'must be named') 'wrong name reason not printed'
+    Expect ($run.Text.Contains('Refused: ' + (Get-CoworkerText -Key 'loc.reason.appOverlapsIncumbent' -Language 'en'))) 'app folder inside WORK_DIR not refused'
     Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 3) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
     Expect ($run.Text.Contains("4) Coworker app folder: $(ConvertTo-CoworkerManagerPath -Path $alt) (entered)")) 'accepted replacement not listed'
     Expect-NoInstallChange -Context 'invalid replacement'
+}
+
+Check 'folders: a replacement with another name is accepted and its WARNING is listed under the folder' {
+    $fixture = New-HappyFixture -Name 'folders-warned-app'
+    $wrongName = Join-Path $fixture.Root 'alt/wrong-name'
+    Set-Answers -Items @('4', $wrongName, $script:locationsAccept, 'c')
+    $run = Invoke-GuidedInstallEnglish -Fixture $fixture
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text -notmatch 'Refused: ') 'a folder name warning was refused'
+    Expect ($run.Text.Contains("4) Coworker app folder: $(ConvertTo-CoworkerManagerPath -Path $wrongName) (entered)")) 'accepted replacement not listed'
+    Expect ($run.Text -match 'WARNING: The coworker app folder is not named cpa-usage-keeper-coworker') 'name warning not printed'
+}
+
+Check 'folders: an app folder in Downloads that another user can write installs with one owner WARNING and no profile WARNING' {
+    $fixture = New-HappyFixture -Name 'folders-downloads-session'
+    $profileRoot = Join-Path $fixture.Root 'Users/Fixture'
+    $parentPath = Join-Path $profileRoot 'Downloads/CPA'
+    $appPath = Join-Path $parentPath 'cpa-usage-keeper-coworker'
+    $ownerSid = 'S-1-5-21-1-2-3-1001'
+    $script:mock.ProfileParent = $profileRoot
+    $script:mock.AclFacts = @(
+        [pscustomobject]@{ Path = $appPath; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }
+        [pscustomobject]@{ Path = $parentPath; Role = 'Parent'; Owner = $ownerSid; Aces = @() }
+    )
+    # The Windows branch is evaluated only while the app folder risks run; path syntax and the rest of
+    # the flow keep the Linux fixture paths. The drive-letter rule itself is covered in InstallSafety.
+    # The wrapper names Get-CoworkerAppRootRisks, the function it wraps; it is the only seam that depends on a name.
+    $script:appRootRisksOriginal = (Get-Item -LiteralPath 'function:Get-CoworkerAppRootRisks').ScriptBlock
+    $script:appRootRisksRunning = $false
+    $windowsOnlyForRisks = { $script:appRootRisksRunning }
+    $appRootRisksWrapper = {
+        param([string] $Path, $ProfileSnapshot)
+        $script:appRootRisksRunning = $true
+        try { return (& $script:appRootRisksOriginal @PSBoundParameters) }
+        finally { $script:appRootRisksRunning = $false }
+    }
+    $incumbentPath = Split-Path -Parent $fixture.Layout.IncumbentEnvPath
+    Set-SessionAnswers -Items (@($script:menuInstall, '1', $incumbentPath, '4', $appPath) + (New-ReviewSteps -Fixture $fixture))
+    $run = Invoke-WithGuidedSeams -Seams @{ 'Test-CoworkerOnWindows' = $windowsOnlyForRisks; 'Get-CoworkerAppRootRisks' = $appRootRisksWrapper; 'Get-CoworkerCurrentUserSid' = { 'S-1-5-21-1-2-3-1000' } } -Body {
+        Invoke-GuidedSessionEnglish -Fixture $fixture
+    }
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
+    Expect ($run.Text -notmatch 'Refused: ') 'the app folder was refused'
+    Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 1) "incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
+    Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 1) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
+    $row = $run.Text.IndexOf('4) Coworker app folder:')
+    $ownerWarning = $run.Text.IndexOf('WARNING: ' + (Get-CoworkerText -Key 'loc.warn.appRootAcl' -Arguments @($parentPath, $ownerSid) -Language 'en'))
+    Expect ($row -ge 0 -and $ownerWarning -gt $row) 'owner WARNING not printed under row 4'
+    Expect (-not $run.Text.Contains('inside a Windows user profile')) 'a profile WARNING is still printed'
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.AppRoot -ceq (ConvertTo-CoworkerManagerPath -Path $appPath)) "installer AppRoot was $($global:CoworkerStubInstallCalls[0].Parameters.AppRoot)"
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.SuppressLocationWarnings -eq $true) 'controller did not tell the installer its warnings were already shown'
+}
+
+Check 'default Main database: a relative incumbent WORK_DIR shows no default, even when the current folder holds the database' {
+    $fixture = New-HappyFixture -Name 'folders-relative-default'
+    $folder = Join-Path $fixture.Root 'cwd'
+    New-Item -ItemType Directory -Path (Join-Path $folder 'data') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $folder 'data/app.db'), 'not used')
+    [IO.File]::WriteAllLines($fixture.Layout.IncumbentEnvPath, @('WORK_DIR=data', 'APP_PORT=8317'))
+    Push-Location -LiteralPath $folder
+    try { $inspection = Get-CoworkerInstallInspection -Layout $fixture.Layout -ParserPath 'unused-parser.exe' }
+    finally { Pop-Location }
+    Expect ($inspection.DefaultDatabasePath -ceq '') "default shown as '$($inspection.DefaultDatabasePath)'"
+}
+
+Check 'folders: a Main database in the folder that holds the default app folder is refused and asked again, not after the approvals' {
+    $fixture = New-HappyFixture -Name 'folders-main-overlap'
+    $site = Join-Path $fixture.Root 'site'
+    $incumbent = New-IncumbentEnvFolder -Path (Join-Path $site 'incumbent') -WorkDir $fixture.Work
+    $layout = $fixture.Layout | Select-Object *
+    $layout.IncumbentAppRoot = $incumbent
+    $layout.IncumbentEnvPath = Join-Path $incumbent '.env'
+    $layout.AppRoot = Join-Path $site 'cpa-usage-keeper-coworker'
+    $moved = $fixture | Select-Object *
+    $moved.Layout = $layout
+    $siteDatabase = New-SqliteFixture -Path (Join-Path $site 'app.db') -Tail 'site'
+    $elsewhereDatabase = New-SqliteFixture -Path (Join-Path $fixture.Root 'elsewhere/app.db') -Tail 'elsewhere'
+    Set-SessionAnswers -Items (@($script:menuInstall, '2', $siteDatabase, $elsewhereDatabase) + (New-ReviewSteps -Fixture $moved))
+    $run = Invoke-GuidedSessionEnglish -Fixture $moved
+    Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ','); output: $($run.Text)"
+    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.reason.appOverlapsMainFolder' -Language 'en'))) 'overlap with the Main database folder not explained'
+    Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -ge 2) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $elsewhereDatabase)) 'the re-asked Main database was not installed'
+}
+
+Check 'locations: the app folder, data folder and record checks run the Windows path rules on a Windows host' {
+    $fixture = New-LocationFixture -Name 'locations-windows-rules'
+    $appRoot = Join-Path $fixture.Root 'win/cpa-usage-keeper-coworker'
+    $dataRoot = Join-Path $fixture.ProfileParent '.cpa-usage-keeper-coworker'
+    $absolutePath = { param([string] $Path, [string] $Label) if (-not [IO.Path]::IsPathRooted($Path)) { throw "$Label must be absolute (test seam)." } return [IO.Path]::GetFullPath($Path).TrimEnd('/') }
+    Invoke-WithGuidedSeams -Seams @{
+        'Test-CoworkerOnWindows'            = { $true }
+        'Assert-CoworkerAbsoluteWindowsPath' = $absolutePath
+        'Assert-CoworkerDriveAvailable'      = { param([string] $Path) }
+    } -Body {
+        Expect ((Assert-CoworkerAppRootChoice -Path $appRoot -Layout $fixture.Layout -IncumbentWorkDir $fixture.WorkDir) -ceq $appRoot) 'app folder choice was not accepted under Windows rules'
+        Expect ((Assert-CoworkerConfigRootChoice -Path $dataRoot -Layout $fixture.Layout -IncumbentWorkDir $fixture.WorkDir) -ceq $dataRoot) 'data folder choice was not accepted under Windows rules'
+        Assert-CoworkerCanonicalRecordedPath -Value $appRoot -Name 'AppRoot' -Source 'test record'
+    }
+}
+
+Check 'guided summary: a location inspection that throws is listed as a warning on its row, never thrown' {
+    $fixture = New-HappyFixture -Name 'summary-inspection'
+    $locations = [pscustomobject]@{ Layout = $fixture.Layout; MainDatabase = $fixture.MainDatabase; IncumbentWorkDir = $fixture.Work }
+    $warnings = @(Invoke-WithGuidedSeams -Seams @{ 'Get-CoworkerIncumbentRisks' = { param([string] $Path) throw 'link probe failed (synthetic)' } } -Body {
+            Get-CoworkerLocationWarnings -Locations $locations
+        })
+    $inspection = @($warnings | Where-Object { $_.Key -ceq 'loc.warn.inspectFailed' })
+    Expect ($inspection.Count -eq 1) "inspection warnings: $($inspection.Count)"
+    Expect ($inspection.Count -eq 1 -and $inspection[0].Id -ceq 'incumbent') 'inspection failure not on the incumbent row'
 }
 
 Check 'folders: a change that overlaps another folder is refused and asked again' {
@@ -1328,7 +1509,7 @@ Check 'folders: a new incumbent whose WORK_DIR holds the data folder is refused 
     Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 2) "incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
     Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq 0) "app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
     Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 0) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
-    Expect (-not $run.Text.Contains('Main database (app.db): the default is not valid')) 'the Main database default was checked after the refusal'
+    Expect (-not $run.Text.Contains('Main database (app.db): cannot use')) 'the Main database default was checked after the refusal'
     Expect-NoInstallChange -Context 'data folder overlap'
 }
 
@@ -1443,7 +1624,7 @@ Check 'folders: an incumbent change whose new default Main database is invalid s
     Set-Answers -Items @('1', $incumbent3, $work3Database, $script:locationsAccept, 'c')
     $run = Invoke-GuidedInstallEnglish -Fixture $fixture
     Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ',')"
-    Expect ($run.Text.Contains('Main database (app.db): the default is not valid:')) 'invalid new default not reported'
+    Expect ($run.Text.Contains('Main database (app.db): cannot use ')) 'invalid new default not reported'
     Expect ((Get-PromptCount -Key 'loc.mainDbPrompt') -eq 1) "Main database asked $(Get-PromptCount -Key 'loc.mainDbPrompt') times"
     Expect ($run.Text.Contains("2) Main database (app.db): $(ConvertTo-CoworkerManagerPath -Path $work3Database) (entered)")) 'entered Main database not listed'
 }
@@ -1502,7 +1683,7 @@ Check 'folders: a default app folder is derived again from the new incumbent, ne
             Expect ($script:updated.Sources['appRoot'] -ceq $case.Source) "$($case.Name): app folder source was '$($script:updated.Sources['appRoot'])'"
             Expect ((Get-PromptCount -Key 'loc.incumbentPrompt') -eq 1) "$($case.Name): incumbent asked $(Get-PromptCount -Key 'loc.incumbentPrompt') times"
             Expect ((Get-PromptCount -Key 'loc.appRootPrompt') -eq $case.AppPrompts) "$($case.Name): app folder asked $(Get-PromptCount -Key 'loc.appRootPrompt') times"
-            if ($case.AppPrompts) { Expect ($text.Contains('Coworker app folder: the default is not valid:')) "$($case.Name): invalid new default app folder not reported" }
+            if ($case.AppPrompts) { Expect ($text.Contains('Coworker app folder: cannot use ')) "$($case.Name): invalid new default app folder not reported" }
             $after = @($resolution.Result.Layout, $resolution.Result.Sources, $resolution.Result.MainDatabase) | ConvertTo-Json -Compress -Depth 4
             Expect ($after -ceq $before) "$($case.Name): the input locations were changed"
         }
@@ -1527,16 +1708,17 @@ Check 'folders: an app folder changed to one that holds an install is refused by
     Expect-NoInstallChange -Context 'app folder holding an install'
 }
 
-Check 'folders: changing the Main database refuses one outside WORK_DIR, then installs the accepted one' {
+Check 'folders: changing the Main database to one outside WORK_DIR warns and installs with it' {
     $fixture = New-HappyFixture -Name 'folders-change-main'
     $outside = New-SqliteFixture -Path (Join-Path $fixture.Root 'elsewhere/app.db')
     $other = New-SqliteFixture -Path (Join-Path $fixture.Work 'other.db') -Tail 'other'
-    Set-SessionAnswers -Items (@($script:menuInstall, '2', $outside, $other) + (New-ReviewSteps -Fixture $fixture))
+    Set-SessionAnswers -Items (@($script:menuInstall, '2', $outside) + (New-ReviewSteps -Fixture $fixture))
     $run = Invoke-GuidedSessionEnglish -Fixture $fixture
     Expect ($run.Codes.Count -eq 1 -and $run.Codes[0] -eq 0) "exit $($run.Codes -join ','); output: $($run.Text)"
-    Expect ($run.Text.Contains((Get-CoworkerText -Key 'loc.reason.mainOutsideWorkDir' -Language 'en'))) 'Main database outside WORK_DIR not refused'
+    Expect ($run.Text.Contains('WARNING: ' + (Get-CoworkerText -Key 'loc.warn.mainOutsideWorkDir' -Language 'en'))) 'Main database outside WORK_DIR not shown as a warning'
+    Expect ($run.Text -notmatch 'Refused: ') 'outside Main database refused'
     Expect ($global:CoworkerStubInstallCalls.Count -eq 1) "install calls: $($global:CoworkerStubInstallCalls.Count)"
-    Expect ($global:CoworkerStubInstallCalls[0].Parameters.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $other)) 'changed Main database not passed to the installer'
+    Expect ($global:CoworkerStubInstallCalls[0].Parameters.MainSqlitePath -ceq (ConvertTo-CoworkerManagerPath -Path $outside)) 'changed Main database not passed to the installer'
 }
 
 Check 'folders: changing the data folder recomputes the install state, so its retained data is offered' {
@@ -1874,14 +2056,21 @@ Check 'Credit Manager backup replaced after its approval is refused before any c
     Expect ($script:mock.Receipts.Count -eq 0) 'receipt written after the Credit Manager backup changed'
 }
 
-Check 'connected Private subnet drift between review and final confirmation stops before any change (exit 1)' {
-    $fixture = New-HappyFixture -Name 'subnet-drift'
-    $drift = { $script:mock.Adapters = @([pscustomobject]@{ IPAddress = '192.168.10.6'; PrefixLength = 24; Category = 'Private' }); 'INSTALL' }
-    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $drift }))
+Check 'an adapter change between review and final confirmation does not stop the install' {
+    $fixture = New-HappyFixture -Name 'adapter-change'
+    $change = { $script:mock.Adapters = @([pscustomobject]@{ IPAddress = '192.168.10.6'; PrefixLength = 24; Category = 'Private' }); 'INSTALL' }
+    Set-SessionAnswers -Items (@($script:menuInstall) + (New-ReviewSteps -Fixture $fixture -Overrides @{ 14 = $change }))
     $code = Invoke-CoworkerManagerSession -Package $fixture.Package -Layout $fixture.Layout 6>$null 3>$null
-    Expect ($code -eq 1) "exit $code"
-    Expect ($global:CoworkerStubInstallCalls.Count -eq 0) 'install ran after subnet drift'
-    Expect ($script:mock.SavedScopes.Count -eq 0) 'scope saved after subnet drift'
+    Expect ($code -eq 0) "exit $code"
+    Expect ($global:CoworkerStubInstallCalls.Count -eq 1) 'an adapter change stopped the install'
+}
+
+Check 'snapshot: no adapter facts are fingerprinted and the fingerprint note names no subnets' {
+    Expect (-not (Get-Command Get-CoworkerAdapterFacts -ErrorAction SilentlyContinue)) 'adapter facts still defined'
+    Expect (-not (Get-Command Get-CoworkerConnectedIPv4Adapters -ErrorAction SilentlyContinue)) 'connected adapter helper still defined'
+    foreach ($language in @('en', 'fa')) {
+        Expect ([string]$script:CoworkerTextCatalog['guided.fingerprintNote'][$language] -notmatch 'Private') "fingerprint note names Private subnets in $language"
+    }
 }
 
 Check 'locations drift: incumbent folder becomes a link between review and INSTALL -> exit 1, no installer call' {
@@ -2015,7 +2204,7 @@ Check 'own rule action: Create, Keep, Repair and RefuseNamesake' {
     Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule $null -Port 8319 -Scope $scope) -ceq 'Create') 'missing rule'
     Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule (New-FirewallRuleFixture) -Port 8319 -Scope $scope) -ceq 'Keep') 'correct rule'
     foreach ($drift in @(
-            @{ RemoteAddress = @('192.168.10.30') }, @{ RemoteAddress = @('Any') }, @{ Profile = 'Domain, Private' },
+            @{ RemoteAddress = @('192.168.10.30') }, @{ RemoteAddress = @('Any') }, @{ Profile = 'Private' }, @{ Profile = 'Private, Public' },
             @{ Enabled = 'False' }, @{ LocalAddress = @('192.168.10.5') }, @{ RemotePort = '50000' })) {
         $label = ($drift.Keys | ForEach-Object { "$_=$($drift[$_])" }) -join ','
         Expect ((Get-CoworkerOwnedFirewallRuleAction -Rule (New-FirewallRuleFixture @drift) -Port 8319 -Scope $scope) -ceq 'Repair') "$label not repaired"
@@ -2035,8 +2224,10 @@ Check 'own rule identity: a drifted own rule is still ours; a foreign name or a 
     Expect (-not (Test-CoworkerFirewallRuleIdentity -Rule (New-FirewallRuleFixture -Protocol 'Any') -Port 8319)) 'Any protocol'
 }
 
-Check 'own rule correctness: exact Private allow for the scope with no stale filters' {
+Check 'own rule correctness: exact Domain and Private allow for the scope with no stale filters' {
     Expect (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture) -Port 8319 -Scope '192.168.10.20') 'correct rule'
+    Expect (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture -Profile 'Private') -Port 8319 -Scope '192.168.10.20')) 'Private-only rule is correct'
+    Expect (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture -Profile 'Private, Public') -Port 8319 -Scope '192.168.10.20')) 'Private and Public rule is correct'
     Expect (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture -RemoteAddress @('192.168.10.0/24')) -Port 8319 -Scope '192.168.10.20')) 'wider scope'
     Expect (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule (New-FirewallRuleFixture -LocalAddress @('192.168.10.5')) -Port 8319 -Scope '192.168.10.20')) 'local address'
 }
@@ -2087,6 +2278,44 @@ Check 'ensure: a drifted own rule is repaired in place and restored by undo; a c
     $script:mock.FirewallRules = @(New-FirewallRuleFixture -Action 'Block')
     Expect-Throw { Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger @{} 6>$null } 'not this installer'
     Expect ($script:mock.FirewallWrites.Count -eq 0) 'namesake was written'
+}
+
+Check 'ensure: a Private-only own rule is repaired to Domain and Private, and undo restores Private' {
+    Reset-Mocks
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Profile 'Private')
+    $ledger = @{}
+    $action = Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger $ledger 6>$null
+    Expect ($action -ceq 'Repair') "action $action"
+    $own = (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319'))[0]
+    Expect (Test-CoworkerOwnedFirewallRuleCorrect -Rule $own -Port 8319 -Scope '192.168.10.20') 'repaired rule is not Domain and Private'
+    Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $ledger 6>$null
+    $own = (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319'))[0]
+    Expect ("$($own.Profile)" -ceq 'Private') "undo left profile '$($own.Profile)'"
+}
+
+Check 'ensure: a Public-only network stops neither create, keep nor repair' {
+    Reset-Mocks
+    $script:mock.Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'Public' })
+    $script:mock.FirewallRules = @()
+    Expect ((Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger @{} 6>$null) -ceq 'Create') 'create was stopped by coverage'
+    Expect ((Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger @{} 6>$null) -ceq 'Keep') 'keep was stopped by coverage'
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture -Enabled 'False')
+    Expect ((Invoke-CoworkerOwnedFirewallRuleEnsure -Port 8319 -Scope '192.168.10.20' -Ledger @{} 6>$null) -ceq 'Repair') 'repair was stopped by coverage'
+}
+
+Check 'coverage: a domain-only network is covered by the Domain and Private rule' {
+    Reset-Mocks
+    $script:mock.Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'DomainAuthenticated' })
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture)
+    Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') 'domain-only network not covered'
+}
+
+Check 'firewall wording: the guided texts name the Domain and Private profiles in both languages' {
+    foreach ($key in @('guided.open', 'guided.scopeQ', 'adopt.summary', 'adopt.notOwned')) {
+        foreach ($language in @('en', 'fa')) {
+            Expect ([string]$script:CoworkerTextCatalog[$key][$language] -match 'Domain') "$key $language does not name Domain"
+        }
+    }
 }
 
 Check 'exposure: a drifted own rule is ours, never reported as a foreign rule' {
@@ -2253,9 +2482,12 @@ Check 'adoption refused: same-name Block rule is foreign and never reads as ours
     Expect (-not (Get-CoworkerMenuActions -Status $status | Where-Object Id -eq 'adopt').Enabled) 'adopt offered for a Block rule'
 }
 
-Check 'owned-rule predicate: exact name, Inbound, Allow, enabled, Private, TCP or 6, single exact port' {
+Check 'owned-rule predicate: exact name, Inbound, Allow, enabled, Domain and Private or Private profile, TCP or 6, single exact port' {
     $ok = New-FirewallRuleFixture
     Expect (Test-CoworkerFirewallRuleOwned -Rule $ok -Port 8319) 'exact owned rule refused'
+    Expect (Test-CoworkerFirewallRuleOwned -Rule (New-FirewallRuleFixture -Profile 'Private') -Port 8319) 'Private-only owned rule refused'
+    Expect (-not (Test-CoworkerFirewallRuleOwned -Rule (New-FirewallRuleFixture -Profile 'Domain') -Port 8319)) 'Domain-only owned'
+    Expect (-not (Test-CoworkerFirewallRuleOwned -Rule (New-FirewallRuleFixture -Profile 'Private, Public') -Port 8319)) 'Private and Public owned'
     Expect (Test-CoworkerFirewallRuleOwned -Rule (New-FirewallRuleFixture -Protocol '6') -Port 8319) 'numeric TCP refused'
     Expect (-not (Test-CoworkerFirewallRuleOwned -Rule (New-FirewallRuleFixture -Action 'Block') -Port 8319)) 'Block owned'
     Expect (-not (Test-CoworkerFirewallRuleOwned -Rule (New-FirewallRuleFixture -Profile 'Public') -Port 8319)) 'Public owned'
@@ -2699,6 +2931,26 @@ Check 'gate summary counts only PASS gates and never prints a passing line as a 
         Write-CoworkerGateSummary -Gate $gate
         Expect (-not @($script:written | Where-Object { $_.Color -ceq 'Red' }).Count) "a passing line was printed red: $(($script:written | ForEach-Object Text) -join ' | ')"
         Expect (@($script:written | Where-Object { $_.Text -match '\b3\b' }).Count -ge 1) "the pass count was not 3: $(($script:written | ForEach-Object Text) -join ' | ')"
+    }
+    finally { Remove-Item -Path Function:\Write-Host -ErrorAction SilentlyContinue }
+}
+
+Check 'gate summary shows WARN lines in yellow, FAIL lines in red, and counts only PASS lines' {
+    $script:written = [System.Collections.Generic.List[object]]::new()
+    function Write-Host {
+        param([Parameter(Position = 0)] $Object, $ForegroundColor, [switch] $NoNewline)
+        $script:written.Add([pscustomobject]@{ Text = [string]$Object; Color = [string]$ForegroundColor })
+    }
+    try {
+        $gate = [pscustomobject]@{ ExitCode = 1; Output = @(
+                '  PASS  firewall coverage matches declared scope',
+                'WARN  SCM failure actions not confirmed: actions differ',
+                '  FAIL  service identity',
+                'All gates passed.') }
+        Write-CoworkerGateSummary -Gate $gate
+        Expect (@($script:written | Where-Object { $_.Color -ceq 'Yellow' -and $_.Text -match 'SCM failure actions not confirmed' }).Count -eq 1) "WARN line not printed in yellow: $(($script:written | ForEach-Object Text) -join ' | ')"
+        Expect (@($script:written | Where-Object { $_.Color -ceq 'Red' -and $_.Text -match 'service identity' }).Count -eq 1) "FAIL line not printed in red: $(($script:written | ForEach-Object Text) -join ' | ')"
+        Expect (@($script:written | Where-Object { $_.Text -match '\b1\b' }).Count -ge 1) "the pass count was not 1: $(($script:written | ForEach-Object Text) -join ' | ')"
     }
     finally { Remove-Item -Path Function:\Write-Host -ErrorAction SilentlyContinue }
 }

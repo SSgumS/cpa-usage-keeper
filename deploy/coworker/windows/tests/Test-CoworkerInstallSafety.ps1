@@ -64,9 +64,12 @@ try {
         $r = Test-Exposure @(New-Rule @{ Profile = 'Public' })
         Expect ($r.Exposed -and $r.Hits[0].Reason -match 'Public') "result: $($r.Hits | Out-String)"
     }
-    Check 'exposure: Any profile and a Domain+Private profile are exposure' {
+    Check 'exposure: Domain and Private profiles are not exposure; Any and Public-bearing profiles are' {
+        Expect (-not (Test-Exposure @(New-Rule @{ Profile = 'Domain, Private' })).Exposed) 'Domain, Private flagged'
+        Expect (-not (Test-Exposure @(New-Rule @{ Profile = 'Domain' })).Exposed) 'Domain flagged'
         Expect (Test-Exposure @(New-Rule @{ Profile = 'Any' })).Exposed 'Any profile not flagged'
-        Expect (Test-Exposure @(New-Rule @{ Profile = 'Domain, Private' })).Exposed 'Domain, Private not flagged'
+        Expect (Test-Exposure @(New-Rule @{ Profile = 'Domain, Public' })).Exposed 'Domain, Public not flagged'
+        Expect (Test-Exposure @(New-Rule @{ Profile = 'Private, Public' })).Exposed 'Private, Public not flagged'
     }
     Check 'exposure: CIDR wider than the allowed subnet is exposure' {
         $r = Test-Exposure @(New-Rule @{ RemoteAddress = @('192.168.0.0/16') }) -Allowed '192.168.1.0/24'
@@ -126,10 +129,10 @@ try {
     Check 'exposure summary: 90 hits give one line with the count, three names and the remainder' {
         $hits = @(1..90 | ForEach-Object { [pscustomobject]@{ Name = "{rule-$_}"; DisplayName = "Rule $_"; Reason = 'profile' } })
         $text = Format-CoworkerForeignExposureSummary -Result ([pscustomobject]@{ Exposed = $true; Hits = $hits }) -Port 8319 -AllowedRemoteAddress '192.168.1.0/24'
-        $expected = '90 other inbound Allow rule(s) not managed by this installer admit TCP 8319 beyond Private/192.168.1.0/24: Rule 1, Rule 2, Rule 3 and 87 more. They were left unchanged.'
+        $expected = '90 other inbound Allow rule(s) not managed by this installer admit TCP 8319 beyond Domain or Private/192.168.1.0/24: Rule 1, Rule 2, Rule 3 and 87 more. They were left unchanged.'
         Expect ($text -ceq $expected) "text: $text"
         $two = Format-CoworkerForeignExposureSummary -Result ([pscustomobject]@{ Exposed = $true; Hits = @($hits[0], [pscustomobject]@{ Name = 'Bare'; DisplayName = ''; Reason = 'x' }) }) -Port 8319 -AllowedRemoteAddress 'Any'
-        Expect ($two -ceq '2 other inbound Allow rule(s) not managed by this installer admit TCP 8319 beyond Private/Any: Rule 1, Bare. They were left unchanged.') "two: $two"
+        Expect ($two -ceq '2 other inbound Allow rule(s) not managed by this installer admit TCP 8319 beyond Domain or Private/Any: Rule 1, Bare. They were left unchanged.') "two: $two"
     }
 
     # --- SCM failure actions ------------------------------------------------
@@ -250,11 +253,10 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         IncumbentWorkDir    = 'C:/Users/FixtureUser/.cpa-usage-keeper'
         IncumbentAppPort    = '8318'
         CoworkerPort        = 8319
-        ProfileList         = @('C:\Windows\ServiceProfiles\LocalService', 'C:\Users\FixtureUser')
-        ProfileParentExists = $true
         PortInUse           = $false
         FreeBytes           = 10GB
         RequiredBytes       = 1GB
+        FreeBytesKnown      = $true
     }
     function Test-Destination {
         param([hashtable] $Set = @{})
@@ -264,24 +266,18 @@ SERVICE_NAME: CPAUsageKeeperCoworker
     }
     Check 'destination: the standard layout passes' {
         $r = Test-Destination
-        Expect $r.Ok ($r.Failures -join '; ')
+        Expect ($r.Ok -and @($r.Warnings).Count -eq 0) ($r.Failures -join '; ')
     }
     $destinationFailures = [ordered]@{
-        'profile parent missing'               = @{ ProfileParentExists = $false }
-        'profile parent not in ProfileList'    = @{ ProfileList = @('C:\Users\other') }
-        'config root in another profile'       = @{ ConfigRoot = 'C:\Users\other\.cpa-usage-keeper-coworker' }
         'app root inside the incumbent root'   = @{ AppRoot = 'C:\Program Files\CLIProxyAPI\cpa-usage-keeper\coworker' }
         'config root inside incumbent WORK_DIR' = @{ ConfigRoot = 'C:\Users\FixtureUser\.cpa-usage-keeper\coworker' }
         'app and config roots overlap'         = @{ AppRoot = 'C:\Users\FixtureUser\.cpa-usage-keeper-coworker\bin' }
-        'main db outside incumbent WORK_DIR'   = @{ MainSqlitePath = 'D:\data\app.db' }
-        'incumbent WORK_DIR missing'           = @{ IncumbentWorkDir = '' }
         'incumbent port equals coworker port'  = @{ IncumbentAppPort = '8319' }
         'incumbent port missing'               = @{ IncumbentAppPort = '' }
         'incumbent port zero'                  = @{ IncumbentAppPort = '0' }
         'incumbent port negative'              = @{ IncumbentAppPort = '-1' }
         'incumbent port above 65535'           = @{ IncumbentAppPort = '70000' }
         'coworker port in use'                 = @{ PortInUse = $true }
-        'free space below main db size'        = @{ FreeBytes = 1MB }
     }
     foreach ($destinationKey in $destinationFailures.Keys) {
         Check "destination: refused when $destinationKey" {
@@ -289,9 +285,24 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Expect (-not $r.Ok -and $r.Failure) 'unsafe destination accepted'
         }
     }
-    Check 'destination: profile and path comparison ignores case and separators' {
-        $r = Test-Destination -Set @{ ProfileList = @('c:/users/FIXTUREUSER/') }
-        Expect $r.Ok ($r.Failures -join '; ')
+    Check 'destination: location findings are left to the location risk helpers, so the destination adds no warning for them' {
+        $r = Test-Destination -Set @{ ConfigRoot = 'C:\.cpa-usage-keeper-coworker'; MainSqlitePath = 'D:\data\app.db'; IncumbentWorkDir = '' }
+        Expect ($r.Ok) ($r.Failures -join '; ')
+        Expect (@($r.Warnings).Count -eq 0) "destination added location warnings: $(@($r.Warnings | ForEach-Object { $_.Key }) -join ', ')"
+    }
+    $destinationWarnings = [ordered]@{
+        'free space below main db size'      = @{ FreeBytes = 1MB ; Key = 'loc.warn.freeSpace' }
+        'free space not measurable'          = @{ FreeBytesKnown = $false ; Key = 'loc.warn.freeSpaceUnknown' }
+    }
+    foreach ($destinationKey in $destinationWarnings.Keys) {
+        Check "destination: warns but passes when $destinationKey" {
+            $expected = $destinationWarnings[$destinationKey]
+            $overrides = @{}
+            foreach ($key in $expected.Keys) { if ($key -ne 'Key') { $overrides[$key] = $expected[$key] } }
+            $r = Test-Destination -Set $overrides
+            Expect $r.Ok ($r.Failures -join '; ')
+            Expect (@($r.Warnings | Where-Object { $_.Key -ceq $expected.Key }).Count -eq 1) "no $($expected.Key) warning"
+        }
     }
 
     # --- Protected directory shape ------------------------------------------
@@ -346,6 +357,87 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($securityAt -gt 0 -and $fnAt -gt $securityAt -and $builtAt -gt $fnAt -and $createAt -gt $builtAt -and $readBackAt -gt $createAt -and $readBackAt -lt $nextFnAt) 'protected directory is not built, created with its DACL, then read back in that order'
         $helpers = $common.Substring($securityAt, $nextFnAt - $securityAt)
         Expect ($helpers -notmatch 'Set-Acl') 'protected directory helpers still rewrite a DACL with Set-Acl'
+    }
+
+    # --- State folder repair -------------------------------------------------
+    Check 'state root repair: each condition alone refuses; the owner-shaped folder passes' {
+        $allowedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-21-1-2-3-1001')
+        $ownerShaped = @{
+            IsStateRoot = $true; IsLinkOrReparse = $false; AreAccessRulesProtected = $false
+            HasDirectFiles = $false; OwnerSid = 'S-1-5-32-544'; AllowedOwnerSids = $allowedOwners
+        }
+        Expect (Test-CoworkerStateRootRepairable @ownerShaped).Ok 'owner-shaped state folder is refused'
+        $refusals = @{
+            'not the state root'   = @{ IsStateRoot = $false }
+            'a link or junction'   = @{ IsLinkOrReparse = $true }
+            'an explicit DACL'     = @{ AreAccessRulesProtected = $true }
+            'a file directly inside' = @{ HasDirectFiles = $true }
+            'a foreign owner'      = @{ OwnerSid = 'S-1-5-21-9-9-9-1002' }
+        }
+        foreach ($name in $refusals.Keys) {
+            $case = @{} + $ownerShaped
+            foreach ($key in $refusals[$name].Keys) { $case[$key] = $refusals[$name][$key] }
+            Expect (-not (Test-CoworkerStateRootRepairable @case).Ok) "accepted: $name"
+        }
+    }
+    Check 'state root repair (Windows): inherited owner-shaped folder is repaired with its staging subfolder; other shapes stay unchanged' {
+        if (-not $IsWindows) { return }
+        $repairRoot = Join-Path $tempRoot 'state-repair'
+        $ownerShaped = Join-Path $repairRoot 'owner-shaped'
+        $stagingChild = Join-Path $ownerShaped 'maintenance-staging'
+        New-Item -ItemType Directory -Path $stagingChild -Force | Out-Null
+        $isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        try {
+            Repair-CoworkerStateRoot -Path $ownerShaped -StateRoot $ownerShaped
+            Assert-CoworkerProtectedDirectoryAtPath -Path $ownerShaped
+            # The child inherits the protected shape, which drops a non-elevated user's own access to it.
+            if ($isElevated) { Assert-CoworkerProtectedDirectoryAtPath -Path $stagingChild }
+        }
+        finally { icacls.exe $ownerShaped /reset /T /C | Out-Null }
+
+        $withFile = Join-Path $repairRoot 'with-file'
+        New-Item -ItemType Directory -Path $withFile -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $withFile 'stray.txt'), 'x')
+        $sddlBefore = (Get-Acl -LiteralPath $withFile).Sddl
+        Repair-CoworkerStateRoot -Path $withFile -StateRoot $withFile
+        Expect ((Get-Acl -LiteralPath $withFile).Sddl -ceq $sddlBefore) 'folder with a file was rewritten'
+
+        $otherGrant = Join-Path $repairRoot 'other-grant'
+        New-Item -ItemType Directory -Path $otherGrant -Force | Out-Null
+        $grant = [System.Security.AccessControl.DirectorySecurity]::new()
+        $grant.SetAccessRuleProtection($true, $false)
+        $grant.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl',
+            ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [System.Security.AccessControl.PropagationFlags]::None, 'Allow'))
+        Set-Acl -LiteralPath $otherGrant -AclObject $grant
+        $sddlBefore = (Get-Acl -LiteralPath $otherGrant).Sddl
+        Repair-CoworkerStateRoot -Path $otherGrant -StateRoot $otherGrant
+        Expect ((Get-Acl -LiteralPath $otherGrant).Sddl -ceq $sddlBefore) 'explicitly protected folder was rewritten'
+
+        $notRoot = Join-Path $repairRoot 'not-root'
+        New-Item -ItemType Directory -Path $notRoot -Force | Out-Null
+        $sddlBefore = (Get-Acl -LiteralPath $notRoot).Sddl
+        Repair-CoworkerStateRoot -Path $notRoot -StateRoot (Join-Path $repairRoot 'elsewhere')
+        Expect ((Get-Acl -LiteralPath $notRoot).Sddl -ceq $sddlBefore) 'a folder that is not the state root was rewritten'
+    }
+    Check 'state root repair: the staging root creates the state root protected before maintenance-staging' {
+        $manage = Get-Content -LiteralPath (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1') -Raw
+        $fnAt = $manage.IndexOf('function Get-CoworkerMaintenanceStagingRoot {')
+        $nextFnAt = $manage.IndexOf('function Get-CoworkerSourceRelease', $fnAt)
+        $body = $manage.Substring($fnAt, $nextFnAt - $fnAt)
+        $protectAt = $body.IndexOf('New-CoworkerProtectedDirectory -Path $script:CoworkerProtectedStateRoot')
+        $stagingAt = $body.IndexOf("'maintenance-staging'")
+        Expect ($fnAt -gt 0 -and $protectAt -gt 0 -and $stagingAt -gt $protectAt) 'staging root does not protect the state root before creating maintenance-staging'
+    }
+    Check 'state root repair: an existing folder is repaired before its read-back check' {
+        $common = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
+        $fnAt = $common.IndexOf('function New-CoworkerProtectedDirectory {')
+        $nextFnAt = $common.IndexOf('function Assert-CoworkerFileNotInUse', $fnAt)
+        $body = $common.Substring($fnAt, $nextFnAt - $fnAt)
+        $repairAt = $body.IndexOf('Repair-CoworkerStateRoot -Path $Path')
+        $readBackAt = $body.IndexOf('Assert-CoworkerProtectedDirectoryAtPath -Path $Path')
+        Expect ($repairAt -gt 0 -and $readBackAt -gt $repairAt) 'existing folder is not repaired before the read-back check'
     }
 
     # --- Operation journal --------------------------------------------------
@@ -534,6 +626,64 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Expect ($text -notmatch 'elseif \(Test-CoworkerPortCovered') "$file still branches on foreign coverage"
         }
     }
+    Check 'linked Main database: the installer and gates act on the real database file and its folder' {
+        $installSource = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+        Expect ($installSource -match '\$mainDatabaseRealPath = Get-CoworkerPhysicalPath') 'real database path not resolved once'
+        Expect ($installSource -match '\$mainDatabaseRealFolder = \[IO\.Path\]::GetDirectoryName\(\$mainDatabaseRealPath\)') 'real database folder not derived from the real path'
+        Expect (-not ($installSource -match 'Split-Path -LiteralPath \$MainSqlitePath')) 'a folder is still derived from the typed path'
+        Expect (-not ($installSource -match 'GetDirectoryName\(\$canonMain\)')) 'a folder is still derived from the typed path'
+        Expect (-not ($installSource -match '@\(\$MainSqlitePath, ')) 'the grant and exclusion list still use the typed path'
+        $gatesSource = Get-Content -LiteralPath (Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1') -Raw
+        Expect (@([regex]::Matches($gatesSource, '\$mainDb = Get-CoworkerPhysicalPath')).Count -eq 2) 'gates do not resolve the Main database path before reading permissions'
+    }
+    Check 'Register -Commit: a failed restart-action set or check warns and still commits; a wrong start mode stops' {
+        # Runs the real Register script in a child pwsh against a stub Common: sc.exe, SCM and CIM are stubbed.
+        $commitDir = Join-Path $tempRoot ('register-commit-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $commitDir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $windowsDir 'Register-CoworkerKeeperService.ps1') -Destination $commitDir
+        $stub = @'
+$script:CoworkerServiceName = 'CPAUsageKeeperCoworker'
+$script:CoworkerAppRoot = $PSScriptRoot
+$script:CoworkerConfigRoot = $PSScriptRoot
+function Assert-Pwsh7 { }
+function Assert-Administrator { }
+function Assert-CoworkerLocationsResolved { }
+function Enter-CoworkerOperationLock { }
+function Exit-CoworkerOperationLock { }
+function Write-Step { param([string] $Text) }
+function Get-CoworkerEnvPath { Join-Path $PSScriptRoot '.env' }
+function Test-CoworkerServicePresence { 'Present' }
+function Set-CoworkerServiceStartMode { param($ScStartMode) }
+function Get-CoworkerServiceFailureActions { [pscustomobject]@{} }
+function Test-CoworkerScFailureShape { param($Parsed, $ResetSeconds, $RestartDelaysMs) [pscustomobject]@{ Ok = ($env:STUB_SHAPE_OK -eq '1'); Failure = 'actions differ' } }
+function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) [pscustomobject]@{ StartMode = $env:STUB_START_MODE } }
+function sc.exe { $global:LASTEXITCODE = [int]$env:STUB_SC_EXIT }
+'@
+        Set-Content -LiteralPath (Join-Path $commitDir 'CoworkerKeeper.Common.ps1') -Value $stub -Encoding utf8
+        $runCommit = {
+            param([string] $ScExit, [string] $ShapeOk, [string] $StartMode)
+            $env:STUB_SC_EXIT = $ScExit
+            $env:STUB_SHAPE_OK = $ShapeOk
+            $env:STUB_START_MODE = $StartMode
+            $output = & ([Environment]::ProcessPath) -NoProfile -NonInteractive -File (Join-Path $commitDir 'Register-CoworkerKeeperService.ps1') -Commit 2>&1 | Out-String
+            [pscustomobject]@{ Exit = $LASTEXITCODE; Output = $output }
+        }
+        $failedSc = & $runCommit '5' '1' 'Auto'
+        Expect ($failedSc.Exit -eq 0) "failed sc.exe stopped the commit: exit $($failedSc.Exit) $($failedSc.Output)"
+        Expect ($failedSc.Output -match 'WARN[^\r\n]*SCM failure actions') 'failed sc.exe printed no WARN line'
+        Expect ($failedSc.Output.Contains('committed')) 'commit did not complete after the warning'
+        $unverified = & $runCommit '0' '0' 'Auto'
+        Expect ($unverified.Exit -eq 0 -and $unverified.Output -match 'WARN[^\r\n]*SCM failure actions') "unverified actions: exit $($unverified.Exit) $($unverified.Output)"
+        $clean = & $runCommit '0' '1' 'Auto'
+        Expect ($clean.Exit -eq 0 -and $clean.Output -notmatch 'WARN') "clean commit warned: $($clean.Output)"
+        $manual = & $runCommit '0' '1' 'Manual'
+        Expect ($manual.Exit -ne 0 -and $manual.Output.Contains('Commit verification failed')) "wrong start mode did not stop: exit $($manual.Exit)"
+    }
+    Check 'Deployment gate: SCM failure actions are a WARN, not a Gate' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1') -Raw
+        Expect (-not ($source -match "Gate 'SCM failure actions")) 'SCM failure actions are still a Gate'
+        Expect ($source -match 'WARN[^\r\n]*SCM failure actions') 'SCM failure actions do not warn'
+    }
     Check 'firewall: own rule scope is compared as an address set and passed as token arrays' {
         $common = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
         $correctAt = $common.IndexOf('function Test-CoworkerOwnedFirewallRuleCorrect')
@@ -571,6 +721,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($source -notmatch 'Test-CoworkerFirewallRuleOwned') 'uninstall still uses the strict ownership check'
         Expect ($source.Contains("`$firewallState = 'Foreign'")) 'same-named foreign rule branch missing'
     }
+    # Static: the order of Upgrade's steps around service downtime runs only on Windows; this pins that order.
     Check 'Upgrade: ensures the own firewall rule before downtime and before the gates' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -Raw
         $ensureAt = $source.IndexOf('Invoke-CoworkerOwnedFirewallRuleEnsure')
@@ -579,6 +730,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($ensureAt -gt 0 -and $ensureAt -lt $disableAt -and $disableAt -lt $gateAt) 'own rule not ensured before downtime and the gates'
         Expect ($source -match 'Undo-CoworkerOwnedFirewallRuleEnsure') 'a failed ensure is not unwound'
     }
+    # Static: the order of Install's steps before the journal runs only on Windows; this pins that order.
     Check 'Install: secrets, preflight and approval all precede the journal' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
         $journalAt = $source.IndexOf("Start-CoworkerJournal -Operation 'install'")
@@ -592,6 +744,21 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect ($source -match 'Test-CoworkerKeeperDeployment\.ps1''\) -PricingModel \$PricingModel -BeforeCommit') 'pre-commit gate switch missing'
         Expect ($source -match 'Test-CoworkerFirewallRuleIdentity -Rule \$fwRule') 'compensation does not remove a drifted attempt-created rule by identity'
     }
+    Check 'Deployment gate: firewall coverage is a WARN outside every Gate block and names the Public network' {
+        $gatesPath = Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($gatesPath, [ref]$null, [ref]$null)
+        $coverageCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Test-CoworkerPortCovered' }, $true))
+        Expect ($coverageCalls.Count -eq 1) "coverage probe calls: $($coverageCalls.Count)"
+        $inGate = $false
+        for ($node = $coverageCalls[0].Parent; $node; $node = $node.Parent) {
+            if ($node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Gate') { $inGate = $true }
+        }
+        Expect (-not $inGate) 'firewall coverage is still a gate'
+        $source = Get-Content -LiteralPath $gatesPath -Raw
+        Expect ($source -match 'WARN[^\r\n]*Public network') 'coverage WARN does not name the Public network'
+        Expect ($source.Contains('Domain and Private')) 'own rule gate does not name Domain and Private'
+    }
+
     Check 'Deployment gate: identity, failure actions, exposure and ledger gates present' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1') -Raw
         foreach ($marker in 'Assert-CoworkerRegisteredService', 'Get-CoworkerServiceFailureActions', 'Test-CoworkerOwnedFirewallRuleCorrect', 'Read-CoworkerAclLedger', 'Get-CoworkerAclLedgerDecision') {
@@ -606,6 +773,82 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             if ($node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Gate') { $inGate = $true }
         }
         Expect (-not $inGate) 'foreign exposure is still a gate'
+    }
+    # Static by necessity: Install, Upgrade and Rollback run their flows only on Windows, so these call
+    # sites cannot be executed here. An AST walk pins every protected-directory call to its link stop-at;
+    # the stop-at behavior itself is covered by the behavioral protected-directory checks.
+    Check 'call sites: every protected directory created by Install, Upgrade and Rollback passes its link stop-at' {
+        foreach ($name in 'Install-CoworkerKeeper.ps1', 'Upgrade-CoworkerKeeper.ps1', 'Rollback-CoworkerKeeper.ps1') {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir $name), [ref]$null, [ref]$null)
+            $calls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'New-CoworkerProtectedDirectory' }, $true))
+            Expect ($calls.Count -gt 0) "$name creates no protected directory"
+            foreach ($call in $calls) {
+                $stopAt = @($call.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'ReparseCheckStopAt' })
+                Expect ($stopAt.Count -eq 1) "$name line $($call.Extent.StartLineNumber) has no -ReparseCheckStopAt"
+            }
+        }
+    }
+    # Static: the switch's effect needs a Windows install run, so this pins how the guided controller wires it.
+    Check 'Install: location warnings are suppressible by the guided controller, and only the installer owns the switch' {
+        $path = Join-Path $windowsDir 'Install-CoworkerKeeper.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $names = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        Expect ($names -contains 'SuppressLocationWarnings') 'installer has no SuppressLocationWarnings switch'
+        $writeWarnings = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Write-Warning' }, $true))
+        Expect ($writeWarnings.Count -gt 0) 'installer prints no warnings'
+        foreach ($warning in $writeWarnings) {
+            $guarded = $false
+            for ($node = $warning.Parent; $null -ne $node; $node = $node.Parent) {
+                if ($node -is [System.Management.Automation.Language.IfStatementAst] -and
+                    $node.Clauses[0].Item1.Extent.Text -ceq '-not $SuppressLocationWarnings') { $guarded = $true; break }
+            }
+            Expect $guarded "installer Write-Warning at line $($warning.Extent.StartLineNumber) ignores -SuppressLocationWarnings"
+        }
+        # Static: the probes behind those warnings are skipped too, so a suppressed run does no ACL or link work.
+        foreach ($probe in 'Get-CoworkerProfileListSnapshot', 'Get-CoworkerIncumbentRisks', 'Get-CoworkerAppRootRisks', 'Get-CoworkerConfigRootRisks', 'Get-CoworkerMainDatabaseRisks') {
+            $calls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq $probe }, $true))
+            Expect ($calls.Count -gt 0) "installer does not call $probe"
+            foreach ($call in $calls) {
+                $guarded = $false
+                for ($node = $call.Parent; $null -ne $node; $node = $node.Parent) {
+                    if ($node -is [System.Management.Automation.Language.IfStatementAst] -and
+                        $node.Clauses[0].Item1.Extent.Text -ceq '-not $SuppressLocationWarnings') { $guarded = $true; break }
+                }
+                Expect $guarded "$probe at line $($call.Extent.StartLineNumber) runs while -SuppressLocationWarnings is set"
+            }
+        }
+    }
+    # Static: the guard's position against the record write exists only inside Install's Windows flow.
+    Check 'Install: foreign-overwrite guard runs before the locations record is written' {
+        $install = Get-Content -LiteralPath (Join-Path $windowsDir 'Install-CoworkerKeeper.ps1') -Raw
+        $guardAt = $install.IndexOf('Assert-CoworkerNoForeignOverwrite')
+        $recordAt = $install.IndexOf('Write-CoworkerDeploymentLocations')
+        Expect ($guardAt -gt 0 -and $guardAt -lt $recordAt) 'foreign-overwrite guard does not precede the record write'
+    }
+    # Static: the purge flow runs only on Windows, so this pins that the leaf guard precedes the recursive delete.
+    Check 'Uninstall: purge refuses a config root without the coworker leaf before any recursive delete' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1') -Raw
+        $leafGuardAt = $source.IndexOf('-cne $script:CoworkerConfigRootLeaf')
+        $recursiveDeleteAt = $source.IndexOf('-Recurse')
+        Expect ($leafGuardAt -gt 0 -and $recursiveDeleteAt -gt $leafGuardAt) 'leaf guard does not precede the recursive purge'
+    }
+    # Static: Uninstall runs its removal only on Windows, so this pins that each recursive delete is preceded by
+    # the deletion-target guard for the same path.
+    Check 'Uninstall: every recursive delete is preceded by the deletion-target guard for the same path' {
+        $path = Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $guards = @($commands | Where-Object { $_.GetCommandName() -ceq 'Assert-CoworkerDeletionTarget' })
+        $recursive = @($commands | Where-Object { $_.GetCommandName() -ceq 'Remove-Item' -and $_.Extent.Text -match '-Recurse\b' })
+        Expect ($recursive.Count -ge 3) "recursive deletes found: $($recursive.Count)"
+        foreach ($delete in $recursive) {
+            $target = [regex]::Match($delete.Extent.Text, '-LiteralPath\s+(\S+)').Groups[1].Value
+            $guarded = @($guards | Where-Object {
+                    $_.Extent.StartOffset -lt $delete.Extent.StartOffset -and
+                    ([regex]::Match($_.Extent.Text, '-Path\s+(\S+)').Groups[1].Value) -ceq $target
+                })
+            Expect ($guarded.Count -ge 1) "recursive delete of $target at line $($delete.Extent.StartLineNumber) has no deletion-target guard first"
+        }
     }
     Check 'Uninstall: refuses on a journal, never deletes it, reverts through the ledger' {
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Uninstall-CoworkerKeeper.ps1') -Raw
@@ -682,6 +925,38 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         }
     }
 
+    Check 'linked folder (Windows): a grant through a junction lands on the target and the ledger names the target' {
+        if (-not $IsWindows) { return }
+        $linkRoot = Join-Path $tempRoot 'link-grant'
+        $target = Join-Path $linkRoot 'target'
+        $junction = Join-Path $linkRoot 'junction'
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        New-Item -ItemType Junction -Path $junction -Target $target | Out-Null
+        $writtenLedger = [System.Collections.Generic.List[object]]::new()
+        $savedAppRoot = $script:CoworkerAppRoot
+        $savedIdentity = $script:CoworkerServiceIdentity
+        try {
+            $script:CoworkerAppRoot = $linkRoot
+            $script:CoworkerServiceIdentity = 'BUILTIN\Users'
+            # The ledger and journal are protected files that a non-elevated run cannot replace, so their writers are seamed.
+            # The ACL change itself is real.
+            Invoke-WithFunctionSeams -Seams @{
+                'Read-CoworkerAclLedger'   = { [pscustomobject]@{ Path = ''; Version = 1; Entries = @(); Exists = $false } }
+                'Write-CoworkerAclLedger'  = { param([object[]] $Entries = @(), [string] $Path) $writtenLedger.Clear(); $writtenLedger.AddRange([object[]]@($Entries)) }
+                'Add-CoworkerJournalEntry' = { param([string] $Entry, [System.Collections.IDictionary] $Fields) }
+            } -Body {
+                Grant-CoworkerDirectoryAccess -Path $junction -Rights 'Read' -AclSnapshots ([System.Collections.Generic.List[object]]::new())
+            }
+            $physicalTarget = Get-CoworkerPhysicalPath -Path $target
+            $targetGrant = Get-CoworkerSidAclState -Path $target -Sid 'S-1-5-32-545'
+            Expect (@($targetGrant).Count -gt 0) 'the grant did not land on the target folder'
+            Expect ($writtenLedger.Count -eq 1 -and $writtenLedger[0].Path -ieq $physicalTarget) "ledger names $(@($writtenLedger | ForEach-Object Path)), not the target $physicalTarget"
+        }
+        finally {
+            $script:CoworkerAppRoot = $savedAppRoot
+            $script:CoworkerServiceIdentity = $savedIdentity
+        }
+    }
     Check 'exposure warning: never throws; a listing failure warns that the rules could not be checked' {
         Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerForeignExposure' = { throw 'firewall service unavailable' } } -Body {
             $warnings = @(Write-CoworkerForeignExposureWarning -Port 8319 -AllowedRemoteAddress 'Any' 3>&1)
@@ -788,44 +1063,142 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Expect ($script:CoworkerAppRoot -ceq $values.AppRoot) "Import left CoworkerAppRoot at '$($script:CoworkerAppRoot)'"
         }
     }
-    Check 'app folder: the name must end in cpa-usage-keeper-coworker and a profile folder only warns on Windows' {
+    Check 'app folder: a wrong name is a warning, not a refusal' {
         Use-LocationsFixture {
-            $profileEntry = 'C:\Users\Fixture'
-            $inProfile = "$profileEntry\Downloads\cpa-usage-keeper-coworker"
-            Expect-Refused { Assert-CoworkerAppRootValue -Path 'D:\Tools\other-name' } 'wrong app folder name'
+            $otherName = Join-Path $locationsFixtureRoot 'other-name'
+            Expect ((Assert-CoworkerAppRootValue -Path $otherName) -ceq $otherName) 'a non-standard app folder name was refused'
+            $nameRisks = @(Get-CoworkerAppRootRisks -Path $otherName)
+            Expect (@($nameRisks | Where-Object { $_.Key -ceq 'loc.warn.appRootName' }).Count -eq 1) 'name risk missing'
+        }
+    }
+    Check 'app folder: a profile folder is a warning on Windows and silent elsewhere' {
+        Use-LocationsFixture {
+            $inProfile = 'C:\Users\Fixture\Downloads\cpa-usage-keeper-coworker'
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'       = { $true }
                 'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse', 'C:\Users\Fixture') }
+                'Get-CoworkerCurrentUserSid'   = { 'S-1-5-21-1-2-3-1000' }
                 'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
                 'Get-CoworkerAppRootAclFacts'  = { @([pscustomobject]@{ Path = 'D:\'; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
             } -Body {
-                Assert-CoworkerAppRootValue -Path $inProfile -WarningAction SilentlyContinue | Out-Null
-                Assert-CoworkerAppRootValue -Path 'D:\Tools\CPA\cpa-usage-keeper-coworker' | Out-Null
+                Expect ((Assert-CoworkerAppRootValue -Path $inProfile) -ceq $inProfile) 'profile folder refused'
+                Expect (@(Get-CoworkerAppRootRisks -Path $inProfile).Key -notcontains 'loc.warn.appRootInProfile') 'profile folder still draws a profile warning'
+                Expect ((Assert-CoworkerAppRootValue -Path 'D:\Tools\CPA\cpa-usage-keeper-coworker') -ceq 'D:\Tools\CPA\cpa-usage-keeper-coworker') 'standard folder refused'
             }
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'       = { $false }
                 'Get-CoworkerProfileListPaths' = { @() }
                 'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
-            } -Body { Assert-CoworkerAppRootValue -Path $inProfile | Out-Null }
+            } -Body {
+                Expect (@(Get-CoworkerAppRootRisks -Path $inProfile).Key -notcontains 'loc.warn.appRootInProfile') 'profile risk reported off Windows'
+            }
         }
     }
-    Check 'app folder: default sits beside the Main Keeper folder unless that is inside a profile' {
+    Check 'app folder: a user-owned Downloads folder is accepted with warnings, not refused' {
+        Use-LocationsFixture {
+            $appRoot = 'C:\Users\Fixture\Downloads\CPA\cpa-usage-keeper-coworker'
+            $userSid = 'S-1-5-21-1-2-3-1001'
+            $userParent = [pscustomobject]@{
+                Path = 'C:\Users\Fixture\Downloads\CPA'; Role = 'Parent'; Owner = $userSid
+                Aces = @([pscustomobject]@{ Sid = $userSid; Type = 'Allow'; Rights = [int64]0x1F01FF; Inheritance = 3; Propagation = 0 })
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\Fixture') }
+                'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
+                'Get-CoworkerAppRootAclFacts'  = { @($userParent) }
+                'Get-CoworkerCurrentUserSid'   = { 'S-1-5-21-1-2-3-1000' }
+            } -Body {
+                $canonical = Assert-CoworkerAppRootValue -Path $appRoot
+                Expect ($canonical -ceq $appRoot) 'observed app folder was not returned'
+                $risks = @(Get-CoworkerAppRootRisks -Path $appRoot)
+                $aclRisk = @($risks | Where-Object { $_.Key -ceq 'loc.warn.appRootAcl' })
+                Expect ($aclRisk.Count -eq 1 -and $aclRisk[0].Arguments[0] -ceq $userParent.Path -and $aclRisk[0].Arguments[1] -ceq $userSid) 'owner ACL risk missing the folder and SID'
+                Expect ($risks.Key -notcontains 'loc.warn.appRootInProfile') 'profile folder still draws a profile warning'
+            }
+        }
+    }
+    Check 'app folder ACL: the current user is trusted; another user still warns' {
+        $me = 'S-1-5-21-1-2-3-1000'
+        $other = 'S-1-5-21-1-2-3-1001'
+        $ownedByMe = [pscustomobject]@{
+            Path = 'C:\Users\Fixture\Downloads\CPA'; Role = 'Parent'; Owner = $me
+            Aces = @([pscustomobject]@{ Sid = $me; Type = 'Allow'; Rights = [int64]0x1F01FF; Inheritance = 3; Propagation = 0 })
+        }
+        Expect (Test-CoworkerAppRootAclFacts -Facts @($ownedByMe) -CurrentUserSid $me).Ok 'the current user own folder was warned'
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts @($ownedByMe) -CurrentUserSid $other).Ok) 'another user owned folder was accepted'
+        Expect (-not (Test-CoworkerAppRootAclFacts -Facts @($ownedByMe)).Ok) 'the owner was trusted without being the current user'
+    }
+    Check 'app folder: the default sits beside the Main Keeper when only the current user can write there' {
+        Use-LocationsFixture {
+            $me = 'S-1-5-21-1-2-3-1000'
+            $downloads = [pscustomobject]@{
+                Path = 'C:\Users\Fixture\Downloads\CPA'; Role = 'Parent'; Owner = $me
+                Aces = @([pscustomobject]@{ Sid = $me; Type = 'Allow'; Rights = [int64]0x1F01FF; Inheritance = 3; Propagation = 0 })
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerCurrentUserSid'   = { $me }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\Fixture') }
+                'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
+                'Get-CoworkerAppRootAclFacts'  = { @($downloads) }
+            } -Body {
+                $beside = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot 'C:\Users\Fixture\Downloads\CPA\cpa-usage-keeper'
+                Expect ($beside -ceq 'C:\Users\Fixture\Downloads\CPA\cpa-usage-keeper-coworker') "default was '$beside'"
+            }
+        }
+    }
+    Check 'app folder: a reparse component is reported as a link only when it has a link type' {
+        $source = Get-Content -LiteralPath (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1') -Raw
+        $fnAt = $source.IndexOf('function Get-CoworkerReparseComponent {')
+        $nextAt = $source.IndexOf("`nfunction ", $fnAt + 10)
+        Expect ($fnAt -gt 0 -and $source.Substring($fnAt, $nextAt - $fnAt) -match '\$item\.LinkType') 'reparse component is reported without a link type (cloud placeholders would be called links)'
+    }
+    Check 'app folder ACL (Windows): a writing account is named, not shown as a SID' {
+        if (-not $IsWindows) { return }
+        Use-LocationsFixture {
+            $guests = 'S-1-5-32-546'
+            $appRoot = 'D:\Tools\CPA\cpa-usage-keeper-coworker'
+            $writable = [pscustomobject]@{
+                Path = 'D:\Tools\CPA\cpa-usage-keeper-coworker'; Role = 'Target'; Owner = 'S-1-5-32-544'
+                Aces = @([pscustomobject]@{ Sid = $guests; Type = 'Allow'; Rights = [int64]0x1F01FF; Inheritance = 0; Propagation = 0 })
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerCurrentUserSid'   = { 'S-1-5-21-1-2-3-1000' }
+                'Get-CoworkerProfileListPaths' = { @() }
+                'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
+                'Get-CoworkerAppRootAclFacts'  = { @($writable) }
+            } -Body {
+                $aclRisk = @(Get-CoworkerAppRootRisks -Path $appRoot | Where-Object { $_.Key -ceq 'loc.warn.appRootAcl' })
+                Expect ($aclRisk.Count -eq 1 -and $aclRisk[0].Arguments[1] -match 'Guests') "owner risk named '$($aclRisk[0].Arguments[1])' instead of the account"
+            }
+        }
+    }
+    Check 'app folder: default sits beside the Main Keeper folder unless another user can write there' {
         Use-LocationsFixture {
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'       = { $true }
                 'Get-CoworkerProfileListPaths' = { @('C:\Users\Fixture') }
                 'Assert-CoworkerLocationPath'  = { param([string] $Path, [string] $Label) $Path }
                 'Get-CoworkerAppRootAclFacts'  = { @([pscustomobject]@{ Path = 'D:\'; Role = 'Target'; Owner = 'S-1-5-32-544'; Aces = @() }) }
+                'Get-CoworkerCurrentUserSid'   = { 'S-1-5-21-1-2-3-1000' }
             } -Body {
                 $beside = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot 'D:\Tools\CPA\cpa-usage-keeper'
                 Expect ($beside -ceq 'D:\Tools\CPA\cpa-usage-keeper-coworker') "sibling default was '$beside'"
-                $fallback = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot 'C:\Users\Fixture\Downloads\CPA\cpa-usage-keeper'
-                Expect ($fallback -ceq $script:CoworkerDefaultAppRoot) "profile fallback was '$fallback'"
+                $otherWritable = [pscustomobject]@{
+                    Path = 'C:\Users\Fixture\Downloads\CPA'; Role = 'Parent'; Owner = 'S-1-5-21-1-2-3-1001'
+                    Aces = @([pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-1001'; Type = 'Allow'; Rights = [int64]0x1F01FF; Inheritance = 3; Propagation = 0 })
+                }
+                Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerAppRootAclFacts' = { @($otherWritable) } } -Body {
+                    $fallback = Get-CoworkerDefaultAppRootFor -IncumbentAppRoot 'C:\Users\Fixture\Downloads\CPA\cpa-usage-keeper'
+                    Expect ($fallback -ceq $script:CoworkerDefaultAppRoot) "a profile folder another user can write did not fall back: '$fallback'"
+                }
                 Expect ((Get-CoworkerDefaultAppRootFor -IncumbentAppRoot '') -ceq $script:CoworkerDefaultAppRoot) 'empty incumbent did not fall back'
             }
         }
     }
-    Check 'app folder ACL: users who can write, delete or re-permission the folder chain are refused' {
+    Check 'app folder ACL: users who can write, delete or re-permission the folder chain are flagged' {
         $admins = 'S-1-5-32-544'; $system = 'S-1-5-18'; $users = 'S-1-5-32-545'
         function New-Ace { param($Sid, $Rights, $Inheritance = 0, $Propagation = 0, $Type = 'Allow') [pscustomobject]@{ Sid = $Sid; Type = $Type; Rights = [int64]$Rights; Inheritance = $Inheritance; Propagation = $Propagation } }
         function New-Fact { param($Path, $Role, $Aces, $Owner = 'S-1-5-32-544') [pscustomobject]@{ Path = $Path; Role = $Role; Owner = $Owner; Aces = @($Aces) } }
@@ -872,6 +1245,70 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         $denyOnly = @((New-Fact 'D:\Apps' 'Parent' @((New-Ace $users $modify 3 0 'Deny'))))
         Expect ((Test-CoworkerAppRootAclFacts -Facts $denyOnly).Ok) 'a Deny rule was treated as a grant'
     }
+    Check 'app folder: rollback archives and pre-rollback-data are coworker-owned names, not foreign content' {
+        foreach ($owned in @('pre-rollback-data', 'versions', 'cpa-usage-keeper.exe.rollback-archive-20260101-000000-abcdef',
+                'coworker-deploy-parser.exe.rollback-archive-20260101-000000-abcdef', 'scripts.rollback-archive-20260101-000000-abcdef')) {
+            Expect (Test-CoworkerAppRootKnownEntry -Name $owned) "$owned is not a known coworker item"
+        }
+        foreach ($foreign in @('notes.txt', 'scripts', 'scripts.txt', 'readme.rollback-archive-note')) {
+            Expect (-not (Test-CoworkerAppRootKnownEntry -Name $foreign)) "$foreign is treated as coworker-owned"
+        }
+    }
+    Check 'app folder: a standard-named folder holding pre-rollback-data and rollback archives draws no foreign-content warning' {
+        Use-LocationsFixture {
+            $appRoot = Join-Path $locationsFixtureRoot 'standard-rollback/cpa-usage-keeper-coworker'
+            New-Item -ItemType Directory -Path (Join-Path $appRoot 'pre-rollback-data') -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $appRoot 'scripts.rollback-archive-20260101-000000-abcdef') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $appRoot 'cpa-usage-keeper.exe.rollback-archive-20260101-000000-abcdef') -Value 'archived'
+            $risks = @(Get-CoworkerAppRootRisks -Path $appRoot)
+            Expect ($risks.Key -notcontains 'loc.warn.appRootNotEmpty') 'coworker-owned rollback items drew a foreign-content warning'
+        }
+    }
+    Check 'service and listener identity: a path reached through a link matches its executable, a foreign path does not' {
+        $real = '/srv/real/cpa-usage-keeper-coworker/winsw.exe'
+        $linked = '/srv/linked/cpa-usage-keeper-coworker/winsw.exe'
+        $resolve = { param([string] $Path) if ($Path.StartsWith('/srv/linked/')) { return ($Path -replace '^/srv/linked/', '/srv/real/') } return $Path }
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerPhysicalPath' = $resolve } -Body {
+            Expect (Test-CoworkerServicePathNameMatches -PathName "`"$linked`"" -ExpectedPathName "`"$real`"") 'a PathName through a link did not match its executable'
+            Expect (-not (Test-CoworkerServicePathNameMatches -PathName $real -ExpectedPathName "`"$real`"")) 'an unquoted PathName was accepted'
+            Expect (-not (Test-CoworkerServicePathNameMatches -PathName '"/srv/other/winsw.exe"' -ExpectedPathName "`"$real`"")) 'a different executable was accepted'
+            Expect (Test-CoworkerListenerIsKeeper -ExecutablePath ($linked -replace 'winsw\.exe$', 'cpa-usage-keeper.exe') -ExpectedExecutable ($real -replace 'winsw\.exe$', 'cpa-usage-keeper.exe')) 'a listener running through a link was not the keeper'
+            Expect (-not (Test-CoworkerListenerIsKeeper -ExecutablePath '/srv/other/cpa-usage-keeper.exe' -ExpectedExecutable '/srv/real/cpa-usage-keeper-coworker/cpa-usage-keeper.exe')) 'a foreign listener was accepted as the keeper'
+        }
+    }
+    Check 'drive root: removing a trailing separator keeps the separator on a root' {
+        Expect ((Remove-CoworkerTrailingSeparator -FullPath 'D:\') -ceq 'D:\') 'a drive root lost its separator'
+        Expect ((Remove-CoworkerTrailingSeparator -FullPath 'D:\data\') -ceq 'D:\data') 'a folder kept its trailing separator'
+        Expect ((Remove-CoworkerTrailingSeparator -FullPath '/') -ceq '/') 'a POSIX root lost its separator'
+    }
+    Check 'data folder: the drive-root warning fires only when the data folder itself is a drive root' {
+        $unknownProfiles = [pscustomobject]@{ Known = $false; Paths = @(); Reason = '' }
+        Expect ((Get-CoworkerConfigRootRisks -Path 'D:\' -ProfileSnapshot $unknownProfiles).Key -contains 'loc.warn.configRootVolumeRoot') 'a drive root as data folder drew no whole-drive warning'
+        Expect ((Get-CoworkerConfigRootRisks -Path 'D:\data\.cpa-usage-keeper-coworker' -ProfileSnapshot $unknownProfiles).Key -notcontains 'loc.warn.configRootVolumeRoot') 'a data folder on a drive root drew the whole-drive warning'
+    }
+    Check 'links: a link on the Main database or the incumbent .env is reported as a reading link' {
+        $seam = { param([string] $Path) if ($Path -like '*app.db') { return '/srv/work/app.db' } if ($Path -like '*/.env') { return '/srv/incumbent/.env' } return '' }
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerReparseComponent' = $seam } -Body {
+            $profiles = [pscustomobject]@{ Known = $true; Paths = @(); Reason = '' }
+            $mainKeys = @((Get-CoworkerMainDatabaseRisks -Path '/srv/work/app.db' -IncumbentWorkDir '/srv/work' -ProfileSnapshot $profiles).Key)
+            Expect ($mainKeys -contains 'loc.warn.reparsePointRead') 'a Main database link was not reported as a reading link'
+            $incumbentKeys = @((Get-CoworkerIncumbentRisks -Path '/srv/incumbent').Key)
+            Expect ($incumbentKeys -contains 'loc.warn.reparsePointRead') 'an incumbent .env link was not reported as a reading link'
+        }
+    }
+    Check 'default Main database: a relative WORK_DIR gives no default, even when the current folder holds the database' {
+        $folder = Join-Path ([IO.Path]::GetTempPath()) ('cwd-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path (Join-Path $folder 'data') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $folder 'data/app.db') -Value 'not a database'
+        $entries = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        $entries['WORK_DIR'] = 'data'
+        Push-Location -LiteralPath $folder
+        try { Expect ((Get-CoworkerDefaultMainDatabasePath -Entries $entries) -ceq '') 'a relative WORK_DIR produced a default Main database' }
+        finally {
+            Pop-Location
+            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     Check 'app folder: an existing file at the app folder path is refused' {
         Use-LocationsFixture {
             $filePath = Join-Path $locationsFixtureRoot 'cpa-usage-keeper-coworker'
@@ -917,8 +1354,6 @@ SERVICE_NAME: CPAUsageKeeperCoworker
                 @{ Name = 'relative path'; Overrides = @{ IncumbentAppRoot = 'relative\incumbent' } }
                 @{ Name = 'device prefix'; Overrides = @{ ConfigRoot = '\\?\' + (Join-Path (Join-Path $locationsFixtureRoot 'profile') '.cpa-usage-keeper-coworker') } }
                 @{ Name = 'non-canonical path'; Overrides = @{ IncumbentAppRoot = (Join-Path $locationsFixtureRoot 'incumbent') + [IO.Path]::DirectorySeparatorChar } }
-                @{ Name = 'AppRoot wrong name'; Overrides = @{ AppRoot = Join-Path $locationsFixtureRoot 'other-app' } }
-                @{ Name = 'wrong ConfigRoot leaf'; Overrides = @{ ConfigRoot = Join-Path (Join-Path $locationsFixtureRoot 'profile') 'Documents' } }
                 @{ Name = 'ConfigRoot inside AppRoot'; Overrides = @{ ConfigRoot = Join-Path (Join-Path $script:CoworkerAppRoot 'nested') '.cpa-usage-keeper-coworker' } }
                 @{ Name = 'AppRoot inside the protected state root'; Overrides = @{ AppRoot = Join-Path $script:CoworkerProtectedStateRoot 'cpa-usage-keeper-coworker' } }
                 @{ Name = 'IncumbentAppRoot inside the protected state root'; Overrides = @{ IncumbentAppRoot = Join-Path $script:CoworkerProtectedStateRoot 'incumbent' } }
@@ -944,12 +1379,28 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             Expect ($accepted.Count -eq 0) "accepted malformed record(s): $($accepted -join ', ')"
         }
     }
+    Check 'locations record: a non-standard AppRoot name or ConfigRoot leaf reads silently' {
+        Use-LocationsFixture {
+            $caseDir = Join-Path $locationsFixtureRoot 'nonstandard-record'
+            New-Item -ItemType Directory -Path $caseDir | Out-Null
+            $recordPath = Join-Path $caseDir 'deployment-locations.json'
+            $document = New-LocationsDocument -Overrides @{
+                AppRoot    = Join-Path $locationsFixtureRoot 'other-app'
+                ConfigRoot = Join-Path (Join-Path $locationsFixtureRoot 'profile') 'Documents'
+            }
+            [IO.File]::WriteAllText($recordPath, (ConvertTo-Json -InputObject $document -Depth 3))
+            $output = @(& { Read-CoworkerDeploymentLocations -Path $recordPath } 3>&1 6>&1)
+            Expect ($output.Count -eq 1 -and $output[0] -is [hashtable]) "record read printed output: $($output | Out-String)"
+            Expect ($output[0].AppRoot -ceq $document.AppRoot) 'non-standard AppRoot not returned'
+            Expect ($output[0].ConfigRoot -ceq $document.ConfigRoot) 'non-standard ConfigRoot not returned'
+        }
+    }
     Check 'locations record: Write refuses invalid input and writes nothing' {
         Use-LocationsFixture {
             $badValues = New-LocationsValues
-            $badValues.ConfigRoot = Join-Path (Join-Path $locationsFixtureRoot 'profile') 'Documents'
+            $badValues.ConfigRoot = Join-Path $badValues.AppRoot 'nested\.cpa-usage-keeper-coworker'
             $refusedPath = Join-Path (Join-Path $locationsFixtureRoot 'refused-state') 'deployment-locations.json'
-            Expect-Refused { Write-CoworkerDeploymentLocations -Locations $badValues -Path $refusedPath } 'wrong ConfigRoot leaf written'
+            Expect-Refused { Write-CoworkerDeploymentLocations -Locations $badValues -Path $refusedPath } 'ConfigRoot inside AppRoot written'
             Expect (-not (Test-Path -LiteralPath $refusedPath)) 'refused write left a record behind'
             Expect (-not (Test-Path -LiteralPath (Split-Path -Parent $refusedPath))) 'refused write created its folder'
         }
@@ -1107,49 +1558,266 @@ SERVICE_NAME: CPAUsageKeeperCoworker
                 Expect ($message.Contains($deleteRule)) "protected-folder refusal lacks recovery wording: $message"
                 Expect ($message.Contains('restore SYSTEM and Administrators-only permissions')) "protected-folder refusal lacks the ACL fix: $message"
             }
-
-            $profileEntry = Split-Path -Parent (New-LocationsValues).ConfigRoot
+        }
+    }
+    Check 'locations record: a ConfigRoot outside a profile draws a warning, found among several profiles, and only on Windows' {
+        Use-LocationsFixture {
+            $values = New-LocationsValues
+            $profileEntry = Split-Path -Parent $values.ConfigRoot
+            $outside = Join-Path $locationsFixtureRoot 'outside-profile\.cpa-usage-keeper-coworker'
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $false }
+                'Get-CoworkerProfileListPaths' = { @() }
+            } -Body {
+                Expect (@(Get-CoworkerConfigRootRisks -Path $outside).Key -notcontains 'loc.warn.configRootNotProfile') 'profile risk reported off Windows'
+            }
+            Invoke-WithFunctionSeams -Seams @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse', $profileEntry, 'C:\WINDOWS\ServiceProfiles\LocalService') }
+            } -Body {
+                Expect (@(Get-CoworkerConfigRootRisks -Path $values.ConfigRoot).Count -eq 0) 'profile entry among several draws a risk'
+                Expect (@(Get-CoworkerConfigRootRisks -Path $outside).Key -contains 'loc.warn.configRootNotProfile') 'outside-profile risk missing'
+            }
             Invoke-WithFunctionSeams -Seams @{
                 'Test-CoworkerOnWindows'       = { $true }
                 'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse') }
             } -Body {
-                $message = & $thrownText { Assert-CoworkerConfigRootProfileEntry -ConfigRoot (Join-Path $profileEntry '.cpa-usage-keeper-coworker') -Source 'test record' }
-                Expect ($message.Contains($deleteRule)) "ProfileList refusal lacks recovery wording: $message"
-                Expect ($message.Contains('restore the ProfileList entry')) "ProfileList refusal lacks the profile fix: $message"
+                $risks = @(Get-CoworkerConfigRootRisks -Path 'C:\.cpa-usage-keeper-coworker')
+                Expect ($risks.Key -notcontains 'loc.warn.configRootVolumeRoot') 'a folder on a drive root drew the whole-drive warning'
+                Expect ($risks.Key -contains 'loc.warn.configRootNotProfile') 'a folder on a drive root did not draw the profile warning'
             }
         }
     }
-    Check 'locations record: the ConfigRoot parent must be a ProfileList entry on Windows only' {
+
+    Check 'profile list: one read serves every location risk that needs it' {
+        $script:profileReads = 0
+        $seams = @{
+            'Test-CoworkerOnWindows'       = { $true }
+            'Get-CoworkerAppRootAclFacts'  = { throw 'acl skipped (synthetic)' }
+            'Get-CoworkerProfileListPaths' = { $script:profileReads++; @('C:\Users\Fixture') }
+        }
+        Invoke-WithFunctionSeams -Seams $seams -Body {
+            $snapshot = Get-CoworkerProfileListSnapshot
+            Expect ($snapshot.Known -and @($snapshot.Paths).Count -eq 1) 'snapshot did not carry the read paths'
+            Get-CoworkerAppRootRisks -Path 'C:\Users\Fixture\cpa-usage-keeper-coworker' -ProfileSnapshot $snapshot | Out-Null
+            Get-CoworkerConfigRootRisks -Path 'C:\Users\Fixture\.cpa-usage-keeper-coworker' -ProfileSnapshot $snapshot | Out-Null
+            Get-CoworkerMainDatabaseRisks -Path 'C:\Users\Fixture\app.db' -IncumbentWorkDir 'C:\Users\Fixture\work' -ProfileSnapshot $snapshot | Out-Null
+            Expect ($script:profileReads -eq 1) "ProfileList was read $($script:profileReads) times for one run"
+        }
+    }
+    Check 'profile list: a failed read is returned as data, reported once when a helper reads it alone, and never again when a shared snapshot carries it' {
+        Invoke-WithFunctionSeams -Seams @{
+            'Test-CoworkerOnWindows'       = { $true }
+            'Get-CoworkerProfileListPaths' = { throw 'registry unavailable (synthetic)' }
+        } -Body {
+            $snapshot = Get-CoworkerProfileListSnapshot
+            Expect (-not $snapshot.Known -and $snapshot.Reason -like '*registry unavailable*') 'failed read not returned as data'
+            $shared = @(Get-CoworkerConfigRootRisks -Path 'C:\Users\Fixture\.cpa-usage-keeper-coworker' -ProfileSnapshot $snapshot)
+            Expect (@($shared | Where-Object { $_.Key -ceq 'loc.warn.inspectFailed' }).Count -eq 0) 'a shared failed read was reported again'
+            Expect ($shared.Key -notcontains 'loc.warn.configRootNotProfile') 'a failed read drew a profile warning'
+            $alone = @(Get-CoworkerConfigRootRisks -Path 'C:\Users\Fixture\.cpa-usage-keeper-coworker')
+            $reports = @($alone | Where-Object { $_.Key -ceq 'loc.warn.inspectFailed' -and $_.Arguments[0] -ceq 'profileList' })
+            Expect ($reports.Count -eq 1) "a standalone failed read was reported $($reports.Count) times"
+        }
+    }
+    Check 'protected directory: created under a root reached through a link when the walk stops at that root, refused above it' {
         Use-LocationsFixture {
-            $values = New-LocationsValues
-            $profileEntry = Split-Path -Parent $values.ConfigRoot
-            Invoke-WithFunctionSeams -Seams @{
-                'Test-CoworkerOnWindows'      = { $false }
-                'Get-CoworkerProfileListPaths' = { @() }
-            } -Body {
-                Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
+            $realRoot = Join-Path $locationsFixtureRoot 'linked-real'
+            New-Item -ItemType Directory -Path $realRoot -Force | Out-Null
+            $linkedRoot = Join-Path $locationsFixtureRoot 'linked-root'
+            New-Item -ItemType SymbolicLink -Path $linkedRoot -Target $realRoot | Out-Null
+            New-CoworkerProtectedDirectory -Path (Join-Path $linkedRoot 'versions') -ReparseCheckStopAt $linkedRoot | Out-Null
+            Expect (Test-Path -LiteralPath (Join-Path $realRoot 'versions') -PathType Container) 'directory not created under the linked root'
+            $refusedAbove = $false
+            try { New-CoworkerProtectedDirectory -Path (Join-Path $linkedRoot 'unstopped') | Out-Null } catch { $refusedAbove = $true }
+            Expect $refusedAbove 'a link above the stop point was accepted'
+            $innerLink = Join-Path $linkedRoot 'inner'
+            New-Item -ItemType SymbolicLink -Path $innerLink -Target $realRoot | Out-Null
+            $refusedBelow = $false
+            try { New-CoworkerProtectedDirectory -Path (Join-Path $innerLink 'versions') -ReparseCheckStopAt $linkedRoot | Out-Null } catch { $refusedBelow = $true }
+            Expect $refusedBelow 'a link below the stop point was accepted'
+        }
+    }
+    Check 'risk helpers: a failing ACL, ProfileList, link, header or file-open probe is reported as an inspection warning' {
+        Use-LocationsFixture {
+            $database = Join-Path $locationsFixtureRoot 'inspect/app.db'
+            New-Item -ItemType Directory -Path (Split-Path -Parent $database) -Force | Out-Null
+            Set-Content -LiteralPath $database -Value 'SQLite format 3' -NoNewline
+            $seams = @{
+                'Test-CoworkerOnWindows'       = { $true }
+                'Get-CoworkerAppRootAclFacts'  = { param([string] $Path) throw 'access denied (synthetic)' }
+                'Get-CoworkerProfileListPaths' = { throw 'registry unavailable (synthetic)' }
+                'Get-CoworkerReparseComponent' = { throw 'link probe failed (synthetic)' }
+                'Test-CoworkerSqliteFileHeader' = { throw 'file open failed (synthetic)' }
             }
-            Invoke-WithFunctionSeams -Seams @{
-                'Test-CoworkerOnWindows'      = { $true }
-                'Get-CoworkerProfileListPaths' = { @($profileEntry) }
-            } -Body {
-                Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
+            Invoke-WithFunctionSeams -Seams $seams -Body {
+                $results = [ordered]@{
+                    AppRoot    = @(Get-CoworkerAppRootRisks -Path 'C:\Apps\cpa-usage-keeper-coworker')
+                    ConfigRoot = @(Get-CoworkerConfigRootRisks -Path 'C:\Users\Fixture\.cpa-usage-keeper-coworker')
+                    MainDb     = @(Get-CoworkerMainDatabaseRisks -Path $database -IncumbentWorkDir 'C:\Work')
+                    Incumbent  = @(Get-CoworkerIncumbentRisks -Path 'C:\Apps\CLIProxyAPI\cpa-usage-keeper')
+                }
+                foreach ($name in $results.Keys) {
+                    $inspections = @($results[$name] | Where-Object { $_.Key -ceq 'loc.warn.inspectFailed' })
+                    Expect ($inspections.Count -ge 1) "$name reported no inspection warning"
+                    foreach ($inspection in $inspections) {
+                        Expect ($inspection.Message -cmatch '^Could not inspect .+: .+') "$name inspection message: $($inspection.Message)"
+                        Expect ($inspection.Arguments.Count -eq 2) "$name inspection arguments: $($inspection.Arguments.Count)"
+                        Expect ($script:CoworkerInspectThingText.ContainsKey([string]$inspection.Arguments[0])) "$name inspection names a thing without a catalog key: $($inspection.Arguments[0])"
+                    }
+                }
             }
-            # A real machine lists many profiles; the entry must be found among several, not only when it is alone.
-            Invoke-WithFunctionSeams -Seams @{
-                'Test-CoworkerOnWindows'      = { $true }
-                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse', $profileEntry, 'C:\WINDOWS\ServiceProfiles\LocalService') }
-            } -Body {
-                Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record'
+        }
+    }
+    Check 'risk helpers: a link probe that fails on a folder with no link never refuses the install' {
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerReparseComponent' = { throw 'link probe failed (synthetic)' } } -Body {
+            $risks = @(Get-CoworkerIncumbentRisks -Path 'C:\Apps\CLIProxyAPI\cpa-usage-keeper')
+            Expect ($risks.Key -contains 'loc.warn.inspectFailed') 'failed link probe not reported'
+        }
+    }
+    Check 'foreign overwrite: a non-standard app folder holding a payload file is refused unless the record names it' {
+        Use-LocationsFixture {
+            $foreignApp = Join-Path $locationsFixtureRoot 'foreign-app'
+            New-Item -ItemType Directory -Path $foreignApp -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $foreignApp 'winsw.xml') -Value '<service/>'
+            $foreignConfig = Join-Path $locationsFixtureRoot 'profile\.cpa-usage-keeper-coworker'
+            Expect-Refused { Assert-CoworkerNoForeignOverwrite -AppRoot $foreignApp -ConfigRoot $foreignConfig } 'foreign winsw.xml accepted'
+            $recorded = New-LocationsValues
+            $recorded.AppRoot = $foreignApp
+            Write-CoworkerDeploymentLocations -Locations $recorded
+            try { Assert-CoworkerNoForeignOverwrite -AppRoot $foreignApp -ConfigRoot $foreignConfig }
+            catch { throw "recorded foreign folder refused: $($_.Exception.Message)" }
+            finally { Remove-Item -LiteralPath $script:CoworkerDeploymentLocationsPath -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    Check 'foreign overwrite: a non-standard app folder holding the keeper program is refused unless the record names it' {
+        Use-LocationsFixture {
+            $foreignApp = Join-Path $locationsFixtureRoot 'foreign-keeper-exe'
+            New-Item -ItemType Directory -Path $foreignApp -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $foreignApp 'cpa-usage-keeper.exe') -Value 'MZ'
+            $foreignConfig = Join-Path $locationsFixtureRoot 'profile\.cpa-usage-keeper-coworker'
+            Expect-Refused { Assert-CoworkerNoForeignOverwrite -AppRoot $foreignApp -ConfigRoot $foreignConfig } 'foreign cpa-usage-keeper.exe accepted'
+            $recorded = New-LocationsValues
+            $recorded.AppRoot = $foreignApp
+            Write-CoworkerDeploymentLocations -Locations $recorded
+            try { Assert-CoworkerNoForeignOverwrite -AppRoot $foreignApp -ConfigRoot $foreignConfig }
+            catch { throw "recorded keeper folder refused: $($_.Exception.Message)" }
+            finally { Remove-Item -LiteralPath $script:CoworkerDeploymentLocationsPath -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    Check 'foreign overwrite: a non-standard app folder holding versions or pre-rollback-data is refused unless the record names it' {
+        Use-LocationsFixture {
+            $standardData = Join-Path $locationsFixtureRoot 'profile\.cpa-usage-keeper-coworker'
+            foreach ($ownedName in @('versions', 'pre-rollback-data')) {
+                $foreignApp = Join-Path $locationsFixtureRoot "foreign-$ownedName"
+                New-Item -ItemType Directory -Path (Join-Path $foreignApp $ownedName) -Force | Out-Null
+                Expect-Refused { Assert-CoworkerNoForeignOverwrite -AppRoot $foreignApp -ConfigRoot $standardData } "foreign $ownedName accepted"
+                $recorded = New-LocationsValues
+                $recorded.AppRoot = $foreignApp
+                Write-CoworkerDeploymentLocations -Locations $recorded
+                try { Assert-CoworkerNoForeignOverwrite -AppRoot $foreignApp -ConfigRoot $standardData }
+                catch { throw "recorded folder holding $ownedName refused: $($_.Exception.Message)" }
+                finally { Remove-Item -LiteralPath $script:CoworkerDeploymentLocationsPath -Force -ErrorAction SilentlyContinue }
             }
-            Invoke-WithFunctionSeams -Seams @{
-                'Test-CoworkerOnWindows'      = { $true }
-                'Get-CoworkerProfileListPaths' = { @('C:\Users\SomeoneElse') }
-            } -Body {
-                $message = $null
-                try { Assert-CoworkerConfigRootProfileEntry -ConfigRoot $values.ConfigRoot -Source 'test record' } catch { $message = $_.Exception.Message }
-                Expect ($message -match 'ProfileList') "a non-ProfileList parent was accepted: $message"
+            $standardApp = Join-Path $locationsFixtureRoot 'standard-versions\cpa-usage-keeper-coworker'
+            New-Item -ItemType Directory -Path (Join-Path $standardApp 'versions') -Force | Out-Null
+            Assert-CoworkerNoForeignOverwrite -AppRoot $standardApp -ConfigRoot $standardData
+        }
+    }
+    Check 'foreign overwrite: a non-standard data folder holding app.db is refused unless the record names it' {
+        Use-LocationsFixture {
+            $appRoot = Join-Path $locationsFixtureRoot 'standard-app\cpa-usage-keeper-coworker'
+            $foreignData = Join-Path $locationsFixtureRoot 'foreign-data'
+            New-Item -ItemType Directory -Path $foreignData -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $foreignData 'app.db') -Value 'SQLite format 3'
+            Expect-Refused { Assert-CoworkerNoForeignOverwrite -AppRoot $appRoot -ConfigRoot $foreignData } 'foreign app.db accepted'
+            $standardData = Join-Path $locationsFixtureRoot 'profile\.cpa-usage-keeper-coworker'
+            New-Item -ItemType Directory -Path $standardData -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $standardData 'app.db') -Value 'SQLite format 3'
+            Assert-CoworkerNoForeignOverwrite -AppRoot $appRoot -ConfigRoot $standardData
+        }
+    }
+    Check 'physical overlap: a data folder linked into the incumbent WORK_DIR is not disjoint' {
+        Use-LocationsFixture {
+            $work = Join-Path $locationsFixtureRoot 'physical-work'
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            $link = Join-Path $locationsFixtureRoot 'physical-link'
+            New-Item -ItemType SymbolicLink -Path $link -Target $work | Out-Null
+            Expect (-not (Test-CoworkerLocationsDisjoint $link $work)) 'link to WORK_DIR counted as disjoint'
+            Expect (-not (Test-CoworkerLocationsDisjoint (Join-Path $link 'data') $work)) 'child of a link to WORK_DIR counted as disjoint'
+            Expect (Test-CoworkerLocationsDisjoint (Join-Path $locationsFixtureRoot 'physical-other') $work) 'unrelated folders reported as overlapping'
+            Expect ((Get-CoworkerPhysicalPath (Join-Path $link 'data')) -ceq (Join-Path $work 'data')) 'physical path did not resolve the link'
+        }
+    }
+    Check 'reparse stop: the walk skips the stop folder and its ancestors but still refuses a link below it' {
+        $stopRoot = Join-Path $tempRoot 'stop-root'
+        New-Item -ItemType Directory -Path $stopRoot -Force | Out-Null
+        $linkBelow = Join-Path $stopRoot 'versions-link'
+        New-Item -ItemType SymbolicLink -Path $linkBelow -Target $redirectTarget | Out-Null
+        Assert-CoworkerNoReparsePointOnPath -Path (Join-Path $redirectLink 'versions') -StopAt $redirectLink
+        $refused = $false
+        try { Assert-CoworkerNoReparsePointOnPath -Path (Join-Path $linkBelow 'versions') -StopAt $stopRoot } catch { $refused = $true }
+        Expect $refused 'link below the stop folder accepted'
+        Assert-CoworkerNoReparsePointOnPath -Path (Join-Path $stopRoot 'versions') -StopAt $stopRoot
+    }
+    Check 'location risks: findings are returned as data and never thrown' {
+        Use-LocationsFixture {
+            $workDir = Join-Path $locationsFixtureRoot 'risk-work'
+            $outside = Join-Path $locationsFixtureRoot 'risk-outside\app.db'
+            $mainRisks = @(Get-CoworkerMainDatabaseRisks -Path $outside -IncumbentWorkDir $workDir)
+            Expect ($mainRisks.Key -contains 'loc.warn.mainOutsideWorkDir') 'outside Main database not reported'
+            $unknownRisks = @(Get-CoworkerMainDatabaseRisks -Path $outside -IncumbentWorkDir '')
+            Expect ($unknownRisks.Key -contains 'loc.warn.workDirUnknown') 'empty WORK_DIR not reported'
+            $notSqlite = Join-Path $locationsFixtureRoot 'risk-not-sqlite.db'
+            Set-Content -LiteralPath $notSqlite -Value 'plain text'
+            Expect ((@(Get-CoworkerMainDatabaseRisks -Path $notSqlite -IncumbentWorkDir $locationsFixtureRoot).Key) -contains 'loc.warn.mainNotSqlite') 'non-SQLite file not reported'
+            $configRisks = @(Get-CoworkerConfigRootRisks -Path (Join-Path $locationsFixtureRoot 'data-named-other'))
+            Expect ($configRisks.Key -contains 'loc.warn.configRootName') 'non-standard data folder name not reported'
+            foreach ($risk in @($mainRisks + $unknownRisks + $configRisks)) {
+                Expect ($risk.Message -is [string] -and $risk.Message.Length -gt 0 -and $risk.Key -like 'loc.warn.*') 'risk without key or message'
             }
+        }
+    }
+
+    Check 'relative WORK_DIR: the current folder cannot decide an overlap, and the destination and deployment checks accept the app folder' {
+        Use-LocationsFixture {
+            $holder = Join-Path $locationsFixtureRoot 'relative-holder'
+            $app = Join-Path $holder 'cpa-usage-keeper-coworker'
+            New-Item -ItemType Directory -Path $app -Force | Out-Null
+            $data = Join-Path (Join-Path $locationsFixtureRoot 'relative-data') '.cpa-usage-keeper-coworker'
+            $incumbent = Join-Path $locationsFixtureRoot 'relative-incumbent'
+            Push-Location -LiteralPath $holder
+            try {
+                Expect (Test-CoworkerLocationsDisjoint -A $app -B '.') 'a relative WORK_DIR was resolved against the current folder'
+                $workDir = Get-CoworkerUsableWorkDir -Path '.'
+                Expect ($workDir -ceq '') 'a relative WORK_DIR was treated as usable'
+                $arguments = $destinationBase.Clone()
+                $arguments['AppRoot'] = $app
+                $arguments['ConfigRoot'] = $data
+                $arguments['IncumbentAppRoot'] = $incumbent
+                $arguments['IncumbentWorkDir'] = $workDir
+                $destination = Test-CoworkerDestination @arguments
+                Expect ($destination.Ok) ($destination.Failures -join '; ')
+                Assert-CoworkerDeploymentPathsSafe -AppRoot $app -ConfigRoot $data -IncumbentAppRoot $incumbent -IncumbentWorkDir $workDir
+            }
+            finally { Pop-Location }
+        }
+    }
+    Check 'incumbent folder: a link on the folder draws one link warning, not one for the folder and one for its .env' {
+        Use-LocationsFixture {
+            $realIncumbent = Join-Path $locationsFixtureRoot 'incumbent-real'
+            New-Item -ItemType Directory -Path $realIncumbent -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $realIncumbent '.env') -Value 'APP_PORT=8318'
+            $linkedIncumbent = Join-Path $locationsFixtureRoot 'incumbent-linked'
+            New-Item -ItemType SymbolicLink -Path $linkedIncumbent -Target $realIncumbent | Out-Null
+            $reparse = @(Get-CoworkerIncumbentRisks -Path $linkedIncumbent | Where-Object { $_.Key -ceq 'loc.warn.reparsePointRead' })
+            Expect ($reparse.Count -eq 1) "linked incumbent folder drew $($reparse.Count) link warnings"
+        }
+    }
+    Check 'incumbent folder: a failing link probe is reported once, not once per probe' {
+        Invoke-WithFunctionSeams -Seams @{ 'Get-CoworkerReparseComponent' = { param([string] $Path) throw 'link probe failed (synthetic)' } } -Body {
+            $inspections = @(Get-CoworkerIncumbentRisks -Path 'C:\Apps\CLIProxyAPI\cpa-usage-keeper' | Where-Object { $_.Key -ceq 'loc.warn.inspectFailed' })
+            Expect ($inspections.Count -eq 1) "failing link probe was reported $($inspections.Count) times"
         }
     }
 
@@ -1227,14 +1895,19 @@ SERVICE_NAME: CPAUsageKeeperCoworker
             if ($lockAt -gt 0) { Expect ($assertAt -lt $lockAt) "$name asserts after taking the lock" }
         }
     }
-    Check 'static: no hardcoded user name in deploy/coworker or the launcher' {
-        $userToken = 'sae' + 'ids'
+    Check 'static: every C:\Users path in deploy/coworker or the launcher names a placeholder account' {
+        $allowedAccounts = @('Fixture', 'FixtureUser', 'SomeoneElse', 'RUNNER~1', 'example', '<user>')
+        $userPathPattern = '(?i)[A-Za-z]:[\\/]+Users[\\/]+([^\\/\s''"\)\]\*]+)'
         $coworkerDir = Split-Path -Parent $windowsDir
         $repoRoot = Split-Path -Parent (Split-Path -Parent $coworkerDir)
         $launcherPath = Join-Path $repoRoot 'scripts' 'Start-CoworkerDeployment.ps1'
         $files = @(Get-ChildItem -LiteralPath $coworkerDir -Recurse -File) + @(Get-Item -LiteralPath $launcherPath)
-        $offenders = @($files | Select-String -Pattern $userToken -SimpleMatch | ForEach-Object { $_.Path } | Sort-Object -Unique)
-        Expect ($offenders.Count -eq 0) "hardcoded user name found in: $($offenders -join ', ')"
+        $offenders = @(
+            $files | Select-String -Pattern $userPathPattern -AllMatches | Where-Object {
+                @($_.Matches | Where-Object { $_.Groups[1].Value -notin $allowedAccounts }).Count -gt 0
+            } | ForEach-Object { $_.Path } | Sort-Object -Unique
+        )
+        Expect ($offenders.Count -eq 0) "a C:\Users path names an account other than the placeholders, in: $($offenders -join ', ')"
     }
 }
 finally {

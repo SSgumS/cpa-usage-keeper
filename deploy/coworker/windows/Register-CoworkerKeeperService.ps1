@@ -102,13 +102,22 @@ if ($Commit) {
     finally {
         $PSNativeCommandUseErrorActionPreference = $savedFailurePref
     }
+    $failureActionsProblem = $null
     if ($failureExit -ne 0) {
-        throw "sc.exe failure-actions configuration failed with exit code $failureExit"
+        $failureActionsProblem = "sc.exe failure-actions configuration failed with exit code $failureExit"
     }
-    $parsedFailure = Get-CoworkerServiceFailureActions
-    $shape = Test-CoworkerScFailureShape -Parsed $parsedFailure -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
-    if (-not $shape.Ok) {
-        throw "SCM failure-action verification failed: $($shape.Failure)"
+    else {
+        try {
+            $parsedFailure = Get-CoworkerServiceFailureActions
+            $shape = Test-CoworkerScFailureShape -Parsed $parsedFailure -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
+            if (-not $shape.Ok) { $failureActionsProblem = "verification failed: $($shape.Failure)" }
+        }
+        catch {
+            $failureActionsProblem = "check failed: $($_.Exception.Message)"
+        }
+    }
+    if ($failureActionsProblem) {
+        Write-Host "WARN  SCM failure actions not confirmed: $failureActionsProblem. The service stays installed with automatic start; re-run Register-CoworkerKeeperService.ps1 -Commit to retry." -ForegroundColor Yellow
     }
     # Proof, not assumption: read the configured start mode back from SCM.
     $svcNow = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction SilentlyContinue

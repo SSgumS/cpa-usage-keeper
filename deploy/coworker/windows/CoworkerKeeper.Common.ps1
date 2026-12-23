@@ -438,15 +438,17 @@ function Assert-CoworkerServiceAvailableForOperation {
     }
 }
 
-# Proves deployment roots are safe BEFORE any mutation: no link or junction on any
-# existing ancestor of a destination, destinations disjoint from each other's roots and
-# from incumbent roots, and logs and backups held inside the config root.
+# Proves deployment roots are safe BEFORE any mutation: destinations are rooted, physically disjoint from
+# each other and from the incumbent roots, and logs and backups sit inside the config root. Links are
+# warned about by the location risks, not refused here.
 function Assert-CoworkerDeploymentPathsSafe {
     param(
         [Parameter(Mandatory)] [string] $AppRoot,
         [Parameter(Mandatory)] [string] $ConfigRoot,
         [Parameter(Mandatory)] [string] $IncumbentAppRoot,
-        [Parameter(Mandatory)] [string] $IncumbentWorkDir
+        # Empty is allowed: an unknown WORK_DIR still leaves the Main database folder to protect (ExtraIncumbentRoots).
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
+        [AllowEmptyCollection()] [string[]] $ExtraIncumbentRoots = @()
     )
     $destinations = [ordered]@{
         AppRoot    = $AppRoot
@@ -458,17 +460,18 @@ function Assert-CoworkerDeploymentPathsSafe {
     foreach ($name in $destinations.Keys) {
         $path = [string]$destinations[$name]
         if (-not [IO.Path]::IsPathRooted($path)) { throw "$name path '$path' is not absolute." }
-        Assert-CoworkerNoReparsePointOnPath -Path $path
     }
-    if (-not (Test-CoworkerPathsDisjoint $AppRoot $ConfigRoot)) {
+    if (-not (Test-CoworkerLocationsDisjoint $AppRoot $ConfigRoot)) {
         throw "AppRoot '$AppRoot' and ConfigRoot '$ConfigRoot' overlap."
     }
     if (-not (Test-CoworkerPathWithin $destinations.Logs $ConfigRoot) -or -not (Test-CoworkerPathWithin $destinations.Backups $ConfigRoot)) {
         throw 'logs and backups must be inside the config root.'
     }
-    foreach ($incumbent in @($IncumbentAppRoot, $IncumbentWorkDir)) {
-        foreach ($candidate in @($AppRoot, $ConfigRoot)) {
-            if (-not (Test-CoworkerPathsDisjoint $candidate $incumbent)) {
+    $incumbentRoots = @($IncumbentAppRoot, $IncumbentWorkDir) + @($ExtraIncumbentRoots | Where-Object { $_ })
+    foreach ($incumbent in $incumbentRoots) {
+        if ([string]::IsNullOrWhiteSpace([string]$incumbent)) { continue }
+        foreach ($candidate in @($AppRoot, $ConfigRoot, $destinations.Logs, $destinations.Backups)) {
+            if (-not (Test-CoworkerLocationsDisjoint $candidate ([string]$incumbent))) {
                 throw "'$candidate' overlaps incumbent root '$incumbent'."
             }
         }
@@ -478,12 +481,12 @@ function Assert-CoworkerDeploymentPathsSafe {
 # Refuses any existing payload destination that is a symbolic link or junction,
 # including a dangling direct file link. Get-Item sees the link itself where
 # Test-Path would report it absent, so a redirect cannot hide from the check.
+# A folder link is not refused here: writes through it land at its target, which
+# the overlap checks compare physically.
 function Assert-CoworkerPayloadTargetsSafe {
     param(
-        [Parameter(Mandatory)] [string] $AppRoot,
         [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $Targets
     )
-    Assert-CoworkerNoReparsePointOnPath -Path $AppRoot
     foreach ($target in $Targets) {
         $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
         if ($null -eq $existing) { continue }
@@ -872,13 +875,16 @@ $script:WinSWSha256 = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4
 $script:WinSWDownloadUrl = "https://github.com/winsw/winsw/releases/download/$($script:WinSWVersion)/$($script:WinSWFileName)"
 
 # Firewall remote scope for the coworker inbound rule. 'Any' means the whole
-# LAN can reach the service (the rule is Private-profile only, so public
+# LAN can reach the service (the rule is Domain and Private only, so public
 # networks stay closed). Tighten to a single subnet like '192.168.1.0/24' if
 # the LAN should not see it. A guided install stores a comma-separated list of
 # IPv4 hosts, CIDRs or a-b ranges here (canonical form, see
 # ConvertTo-CoworkerNetworkScope). Always a single string: the firewall cmdlets
 # receive it split into tokens by Get-CoworkerScopeTokens.
 $script:CoworkerAllowedRemoteAddress = 'Any'
+
+# Profiles the coworker inbound rule is written for. Public is never written.
+$script:CoworkerFirewallProfiles = @('Domain', 'Private')
 
 # Validates the declared scope once at dot-source time: everything downstream
 # (rule creation, matching, probing) assumes a single non-empty string, and a
@@ -1648,6 +1654,9 @@ function Grant-CoworkerDirectoryAccess {
         [System.Security.AccessControl.InheritanceFlags] $Inheritance = 'ContainerInherit,ObjectInherit',
         [System.Security.AccessControl.PropagationFlags] $Propagation = 'None'
     )
+    # Set-Acl through a junction changes the link's own security descriptor, not its target, so
+    # the grant, its ledger entry and its snapshot all name the real folder.
+    $Path = Get-CoworkerPhysicalPath -Path $Path
     $sid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
     $before = Get-CoworkerSidAclState -Path $Path -Sid $sid
     $plan = New-CoworkerDirectoryGrantPlan -BeforeAces $before -Rights $Rights -Inheritance $Inheritance -Propagation $Propagation
@@ -2205,12 +2214,12 @@ function Test-CoworkerFirewallRuleOwned {
     # one as foreign.
     if (-not [string]::Equals($Rule.Name, $expectedName, [System.StringComparison]::Ordinal)) { return $false }
     if ($Rule.Direction -ne 'Inbound') { return $false }
-    # Ownership is an exact allow on the Private profile. A same-name Block rule
-    # or one that drifted to another profile is foreign: it must never be read as
-    # ours, and never be rewritten into an allow.
+    # Ownership is an exact allow on the Private profile or on Domain and Private.
+    # A same-name Block rule or one on any other profile is foreign: it must never
+    # be read as ours, and never be rewritten into an allow.
     if ("$($Rule.Action)" -ne 'Allow') { return $false }
     if ("$($Rule.Enabled)" -notin @('True', 'true')) { return $false }
-    if ("$($Rule.Profile)" -ne 'Private') { return $false }
+    if ((Get-CoworkerFirewallProfileKey -Profile $Rule.Profile) -notin @('private', 'domain,private')) { return $false }
     $portFilter = $Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
     # TCP by name or by its numeric form — the API returns either, and a
     # numeric 6 must count as TCP here exactly as it does in the coverage test.
@@ -2220,6 +2229,14 @@ function Test-CoworkerFirewallRuleOwned {
     # Exact port: a range or list that merely includes the port is not this rule.
     $pieces = @((@($lp) -join ',') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     return ($pieces.Count -eq 1 -and $pieces[0] -ceq "$Port")
+}
+
+# Normalises a firewall profile value ("Domain, Private", "Domain Private" or one name) to a
+# sorted, lower-case, comma-joined key, so the comparison does not depend on how it is spelled.
+function Get-CoworkerFirewallProfileKey {
+    param($Profile)
+    $names = @("$Profile" -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique)
+    return ($names -join ',')
 }
 
 # "Ours even if drifted": exact deployment name, inbound allow, TCP, exactly the
@@ -2243,8 +2260,8 @@ function Test-CoworkerFirewallRuleIdentity {
     return ($pieces.Count -eq 1 -and $pieces[0] -ceq "$Port")
 }
 
-# Our rule exactly as the installer writes it: identity plus enabled, Private
-# only, the declared remote scope, and no local-address or remote-port filters.
+# Our rule exactly as the installer writes it: identity plus enabled, Domain and
+# Private only, the declared remote scope, and no local-address or remote-port filters.
 function Test-CoworkerOwnedFirewallRuleCorrect {
     param(
         [Parameter(Mandatory)] $Rule,
@@ -2253,7 +2270,7 @@ function Test-CoworkerOwnedFirewallRuleCorrect {
     )
     if (-not (Test-CoworkerFirewallRuleIdentity -Rule $Rule -Port $Port)) { return $false }
     if ("$($Rule.Enabled)" -notin @('True', 'true')) { return $false }
-    if ("$($Rule.Profile)" -ne 'Private') { return $false }
+    if ((Get-CoworkerFirewallProfileKey -Profile $Rule.Profile) -cne 'domain,private') { return $false }
     $addrFilter = $Rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
     $portFilter = $Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
     if (-not $addrFilter -or -not $portFilter) { return $false }
@@ -2294,10 +2311,8 @@ function Invoke-CoworkerOwnedFirewallRuleEnsure {
     $action = Get-CoworkerOwnedFirewallRuleAction -Rule $existing -Port $Port -Scope $Scope
     switch ($action) {
         'Keep' {
-            # A correct rule is still no proof of reachability: a block rule can override it.
-            if (-not (Test-CoworkerPortCovered -Port $Port -RemoteScope $Scope)) {
-                throw "The coworker firewall rule exists and is shaped correctly, but the port still probes as unreachable — a block rule or policy overrides it. Fix the firewall policy before continuing."
-            }
+            # Nothing to change. Reachability is reported by the deployment gates, never enforced here,
+            # so a network that is not covered cannot stop or undo an install.
         }
         'Repair' {
             # Rewrite in place: remove and recreate would open a zero-coverage window on failure.
@@ -2322,22 +2337,16 @@ function Invoke-CoworkerOwnedFirewallRuleEnsure {
                 $TransactionState['FwSnapshot'] = $Ledger['Snapshot']
             }
             Write-Host "  Updating the coworker firewall rule to TCP $Port / scope $Scope"
-            $existing | Set-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -Profile Private `
+            $existing | Set-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -Profile $script:CoworkerFirewallProfiles `
                 -Protocol TCP -LocalPort $Port -RemoteAddress (Get-CoworkerScopeTokens -Scope $Scope) `
                 -RemotePort Any -LocalAddress Any -ErrorAction Stop | Out-Null
-            if (-not (Test-CoworkerPortCovered -Port $Port -RemoteScope $Scope)) {
-                throw "Firewall rule update did not produce a reachable port — a block rule or policy may override it. Fix the firewall policy before continuing."
-            }
         }
         'Create' {
             Write-Host "  Creating firewall rule for TCP $Port only"
             $Ledger['CreatedRule'] = New-NetFirewallRule -Name $ruleName -DisplayName 'CPA Usage Keeper Coworker' `
                 -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress (Get-CoworkerScopeTokens -Scope $Scope) `
-                -Action Allow -Profile Private -ErrorAction Stop
+                -Action Allow -Profile $script:CoworkerFirewallProfiles -ErrorAction Stop
             if ($TransactionState) { $TransactionState['FwAction'] = 'created' }
-            if (-not (Test-CoworkerPortCovered -Port $Port -RemoteScope $Scope)) {
-                throw "Firewall rule was created but the port still probes as unreachable — a block rule or policy may override it. Fix the firewall policy before continuing."
-            }
         }
         default {
             throw "A firewall rule named '$ruleName' exists but is not this installer's inbound allow rule for TCP $Port. It was left unchanged. Rename or remove it, then retry."
@@ -2524,6 +2533,51 @@ function Test-CoworkerProtectedDirectoryShape {
     return [pscustomobject]@{ Ok = $true; Reason = $null }
 }
 
+# Pure decision for re-protecting the state root: the owner-shaped folder an earlier
+# plugin update left behind (real folder, inherited DACL, no files directly inside,
+# owned by SYSTEM, Administrators or the current user). Anything else is refused.
+function Test-CoworkerStateRootRepairable {
+    param(
+        [Parameter(Mandatory)] [bool] $IsStateRoot,
+        [Parameter(Mandatory)] [bool] $IsLinkOrReparse,
+        [Parameter(Mandatory)] [bool] $AreAccessRulesProtected,
+        [Parameter(Mandatory)] [bool] $HasDirectFiles,
+        [string] $OwnerSid = '',
+        [string[]] $AllowedOwnerSids = @()
+    )
+    if (-not $IsStateRoot) { return [pscustomobject]@{ Ok = $false; Reason = 'it is not the state root' } }
+    if ($IsLinkOrReparse) { return [pscustomobject]@{ Ok = $false; Reason = 'it is a link or reparse point' } }
+    if ($AreAccessRulesProtected) { return [pscustomobject]@{ Ok = $false; Reason = 'its DACL is already explicit' } }
+    if ($HasDirectFiles) { return [pscustomobject]@{ Ok = $false; Reason = 'it holds files directly' } }
+    if ($OwnerSid -cnotin $AllowedOwnerSids) { return [pscustomobject]@{ Ok = $false; Reason = "its owner $OwnerSid is not an allowed principal" } }
+    return [pscustomobject]@{ Ok = $true; Reason = $null }
+}
+
+# Re-protects the state root when it is still the owner-shaped folder (see
+# Test-CoworkerStateRootRepairable). Prints one line when it acts; any other shape is
+# left unchanged for the caller's read-back check to refuse.
+function Repair-CoworkerStateRoot {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [string] $StateRoot = $script:CoworkerProtectedStateRoot
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    if ((ConvertTo-CoworkerComparablePath $Path) -cne (ConvertTo-CoworkerComparablePath $StateRoot)) { return }
+    $item = Get-Item -LiteralPath $Path -Force
+    $acl = Get-Acl -LiteralPath $Path
+    $allowedOwners = @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    $verdict = Test-CoworkerStateRootRepairable `
+        -IsStateRoot $true `
+        -IsLinkOrReparse ([bool](($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType)) `
+        -AreAccessRulesProtected ([bool]$acl.AreAccessRulesProtected) `
+        -HasDirectFiles ([bool](Get-ChildItem -LiteralPath $Path -File -Force | Select-Object -First 1)) `
+        -OwnerSid $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value `
+        -AllowedOwnerSids $allowedOwners
+    if (-not $verdict.Ok) { return }
+    Set-Acl -LiteralPath $Path -AclObject (New-CoworkerProtectedDirectorySecurity) -ErrorAction Stop
+    Write-Host "  Repaired the protected state folder permissions to the installer's shape: $Path"
+}
+
 # The protected DACL this toolset applies to every directory it creates: no
 # inheritance, FullControl for SYSTEM and Administrators only, inherited into
 # children. Built before the directory exists, so creation never inherits.
@@ -2593,9 +2647,14 @@ function New-CoworkerReasonException {
 # Refuses a path whose existing components include a symbolic link or junction, so a
 # protected directory is never created or trusted through a redirect.
 function Assert-CoworkerNoReparsePointOnPath {
-    param([Parameter(Mandatory)] [string] $Path)
+    param([Parameter(Mandatory)] [string] $Path, [string] $StopAt = '')
     $current = [IO.Path]::GetFullPath($Path)
+    $stopKey = if ($StopAt) { ConvertTo-CoworkerComparablePath ([IO.Path]::GetFullPath($StopAt)) } else { '' }
     while ($current) {
+        if ($stopKey) {
+            $currentKey = ConvertTo-CoworkerComparablePath $current
+            if ($stopKey -eq $currentKey -or $stopKey.StartsWith($currentKey + '\', [System.StringComparison]::Ordinal)) { break }
+        }
         if (Test-Path -LiteralPath $current) {
             $item = Get-Item -LiteralPath $current -Force
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -2615,11 +2674,11 @@ function Get-CoworkerRequiredStagingBytes {
 }
 
 function New-CoworkerProtectedDirectory {
-    param([Parameter(Mandatory)] [string] $Path)
+    param([Parameter(Mandatory)] [string] $Path, [string] $ReparseCheckStopAt = '')
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         throw "Protected directory path $Path is an existing file."
     }
-    Assert-CoworkerNoReparsePointOnPath -Path $Path
+    Assert-CoworkerNoReparsePointOnPath -Path $Path -StopAt $ReparseCheckStopAt
     $onWindows = ($IsWindows -or $env:OS -eq 'Windows_NT')
     if (-not $onWindows) {
         if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
@@ -2641,6 +2700,9 @@ function New-CoworkerProtectedDirectory {
             # below. Any other failure leaves nothing and is re-thrown.
             if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw }
         }
+    }
+    else {
+        Repair-CoworkerStateRoot -Path $Path
     }
     Assert-CoworkerProtectedDirectoryAtPath -Path $Path
     return $Path
@@ -2900,61 +2962,151 @@ function Test-CoworkerPathsDisjoint {
     return $true
 }
 
+# Two folders are disjoint only when they are disjoint as written AND as physically resolved, so a
+# junction or symbolic link cannot alias one folder into another. Callers pass non-empty paths.
+function Test-CoworkerLocationsDisjoint {
+    param([string] $A, [string] $B)
+    if (-not (Test-CoworkerPathsDisjoint $A $B)) { return $false }
+    return (Test-CoworkerPathsDisjoint (Get-CoworkerPhysicalPath $A) (Get-CoworkerPhysicalPath $B))
+}
+
+# Child is inside Parent when that holds as written or as physically resolved. Empty input is never inside.
+function Test-CoworkerLocationWithin {
+    param([AllowEmptyString()] [string] $Child, [AllowEmptyString()] [string] $Parent)
+    if (-not $Child -or -not $Parent) { return $false }
+    if (Test-CoworkerPathWithin -Child $Child -Parent $Parent) { return $true }
+    return (Test-CoworkerPathWithin -Child (Get-CoworkerPhysicalPath $Child) -Parent (Get-CoworkerPhysicalPath $Parent))
+}
+
+# WORK_DIR as the coworker uses it: the canonical full local path when usable, otherwise ''. A relative or
+# malformed value is not resolved against the current folder; Get-CoworkerMainDatabaseRisks reports it.
+function Get-CoworkerUsableWorkDir {
+    param([AllowEmptyString()] [string] $Path)
+    $trimmed = ([string]$Path).Trim()
+    if (-not $trimmed) { return '' }
+    try { return Assert-CoworkerLocationPath -Path $trimmed -Label 'WORK_DIR in the incumbent .env' }
+    catch { return '' }
+}
+
+# Resolves each existing link component so overlap checks compare where files really land. A reparse
+# point with no link target (a cloud placeholder or dedup point) keeps its lexical path, and so does a
+# link that cannot be read: the reparse warning reports that case instead.
+function Get-CoworkerPhysicalPath {
+    param([Parameter(Mandatory)] [string] $Path, [int] $Depth = 0)
+    # A path that is not fully qualified is compared as written; resolving it would use the current folder.
+    if (-not [IO.Path]::IsPathFullyQualified($Path)) { return $Path }
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($Depth -gt 16 -or -not $root) { return $full }
+    $physical = $root
+    $segments = $full.Substring($root.Length).Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($segment in $segments) {
+        $physical = Resolve-CoworkerLinkTarget -Path ([IO.Path]::Combine($physical, $segment)) -Depth $Depth
+    }
+    return $physical
+}
+
+function Resolve-CoworkerLinkTarget {
+    param([Parameter(Mandatory)] [string] $Path, [int] $Depth = 0)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $Path }
+    try { $target = $item.ResolveLinkTarget($true) }
+    catch { return $Path }
+    if ($null -eq $target) { return $Path }
+    return (Get-CoworkerPhysicalPath -Path $target.FullName -Depth ($Depth + 1))
+}
+
+# Removes trailing separators from a full path. A drive or POSIX root keeps its separator: D:\ must not become the
+# drive-relative D:, which later fails the fully-qualified check.
+function Remove-CoworkerTrailingSeparator {
+    param([Parameter(Mandatory)] [string] $FullPath)
+    if ($FullPath -match '^[A-Za-z]:[\\/]*$') { return ($FullPath.Substring(0, 2) + '\') }
+    if ($FullPath -match '^[\\/]+$') { return $FullPath.Substring(0, 1) }
+    return $FullPath.TrimEnd('\', '/')
+}
+
+# SCM and the process table report the executable through links as the physical file, while the expected
+# path is built from the record. Two paths name one executable when their physical locations are equal.
+function Test-CoworkerSameExecutable {
+    param([AllowEmptyString()] [string] $Actual, [AllowEmptyString()] [string] $Expected)
+    if (-not $Actual -or -not $Expected) { return $false }
+    return [string]::Equals((Get-CoworkerPhysicalPath -Path $Actual), (Get-CoworkerPhysicalPath -Path $Expected), [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-CoworkerListenerIsKeeper {
+    param([AllowEmptyString()] [string] $ExecutablePath, [Parameter(Mandatory)] [string] $ExpectedExecutable)
+    return (Test-CoworkerSameExecutable -Actual $ExecutablePath -Expected $ExpectedExecutable)
+}
+
+# The registered service path is the quoted WinSW executable. An exact text match passes, and so does a quoted
+# path to the same executable; an unquoted path never passes, because SCM would try a planted prefix first.
+function Test-CoworkerServicePathNameMatches {
+    param([AllowEmptyString()] [string] $PathName, [Parameter(Mandatory)] [string] $ExpectedPathName)
+    if ($PathName -ceq $ExpectedPathName) { return $true }
+    $actualMatch = [regex]::Match($PathName, '^"([^"]+)"$')
+    $expectedMatch = [regex]::Match($ExpectedPathName, '^"([^"]+)"$')
+    if (-not $actualMatch.Success -or -not $expectedMatch.Success) { return $false }
+    return (Test-CoworkerSameExecutable -Actual $actualMatch.Groups[1].Value -Expected $expectedMatch.Groups[1].Value)
+}
+
+# Non-throwing counterpart of Assert-CoworkerNoReparsePointOnPath: the first link or junction on the path
+# (leaf first), or '' when none. The risk report names it; nothing here refuses.
+function Get-CoworkerReparseComponent {
+    param([Parameter(Mandatory)] [string] $Path)
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        # A reparse point without a link type (for example a cloud-sync placeholder) is not a link to report.
+        if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.LinkType) { return $current }
+        $current = Get-CoworkerParentDirectory -Path $current
+    }
+    return ''
+}
+
+# Non-blocking location findings. Each finding carries the message key and arguments the guided
+# controller renders in its own language, plus the English message Install prints.
+function New-CoworkerLocationRisk {
+    param(
+        [Parameter(Mandatory)] [string] $Location,
+        [Parameter(Mandatory)] [string] $Key,
+        [object[]] $Arguments = @(),
+        [Parameter(Mandatory)] [string] $Message
+    )
+    return [pscustomobject]@{ Location = $Location; Key = $Key; Arguments = [object[]]$Arguments; Message = $Message }
+}
+
 function Test-CoworkerDestination {
     param(
         [Parameter(Mandatory)] [string] $AppRoot,
         [Parameter(Mandatory)] [string] $ConfigRoot,
         [Parameter(Mandatory)] [string] $MainSqlitePath,
         [Parameter(Mandatory)] [string] $IncumbentAppRoot,
-        # Empty is reported as a preflight failure, not a binding error.
+        # Empty is allowed: no WORK_DIR root is checked for overlap; the WORK_DIR warning comes from Get-CoworkerMainDatabaseRisks.
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
         [AllowEmptyString()] [string] $IncumbentAppPort = '',
         [int] $CoworkerPort = $script:CoworkerPort,
-        [AllowEmptyCollection()] [string[]] $ProfileList = @(),
-        [bool] $ProfileParentExists = $true,
         [bool] $PortInUse = $false,
         [long] $FreeBytes = 0,
         [long] $RequiredBytes = 0,
+        [bool] $FreeBytesKnown = $true,
         [AllowEmptyCollection()] [string[]] $ExtraIncumbentRoots = @()
     )
     $failures = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[object]]::new()
     if ([string]::IsNullOrWhiteSpace($AppRoot)) { $failures.Add('AppRoot is empty.') }
     if ([string]::IsNullOrWhiteSpace($ConfigRoot)) { $failures.Add('ConfigRoot is empty.') }
     if ([string]::IsNullOrWhiteSpace($MainSqlitePath)) { $failures.Add('MainSqlitePath is empty.') }
-    if ([string]::IsNullOrWhiteSpace($IncumbentWorkDir)) { $failures.Add('Incumbent WORK_DIR is empty or missing.') }
-
-    $configParent = Get-CoworkerParentPath $ConfigRoot
-    $comparableParent = ConvertTo-CoworkerComparablePath $configParent
-    if (-not $configParent) {
-        $failures.Add("ConfigRoot '$ConfigRoot' has no profile parent directory.")
-    }
-    elseif (-not $ProfileParentExists) {
-        $failures.Add("Profile directory parent '$configParent' does not exist.")
-    }
-    else {
-        $profileMatch = $false
-        foreach ($profile in @($ProfileList)) {
-            if ((ConvertTo-CoworkerComparablePath ([string]$profile)) -eq $comparableParent) { $profileMatch = $true; break }
-        }
-        if (-not $profileMatch) {
-            $failures.Add("Profile directory parent '$configParent' does not match any ProfileList entry.")
-        }
-    }
-
-    if (-not (Test-CoworkerPathsDisjoint $AppRoot $ConfigRoot)) {
+    if (-not (Test-CoworkerLocationsDisjoint $AppRoot $ConfigRoot)) {
         $failures.Add("AppRoot '$AppRoot' and ConfigRoot '$ConfigRoot' overlap.")
     }
     $incumbentRoots = @($IncumbentAppRoot, $IncumbentWorkDir) + @($ExtraIncumbentRoots | Where-Object { $_ })
     foreach ($incumbentRoot in $incumbentRoots) {
         if ([string]::IsNullOrWhiteSpace([string]$incumbentRoot)) { continue }
         foreach ($candidate in @($AppRoot, $ConfigRoot)) {
-            if (-not (Test-CoworkerPathsDisjoint $candidate ([string]$incumbentRoot))) {
+            if (-not (Test-CoworkerLocationsDisjoint $candidate ([string]$incumbentRoot))) {
                 $failures.Add("'$candidate' is not disjoint from incumbent root '$incumbentRoot'.")
             }
         }
-    }
-    if (-not (Test-CoworkerPathWithin $MainSqlitePath $IncumbentWorkDir)) {
-        $failures.Add("MainSqlitePath '$MainSqlitePath' is not under incumbent WORK_DIR '$IncumbentWorkDir'.")
     }
     $portText = ([string]$IncumbentAppPort).Trim()
     $incumbentPort = 0
@@ -2967,12 +3119,16 @@ function Test-CoworkerDestination {
     if ($PortInUse) {
         $failures.Add("Coworker port $CoworkerPort is already in use.")
     }
-    if ($RequiredBytes -gt 0 -and $FreeBytes -lt $RequiredBytes) {
-        $failures.Add("Free space $FreeBytes bytes is below required $RequiredBytes bytes.")
+    if (-not $FreeBytesKnown) {
+        $warnings.Add((New-CoworkerLocationRisk -Location 'ConfigRoot' -Key 'loc.warn.freeSpaceUnknown' -Message 'Free space could not be measured.'))
+    }
+    elseif ($RequiredBytes -gt 0 -and $FreeBytes -lt $RequiredBytes) {
+        $warnings.Add((New-CoworkerLocationRisk -Location 'ConfigRoot' -Key 'loc.warn.freeSpace' -Arguments @($FreeBytes, $RequiredBytes) `
+                    -Message "Free space $FreeBytes bytes is below the $RequiredBytes bytes the coworker needs to stage the Main database; sync will wait until space is freed."))
     }
     $ok = ($failures.Count -eq 0)
     $first = if ($ok) { $null } else { $failures[0] }
-    return [pscustomobject]@{ Ok = $ok; Failure = $first; Failures = @($failures) }
+    return [pscustomobject]@{ Ok = $ok; Failure = $first; Failures = @($failures); Warnings = @($warnings) }
 }
 
 # A firewall rule bound to an app package or to an owning principal admits only
@@ -3060,8 +3216,8 @@ function Test-CoworkerForeignExposure {
             foreach ($p in ($profileText -split ',')) {
                 $pt = $p.Trim()
                 if (-not $pt) { $reasons.Add('profile is empty or unparseable'); break }
-                if (-not [string]::Equals($pt, 'Private', [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $reasons.Add("profile '$pt' is wider than Private")
+                if ($pt -notin $script:CoworkerFirewallProfiles) {
+                    $reasons.Add("profile '$pt' is wider than Domain or Private")
                     break
                 }
             }
@@ -3156,7 +3312,7 @@ function Format-CoworkerForeignExposureSummary {
     $names = @($hits | Select-Object -First $MaxExamples | ForEach-Object {
         if ($_.PSObject.Properties.Name -contains 'DisplayName' -and $_.DisplayName) { "$($_.DisplayName)" } else { "$($_.Name)" }
     })
-    $text = "$($hits.Count) other inbound Allow rule(s) not managed by this installer admit TCP $Port beyond Private/${AllowedRemoteAddress}: $($names -join ', ')"
+    $text = "$($hits.Count) other inbound Allow rule(s) not managed by this installer admit TCP $Port beyond Domain or Private/${AllowedRemoteAddress}: $($names -join ', ')"
     if ($hits.Count -gt $names.Count) { $text += " and $($hits.Count - $names.Count) more" }
     return "$text. They were left unchanged."
 }
@@ -3359,7 +3515,7 @@ function Assert-CoworkerRegisteredService {
     if (-not $svc.PathName) {
         throw 'SCM returned no service binary path — cannot prove the registered WinSW path.'
     }
-    if ($svc.PathName -ne $ExpectedPathName) {
+    if (-not (Test-CoworkerServicePathNameMatches -PathName ([string]$svc.PathName) -ExpectedPathName $ExpectedPathName)) {
         throw "Service PathName is '$($svc.PathName)' but must be the quoted WinSW path '$ExpectedPathName'."
     }
     if (-not $svc.StartName) {
@@ -3563,23 +3719,6 @@ function Test-CoworkerRemoteAddressSetEqual {
     return ($expectedText -ceq $liveText)
 }
 
-function Get-CoworkerConnectedIPv4Adapters {
-    $categories = @{}
-    foreach ($profile in @(Get-NetConnectionProfile -ErrorAction Stop)) {
-        $categories[[int]$profile.InterfaceIndex] = [string]$profile.NetworkCategory
-    }
-    $adapters = [System.Collections.Generic.List[object]]::new()
-    foreach ($address in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop)) {
-        $category = $categories[[int]$address.InterfaceIndex]
-        $adapters.Add([pscustomobject]@{
-                IPAddress    = [string]$address.IPAddress
-                PrefixLength = [int]$address.PrefixLength
-                Category     = [string]$category
-            })
-    }
-    return , $adapters.ToArray()
-}
-
 function Read-CoworkerProtectedNetworkScope {
     param([string] $Path = $script:CoworkerNetworkScopePath)
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
@@ -3685,26 +3824,29 @@ function Assert-CoworkerAbsoluteWindowsPath {
             $message = "$Label must be a fully qualified path with a drive letter or UNC prefix."
             throw (New-CoworkerReasonException -Key 'loc.reason.pathNotFullyQualified' -Arguments @($Label) -Message $message)
         }
-        return ([IO.Path]::GetFullPath($normalized)).TrimEnd('\')
+        return (Remove-CoworkerTrailingSeparator -FullPath ([IO.Path]::GetFullPath($normalized)))
     }
     if (-not [IO.Path]::IsPathRooted($Path)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.pathNotAbsolute' -Arguments @($Label) -Message "$Label must be an absolute path.")
     }
-    return ([IO.Path]::GetFullPath($Path)).TrimEnd('/')
+    return (Remove-CoworkerTrailingSeparator -FullPath ([IO.Path]::GetFullPath($Path)))
 }
 
 function ConvertTo-CoworkerManagerPath {
     param([Parameter(Mandatory)] [string] $Path)
     $platformPath = if (Test-CoworkerOnWindows) { $Path -replace '/', '\' } else { $Path }
-    return ([IO.Path]::GetFullPath($platformPath)).TrimEnd('\', '/')
+    return (Remove-CoworkerTrailingSeparator -FullPath ([IO.Path]::GetFullPath($platformPath)))
 }
 
+# The default Main database is app.db in the incumbent WORK_DIR, or '' when that WORK_DIR is not usable.
+# A relative or malformed value is never resolved against the current folder.
 function Get-CoworkerDefaultMainDatabasePath {
     param([Parameter(Mandatory)] $Entries)
     foreach ($key in $Entries.Keys) {
-        if ($key -ieq 'WORK_DIR' -and ([string]$Entries[$key]).Trim()) {
-            $directory = ConvertTo-CoworkerManagerPath -Path (([string]$Entries[$key]).Trim())
-            return (Join-Path $directory 'app.db')
+        if ($key -ieq 'WORK_DIR') {
+            $usable = Get-CoworkerUsableWorkDir -Path ([string]$Entries[$key])
+            if ($usable) { return (Join-Path $usable 'app.db') }
+            return ''
         }
     }
     return ''
@@ -3749,6 +3891,20 @@ function Get-CoworkerProfileListPaths {
     return $paths
 }
 
+# One ProfileList read per run. A failed read is returned as data, so the caller decides where it is reported.
+function Get-CoworkerProfileListSnapshot {
+    try { return [pscustomobject]@{ Known = $true; Paths = @(Get-CoworkerProfileListPaths); Reason = '' } }
+    catch { return [pscustomobject]@{ Known = $false; Paths = @(); Reason = [string]$_.Exception.Message } }
+}
+
+# The finding for an unreadable ProfileList. A helper that reads the list alone reports it; a caller that
+# shares one snapshot across helpers reports it once itself.
+function Get-CoworkerProfileListRisk {
+    param([Parameter(Mandatory)] [string] $Location, [Parameter(Mandatory)] [pscustomobject] $Snapshot)
+    if ($Snapshot.Known) { return @() }
+    return @(New-CoworkerInspectFailedRisk -Location $Location -Thing 'profileList' -Reason $Snapshot.Reason)
+}
+
 # ---------------------------------------------------------------------------
 # Deployment locations record. The install writes the folders the operator approved
 # (incumbent app, Main database, coworker data folder) to a protected file beside the
@@ -3759,44 +3915,20 @@ $script:CoworkerDeploymentLocationNames = @('AppRoot', 'IncumbentAppRoot', 'Incu
 $script:CoworkerRecordDeleteRule = 'Delete deployment-locations.json only if no Coworker Keeper is installed; otherwise fix the cause above.'
 $script:CoworkerConfigRootLeaf = '.cpa-usage-keeper-coworker'
 
-# The coworker app folder holds the service executable, so it must be a folder only administrators
-# can replace. A folder inside a user profile (Downloads, Desktop, Documents) is writable by that user,
-# who could swap the executable the service runs as SYSTEM, so a profile folder only draws a warning (operator choice).
-# Off Windows there is no ProfileList and the profile rule is skipped.
-function Test-CoworkerPathInProfile {
-    param([Parameter(Mandatory)] [string] $Path)
-    if (-not (Test-CoworkerOnWindows)) { return $false }
-    $publicFolder = [Environment]::GetEnvironmentVariable('PUBLIC')
-    foreach ($profilePath in (@(Get-CoworkerProfileListPaths) + @($publicFolder))) {
-        if ([string]$profilePath -and (Test-CoworkerPathWithin -Child $Path -Parent ([string]$profilePath))) { return $true }
-    }
-    return $false
-}
-
+# Hard checks only: syntax, a full local path, and a folder that is not a file. Owner, ACL, profile,
+# name and links are warnings from Get-CoworkerAppRootRisks.
 function Assert-CoworkerAppRootValue {
     param([Parameter(Mandatory)] [AllowEmptyString()] [string] $Path, [string] $Label = 'Coworker app folder')
     $canonical = Assert-CoworkerLocationPath -Path $Path -Label $Label
-    if (($canonical.TrimEnd('\', '/') -split '[\\/]')[-1] -cne $script:CoworkerAppRootLeaf) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.appRootName' -Arguments @($script:CoworkerAppRootLeaf) `
-                -Message "The coworker app folder must be named $($script:CoworkerAppRootLeaf).")
-    }
     if ((Test-Path -LiteralPath $canonical) -and -not (Test-Path -LiteralPath $canonical -PathType Container)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.appNotFolder' -Message 'The coworker app folder path exists and is not a folder.')
     }
-    Assert-CoworkerNoReparsePointOnPath -Path $canonical
-    if (Test-CoworkerOnWindows) {
-        if (Test-CoworkerPathInProfile -Path $canonical) {
-            Write-Warning 'The coworker app folder is inside a Windows user profile (Downloads, Desktop, Documents); a user could replace the service program there.'
-        }
-        $aclFacts = @(Get-CoworkerAppRootAclFacts -Path $canonical)
-        $aclVerdict = if ($aclFacts.Count -eq 0) { [pscustomobject]@{ Ok = $false; Path = $canonical; Sid = 'unknown' } } else { Test-CoworkerAppRootAclFacts -Facts $aclFacts }
-        if (-not $aclVerdict.Ok) {
-            $principal = switch ($aclVerdict.Sid) { 'S-1-5-32-545' { 'Users' } 'S-1-5-11' { 'Authenticated Users' } 'S-1-1-0' { 'Everyone' } default { $aclVerdict.Sid } }
-            throw (New-CoworkerReasonException -Key 'loc.reason.appRootAcl' -Arguments @($aclVerdict.Path, $principal) `
-                    -Message "The folder $($aclVerdict.Path) lets $principal write, delete or change permissions, so a standard user could replace the service program. Choose a folder only administrators can change, such as one inside Program Files.")
-        }
-    }
     return $canonical
+}
+
+# The SID of the account running the installer. Its own folders are not a risk to report.
+function Get-CoworkerCurrentUserSid {
+    return [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
 
 # ACL facts for the folders that decide who can replace the service program. The chain starts at the app
@@ -3834,8 +3966,12 @@ function Get-CoworkerAppRootAclFacts {
 # re-permission it. Every higher ancestor may not let others delete or re-permission it, because that
 # would let them swap the folder chain.
 function Test-CoworkerAppRootAclFacts {
-    param([AllowEmptyCollection()] [object[]] $Facts = @())
+    param(
+        [AllowEmptyCollection()] [object[]] $Facts = @(),
+        [string] $CurrentUserSid = ''
+    )
     $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', 'S-1-3-0')
+    if ($CurrentUserSid) { $trusted += $CurrentUserSid }
     $destructive = [int64](0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000)
     $writing = [int64](0x2 -bor 0x4 -bor 0x40000000 -bor 0x10000000)
     foreach ($fact in @($Facts)) {
@@ -3861,18 +3997,301 @@ function Test-CoworkerAppRootAclFacts {
     return [pscustomobject]@{ Ok = $true; Path = ''; Sid = '' }
 }
 
+function Test-CoworkerSqliteFileHeader {
+    param([Parameter(Mandatory)] [string] $Path)
+    $magic = [System.Text.Encoding]::ASCII.GetBytes("SQLite format 3`0")
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $buffer = [byte[]]::new($magic.Length)
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        if ($read -ne $magic.Length) { return $false }
+        for ($index = 0; $index -lt $magic.Length; $index++) {
+            if ($buffer[$index] -ne $magic[$index]) { return $false }
+        }
+        return $true
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+# Files the installer places in the app folder. A folder that already holds one of them under a
+# non-standard name would be overwritten, so Assert-CoworkerNoForeignOverwrite refuses it.
+$script:CoworkerInstallPayloadNames = @(
+    'cpa-usage-keeper.exe', '.env', 'winsw.exe', 'coworker-deploy-parser.exe', 'winsw.xml'
+) + $script:CoworkerManagedScriptNames
+
+# Folders the coworker creates in its app folder. The foreign-overwrite refusal and the app folder report both read these.
+$script:CoworkerAppRootCreatedNames = @('versions', 'pre-rollback-data')
+# Rollback keeps a copy of each file or folder it replaces: the live name, this marker, and a stamp.
+$script:CoworkerRollbackArchiveMarker = '.rollback-archive-'
+$script:CoworkerRollbackArchivedNames = @('cpa-usage-keeper.exe', 'coworker-deploy-parser.exe', 'scripts')
+# Every name the coworker may leave in its app folder. Other files there are reported, not refused.
+$script:CoworkerAppRootKnownNames = @($script:CoworkerInstallPayloadNames) + $script:CoworkerAppRootCreatedNames + @(
+    'acl-ledger.json', 'install-journal.txt', 'plugin-hold-intent.json'
+)
+
+# True for a name the coworker owns in its app folder: a known name, or a rollback copy of one of the archived names.
+function Test-CoworkerAppRootKnownEntry {
+    param([Parameter(Mandatory)] [string] $Name)
+    if ($script:CoworkerAppRootKnownNames -ccontains $Name) { return $true }
+    $markerAt = $Name.IndexOf($script:CoworkerRollbackArchiveMarker, [StringComparison]::Ordinal)
+    if ($markerAt -lt 0) { return $false }
+    return ($Name.Substring(0, $markerAt) -cin $script:CoworkerRollbackArchivedNames)
+}
+
+# English names of the probes a risk helper can fail to run. An inspection risk carries the key as its
+# argument, so the guided controller renders the name in the operator's language (catalog loc.thing.<key>).
+$script:CoworkerInspectThingText = @{
+    appFolder         = 'the app folder'
+    dataFolder        = 'the data folder'
+    incumbentFolder   = 'the incumbent folder'
+    mainDatabase      = 'the Main database'
+    profileList       = 'the Windows ProfileList'
+    appOwnerAcl       = 'the app folder owner and ACL'
+    appContents       = 'the app folder contents'
+    appLinks          = 'the app folder links'
+    dataProfile       = 'the data folder profile'
+    dataLinks         = 'the data folder links'
+    mainLocation      = 'the Main database location'
+    mainHeader        = 'the Main database header'
+    mainFolder        = 'the Main database folder'
+    mainLinks         = 'the Main database links'
+    incumbentLinks    = 'the incumbent folder links'
+}
+
+# A probe that cannot run is reported, never thrown: the folder is still described and the operator sees
+# which check could not be made. Thing is a key of $script:CoworkerInspectThingText; Reason is the underlying error.
+function New-CoworkerInspectFailedRisk {
+    param(
+        [Parameter(Mandatory)] [string] $Location,
+        [Parameter(Mandatory)] [string] $Thing,
+        [AllowEmptyString()] [string] $Reason
+    )
+    if (-not $script:CoworkerInspectThingText.ContainsKey($Thing)) { throw "Unknown inspection thing '$Thing'." }
+    $why = if ([string]::IsNullOrWhiteSpace($Reason)) { 'unknown error' } else { $Reason.Trim() }
+    return New-CoworkerLocationRisk -Location $Location -Key 'loc.warn.inspectFailed' -Arguments @($Thing, $why) `
+        -Message "Could not inspect $($script:CoworkerInspectThingText[$Thing]): $why"
+}
+
+# A link or junction on the path, or on the file itself, is a warning. Writers (app and data folders) go to its
+# target; readers (incumbent folder and .env, Main database) read from it, so the catalog wording differs by key.
+# Thing is the inspection key of the probe, used only when the link check itself fails.
+function Get-CoworkerLinkRisk {
+    param(
+        [Parameter(Mandatory)] [string] $Location,
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Thing,
+        [switch] $ReadsTarget
+    )
+    try {
+        $reparse = Get-CoworkerReparseComponent -Path $Path
+        if (-not $reparse) { return @() }
+        if ($ReadsTarget) {
+            return @(New-CoworkerLocationRisk -Location $Location -Key 'loc.warn.reparsePointRead' -Arguments @($reparse) `
+                        -Message "$reparse is a symbolic link or junction; the coworker reads its target.")
+        }
+        return @(New-CoworkerLocationRisk -Location $Location -Key 'loc.warn.reparsePoint' -Arguments @($reparse) `
+                    -Message "$reparse is a symbolic link or junction; the coworker files go to its target.")
+    }
+    catch {
+        return @(New-CoworkerInspectFailedRisk -Location $Location -Thing $Thing -Reason $_.Exception.Message)
+    }
+}
+
+# The coworker app folder holds the service program, so a folder that a standard user can write, delete or
+# re-permission is reported. Leaf, profile, owner/ACL chain, links and foreign files are warnings: the
+# operator chooses the folder, and nothing here refuses it. Each probe that fails becomes an inspection warning.
+function Get-CoworkerAppRootRisks {
+    param([Parameter(Mandatory)] [string] $Path, [pscustomobject] $ProfileSnapshot = $null)
+    $risks = [System.Collections.Generic.List[object]]::new()
+    $leaf = ($Path.TrimEnd('\', '/') -split '[\\/]')[-1]
+    if ($leaf -cne $script:CoworkerAppRootLeaf) {
+        $risks.Add((New-CoworkerLocationRisk -Location 'AppRoot' -Key 'loc.warn.appRootName' -Arguments @($script:CoworkerAppRootLeaf) `
+                    -Message "The coworker app folder is not named $($script:CoworkerAppRootLeaf). Use a folder only the coworker uses: uninstall deletes the coworker files and its versions subfolder there."))
+    }
+    $profiles = if ($null -ne $ProfileSnapshot) { $ProfileSnapshot } else { Get-CoworkerProfileListSnapshot }
+    if ($null -eq $ProfileSnapshot) { $risks.AddRange([object[]]@(Get-CoworkerProfileListRisk -Location 'AppRoot' -Snapshot $profiles)) }
+    if (Test-CoworkerOnWindows) {
+        try {
+            $facts = @(Get-CoworkerAppRootAclFacts -Path $Path)
+            $verdict = if ($facts.Count -eq 0) { [pscustomobject]@{ Ok = $false; Path = $Path; Sid = 'unknown' } } else { Test-CoworkerAppRootAclFacts -Facts $facts -CurrentUserSid (Get-CoworkerCurrentUserSid) }
+            if (-not $verdict.Ok) {
+                $principal = switch ($verdict.Sid) {
+                    'S-1-5-32-545' { 'Users' }
+                    'S-1-5-11' { 'Authenticated Users' }
+                    'S-1-1-0' { 'Everyone' }
+                    default { try { ([System.Security.Principal.SecurityIdentifier]::new($verdict.Sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { $verdict.Sid } }
+                }
+                $risks.Add((New-CoworkerLocationRisk -Location 'AppRoot' -Key 'loc.warn.appRootAcl' -Arguments @($verdict.Path, $principal) `
+                            -Message "$($verdict.Path) lets $principal write, delete or change permissions. They could replace the coworker service program and its scripts, gaining the coworker service's access (CPA management key, read access to the Main database) and, if an administrator later runs a script from this folder, administrator rights."))
+            }
+        }
+        catch { $risks.Add((New-CoworkerInspectFailedRisk -Location 'AppRoot' -Thing 'appOwnerAcl' -Reason $_.Exception.Message)) }
+    }
+    $risks.AddRange([object[]]@(Get-CoworkerLinkRisk -Location 'AppRoot' -Path $Path -Thing 'appLinks'))
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            $foreignEntries = @(Get-ChildItem -LiteralPath $Path -Force | Where-Object { -not (Test-CoworkerAppRootKnownEntry -Name $_.Name) })
+            if ($foreignEntries.Count -gt 0) {
+                $risks.Add((New-CoworkerLocationRisk -Location 'AppRoot' -Key 'loc.warn.appRootNotEmpty' -Arguments @($Path) `
+                            -Message "$Path already holds other files; the coworker installs beside them."))
+            }
+        }
+    }
+    catch { $risks.Add((New-CoworkerInspectFailedRisk -Location 'AppRoot' -Thing 'appContents' -Reason $_.Exception.Message)) }
+    return $risks.ToArray()
+}
+
+function Get-CoworkerConfigRootRisks {
+    param([Parameter(Mandatory)] [string] $Path, [pscustomobject] $ProfileSnapshot = $null)
+    $risks = [System.Collections.Generic.List[object]]::new()
+    $leaf = [IO.Path]::GetFileName($Path.TrimEnd('\', '/'))
+    if ($leaf -cne $script:CoworkerConfigRootLeaf) {
+        $risks.Add((New-CoworkerLocationRisk -Location 'ConfigRoot' -Key 'loc.warn.configRootName' -Arguments @($script:CoworkerConfigRootLeaf) `
+                    -Message "The data folder is not named $($script:CoworkerConfigRootLeaf). Remove with purge will refuse to delete it; delete it yourself if needed."))
+    }
+    $profiles = if ($null -ne $ProfileSnapshot) { $ProfileSnapshot } else { Get-CoworkerProfileListSnapshot }
+    if ($null -eq $ProfileSnapshot) { $risks.AddRange([object[]]@(Get-CoworkerProfileListRisk -Location 'ConfigRoot' -Snapshot $profiles)) }
+    $parent = Get-CoworkerParentPath $Path
+    if ($Path.TrimEnd('\', '/') -match '^[A-Za-z]:$') {
+        $risks.Add((New-CoworkerLocationRisk -Location 'ConfigRoot' -Key 'loc.warn.configRootVolumeRoot' `
+                    -Message 'The data folder is a drive root; the coworker service gets Modify on the whole drive.'))
+    }
+    elseif ((Test-CoworkerOnWindows) -and $profiles.Known -and $parent) {
+        try {
+            $parentKey = ConvertTo-CoworkerComparablePath $parent
+            $profileKeys = @($profiles.Paths | ForEach-Object { ConvertTo-CoworkerComparablePath ([string]$_) })
+            if ($parentKey -notin $profileKeys) {
+                $risks.Add((New-CoworkerLocationRisk -Location 'ConfigRoot' -Key 'loc.warn.configRootNotProfile' `
+                            -Message "The data folder is not directly inside a Windows user profile. The coworker service gets Modify on it; other local users' access to the coworker database, logs and backups depends on that folder's permissions."))
+            }
+        }
+        catch { $risks.Add((New-CoworkerInspectFailedRisk -Location 'ConfigRoot' -Thing 'dataProfile' -Reason $_.Exception.Message)) }
+    }
+    $risks.AddRange([object[]]@(Get-CoworkerLinkRisk -Location 'ConfigRoot' -Path $Path -Thing 'dataLinks'))
+    return $risks.ToArray()
+}
+
+# The Main database is read only, so location risks warn; the hard rules (an existing file, not the
+# coworker database, not inside the coworker folders) stay in the install and guided checks.
+function Get-CoworkerMainDatabaseRisks {
+    param([Parameter(Mandatory)] [string] $Path, [AllowEmptyString()] [string] $IncumbentWorkDir = '', [pscustomobject] $ProfileSnapshot = $null)
+    $risks = [System.Collections.Generic.List[object]]::new()
+    $profiles = if ($null -ne $ProfileSnapshot) { $ProfileSnapshot } else { Get-CoworkerProfileListSnapshot }
+    if ($null -eq $ProfileSnapshot) { $risks.AddRange([object[]]@(Get-CoworkerProfileListRisk -Location 'MainDatabase' -Snapshot $profiles)) }
+    $workDir = Get-CoworkerUsableWorkDir -Path ([string]$IncumbentWorkDir)
+    if (-not $workDir) {
+        $risks.Add((New-CoworkerLocationRisk -Location 'MainDatabase' -Key 'loc.warn.workDirUnknown' `
+                    -Message 'WORK_DIR in the Main Keeper .env is not set or not a full local path, so the Main database cannot be found automatically; enter its full path.'))
+    }
+    else {
+        try {
+            if (-not (Test-CoworkerPathWithin -Child (Get-CoworkerPhysicalPath $Path) -Parent (Get-CoworkerPhysicalPath $workDir))) {
+                $risks.Add((New-CoworkerLocationRisk -Location 'MainDatabase' -Key 'loc.warn.mainOutsideWorkDir' `
+                            -Message 'The Main database is outside the Main Keeper WORK_DIR; the coworker may read a copy the Main Keeper does not use.'))
+            }
+        }
+        catch { $risks.Add((New-CoworkerInspectFailedRisk -Location 'MainDatabase' -Thing 'mainLocation' -Reason $_.Exception.Message)) }
+    }
+    $risks.AddRange([object[]]@(Get-CoworkerLinkRisk -Location 'MainDatabase' -Path $Path -Thing 'mainLinks' -ReadsTarget))
+    try {
+        if ((Test-Path -LiteralPath $Path -PathType Leaf) -and -not (Test-CoworkerSqliteFileHeader -Path $Path)) {
+            $risks.Add((New-CoworkerLocationRisk -Location 'MainDatabase' -Key 'loc.warn.mainNotSqlite' `
+                        -Message 'The Main database file does not start with the SQLite header; the coworker will not be able to sync from it.'))
+        }
+    }
+    catch { $risks.Add((New-CoworkerInspectFailedRisk -Location 'MainDatabase' -Thing 'mainHeader' -Reason $_.Exception.Message)) }
+    try {
+        $databaseFolderKey = ConvertTo-CoworkerComparablePath (Split-Path -Parent (Get-CoworkerPhysicalPath $Path))
+        $profilePaths = if ($profiles.Known) { @($profiles.Paths) } else { @() }
+        $sharedDirectories = @([IO.Path]::GetPathRoot($Path), $env:SystemRoot, $env:ProgramFiles, $env:ProgramData) + $profilePaths
+        foreach ($shared in $sharedDirectories) {
+            $sharedKey = ConvertTo-CoworkerComparablePath ([string]$shared)
+            if ($sharedKey -and $sharedKey -eq $databaseFolderKey) {
+                $risks.Add((New-CoworkerLocationRisk -Location 'MainDatabase' -Key 'loc.warn.mainProtectedFolder' `
+                            -Message 'The Main database is directly in a shared Windows folder (drive root, user profile, Windows, Program Files or ProgramData); the coworker service gets read access to every file directly in it.'))
+                break
+            }
+        }
+    }
+    catch { $risks.Add((New-CoworkerInspectFailedRisk -Location 'MainDatabase' -Thing 'mainFolder' -Reason $_.Exception.Message)) }
+    return $risks.ToArray()
+}
+
+# The folder and its .env are probed through the shared link check. A link on the folder also makes .env
+# resolve through it, so that link is reported once, under the folder. A failed probe is reported once too.
+function Get-CoworkerIncumbentRisks {
+    param([Parameter(Mandatory)] [string] $Path)
+    $folderRisks = @(Get-CoworkerLinkRisk -Location 'IncumbentAppRoot' -Path $Path -Thing 'incumbentLinks' -ReadsTarget)
+    if ($folderRisks.Key -ccontains 'loc.warn.inspectFailed') { return $folderRisks }
+    $envRisks = @(Get-CoworkerLinkRisk -Location 'IncumbentAppRoot' -Path ([IO.Path]::Combine($Path, '.env')) -Thing 'incumbentLinks' -ReadsTarget)
+    if ($envRisks.Count -gt 0 -and $folderRisks.Count -gt 0 -and $envRisks[0].Key -ceq 'loc.warn.reparsePointRead' `
+            -and $envRisks[0].Arguments[0] -ceq $folderRisks[0].Arguments[0]) {
+        $envRisks = @()
+    }
+    return @($folderRisks) + @($envRisks)
+}
+
+# Hard stop for a non-standard folder that already holds files or folders the install would overwrite,
+# delete or adopt. A standard-named folder is the coworker's own. The record naming the folder is the
+# reinstall-after-uninstall case and passes.
+function Assert-CoworkerNoForeignOverwrite {
+    param([AllowEmptyString()] [string] $AppRoot, [AllowEmptyString()] [string] $ConfigRoot)
+    $record = Read-CoworkerDeploymentLocations
+    $recordedAppRoot = if ($null -ne $record) { ConvertTo-CoworkerComparablePath $record.AppRoot } else { '' }
+    $recordedConfigRoot = if ($null -ne $record) { ConvertTo-CoworkerComparablePath $record.ConfigRoot } else { '' }
+
+    if ($AppRoot -and [IO.Path]::GetFileName($AppRoot.TrimEnd('\', '/')) -cne $script:CoworkerAppRootLeaf -and
+        (Test-Path -LiteralPath $AppRoot -PathType Container) -and
+        (ConvertTo-CoworkerComparablePath $AppRoot) -ne $recordedAppRoot) {
+        $foreignName = @(
+            foreach ($name in $script:CoworkerInstallPayloadNames) {
+                if (Test-Path -LiteralPath (Join-Path $AppRoot $name)) { $name }
+            }
+            foreach ($name in $script:CoworkerAppRootCreatedNames) {
+                if (Test-Path -LiteralPath (Join-Path $AppRoot $name) -PathType Container) { $name }
+            }
+        ) | Select-Object -First 1
+        if ($foreignName) {
+            throw (New-CoworkerReasonException -Key 'loc.reason.appRootForeignFile' -Arguments @($AppRoot, $foreignName) `
+                    -Message "The folder $AppRoot already holds $foreignName, which this installer did not create; installing would overwrite it and uninstall would delete it. Choose an empty folder or move that item.")
+        }
+    }
+    if ($ConfigRoot -and [IO.Path]::GetFileName($ConfigRoot.TrimEnd('\', '/')) -cne $script:CoworkerConfigRootLeaf -and
+        (Test-Path -LiteralPath $ConfigRoot -PathType Container) -and
+        (ConvertTo-CoworkerComparablePath $ConfigRoot) -ne $recordedConfigRoot) {
+        foreach ($name in @('app.db', 'app.db-wal', 'app.db-shm')) {
+            if (Test-Path -LiteralPath (Join-Path $ConfigRoot $name)) {
+                throw (New-CoworkerReasonException -Key 'loc.reason.configRootForeignDb' -Arguments @($ConfigRoot, $name) `
+                        -Message "The folder $ConfigRoot already holds $name, which this installer did not create; the keeper would adopt and migrate it. Choose an empty folder or move that file.")
+            }
+        }
+    }
+}
+
+# Hard stop: the folder cannot be created on a drive that is not there.
+function Assert-CoworkerDriveAvailable {
+    param([Parameter(Mandatory)] [string] $Path)
+    $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path))
+    if ([string]::IsNullOrEmpty($root) -or -not (Test-Path -LiteralPath $root)) {
+        throw (New-CoworkerReasonException -Key 'loc.reason.driveMissing' -Arguments @($root) -Message "Drive $root is not available.")
+    }
+}
+
 # Default app folder for a given Main Keeper folder: a sibling folder named like the app leaf, so a CPA
 # installed in a custom place keeps its coworker beside it. Falls back to the machine default when the
-# sibling is not an allowed app folder (for example the CPA folder is inside a user profile).
+# sibling is not a hard-valid folder or draws an app folder warning, so the default stays the safer choice.
 function Get-CoworkerDefaultAppRootFor {
     param([AllowEmptyString()] [string] $IncumbentAppRoot)
     if ([string]::IsNullOrWhiteSpace($IncumbentAppRoot)) { return $script:CoworkerDefaultAppRoot }
     $parent = Get-CoworkerParentPath $IncumbentAppRoot
     if (-not $parent) { return $script:CoworkerDefaultAppRoot }
     $candidate = "$($parent.TrimEnd('\'))\$($script:CoworkerAppRootLeaf)"
-    if (Test-CoworkerPathInProfile -Path $candidate) { return $script:CoworkerDefaultAppRoot }
-    try { return (Assert-CoworkerAppRootValue -Path $candidate) }
+    try { $canonical = Assert-CoworkerAppRootValue -Path $candidate }
     catch { return $script:CoworkerDefaultAppRoot }
+    if (@(Get-CoworkerAppRootRisks -Path $candidate).Count -gt 0) { return $script:CoworkerDefaultAppRoot }
+    return $canonical
 }
 
 function Assert-CoworkerCanonicalRecordedPath {
@@ -3903,39 +4322,23 @@ function Assert-CoworkerDeploymentLocationValues {
     }
     try { Assert-CoworkerAppRootValue -Path $Locations.AppRoot -Label "Deployment locations AppRoot in $Source" | Out-Null }
     catch {
-        throw "Deployment locations $Source names AppRoot '$($Locations.AppRoot)', which is not an allowed coworker app folder: $($_.Exception.Message) Refusing to use it. Fix: restore administrator-only write permissions on that folder and its parents, or choose a folder under Program Files, then re-run the guided install. $($script:CoworkerRecordDeleteRule)"
+        throw "Deployment locations $Source names AppRoot '$($Locations.AppRoot)', which cannot be used: $($_.Exception.Message) Refusing to use it. $($script:CoworkerRecordDeleteRule)"
     }
-    if ([IO.Path]::GetFileName($Locations.ConfigRoot) -cne $script:CoworkerConfigRootLeaf) {
-        throw "Deployment locations $Source has ConfigRoot '$($Locations.ConfigRoot)'; its leaf must be $($script:CoworkerConfigRootLeaf)."
-    }
-    if (-not (Test-CoworkerPathsDisjoint -A $Locations.AppRoot -B $script:CoworkerProtectedStateRoot)) {
+    if (-not (Test-CoworkerLocationsDisjoint -A $Locations.AppRoot -B $script:CoworkerProtectedStateRoot)) {
         throw "Deployment locations $Source has AppRoot '$($Locations.AppRoot)' overlapping the protected state folder. The coworker's own roots must stay apart."
     }
     $mainDatabaseFolder = if ($Locations.MainSqlitePath) { [IO.Path]::GetDirectoryName($Locations.MainSqlitePath) } else { '' }
     foreach ($foreign in @($Locations.IncumbentWorkDir, $mainDatabaseFolder)) {
-        if ($foreign -and -not (Test-CoworkerPathsDisjoint -A $Locations.AppRoot -B $foreign)) {
+        if ($foreign -and -not (Test-CoworkerLocationsDisjoint -A $Locations.AppRoot -B $foreign)) {
             throw "Deployment locations $Source has AppRoot '$($Locations.AppRoot)' overlapping '$foreign'. The coworker's own roots must stay apart."
         }
     }
     foreach ($root in @($Locations.ConfigRoot, $Locations.IncumbentAppRoot)) {
         foreach ($ownRoot in @($Locations.AppRoot, $script:CoworkerProtectedStateRoot)) {
-            if (-not (Test-CoworkerPathsDisjoint -A $root -B $ownRoot)) {
+            if (-not (Test-CoworkerLocationsDisjoint -A $root -B $ownRoot)) {
                 throw "Deployment locations $Source has '$root' overlapping '$ownRoot'. The coworker's own roots must stay apart."
             }
         }
-    }
-    Assert-CoworkerConfigRootProfileEntry -ConfigRoot $Locations.ConfigRoot -Source $Source
-}
-
-# The coworker data folder must sit directly inside a Windows user profile. Off Windows there is
-# no ProfileList, so the rule is skipped rather than failed.
-function Assert-CoworkerConfigRootProfileEntry {
-    param([Parameter(Mandatory)] [string] $ConfigRoot, [string] $Source = 'the record')
-    if (-not (Test-CoworkerOnWindows)) { return }
-    $parentKey = ConvertTo-CoworkerComparablePath (Get-CoworkerParentPath $ConfigRoot)
-    $profileKeys = @(Get-CoworkerProfileListPaths | ForEach-Object { ConvertTo-CoworkerComparablePath ([string]$_) })
-    if (-not $parentKey -or $parentKey -notin $profileKeys) {
-        throw "Deployment locations $Source has ConfigRoot '$ConfigRoot' whose parent is not a Windows user profile (ProfileList entry). Refusing to use it. Fix: restore the ProfileList entry for the user profile that holds ConfigRoot, or point ConfigRoot at a $($script:CoworkerConfigRootLeaf) folder directly inside a user profile, then re-run the guided install. $($script:CoworkerRecordDeleteRule)"
     }
 }
 
@@ -4115,7 +4518,7 @@ function Test-CoworkerServiceOwnershipProof {
     }
     if ($null -eq $Registration) { return & $refused 'the SCM registration could not be read' }
     if ($WinSwIdentifier -cne $ServiceName) { return & $refused "winsw.xml identifier '$WinSwIdentifier' does not name $ServiceName" }
-    if ($Registration.PathName -cne $ExpectedPathName) { return & $refused 'the registered path is not the quoted WinSW path of this installation' }
+    if (-not (Test-CoworkerServicePathNameMatches -PathName ([string]$Registration.PathName) -ExpectedPathName $ExpectedPathName)) { return & $refused 'the registered path is not the quoted WinSW path of this installation' }
     if ($Registration.StartName -cne $ExpectedStartName) { return & $refused 'the service runs as a different account than this installation registered' }
     if ($Presence -eq 'PendingDeletion') {
         if (-not $HasRemovalReceipt) { return & $refused 'the service is marked for deletion and no removal receipt proves ownership' }

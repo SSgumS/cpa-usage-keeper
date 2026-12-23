@@ -9,8 +9,8 @@
     ends at Exit, at `c` on the main menu, after three consecutive invalid entries, or on a
     package or lock integrity stop. Each operation runs under its own lock and checks. Writes
     follow a separate typed review. The review records a fingerprint of the approved
-    values and the host facts they rest on (SCM state, ACL fingerprints, connected Private
-    subnet facts, retained data). The fingerprint is recomputed under the shared operation
+    values and the host facts they rest on (SCM state, ACL fingerprints, retained data).
+    Network changes are not fingerprinted. The fingerprint is recomputed under the shared operation
     lock before anything is written, and any drift stops the operation.
 
     Installed files are trusted only after the controller proves them against the verified
@@ -151,7 +151,7 @@ $script:CoworkerTextCatalog = @{
     'guided.keep'     = @{ fa = '  بدون تغییر  Main Keeper و CPA همچنان اجرا می‌شوند و افزونه‌ای جایگزین نمی‌شود.'; en = '  Stays as is  Main Keeper and CPA keep running; no plugin is replaced.' }
     'guided.create'   = @{ fa = '  ساخته می‌شود  سرویس جدید {0}؛ پوشهٔ برنامهٔ جدید همکار {1} (جدا از پوشهٔ کیپر اصلی بالا)؛ تنظیمات محافظت‌شده و پوشهٔ داده {2}.'; en = '  Will create  new service {0}; new coworker app folder {1} (separate from the Main Keeper folder above); protected settings and data folder {2}.' }
     'guided.grant'    = @{ fa = '  دسترسی می‌دهد  فقط خواندن (Read) روی پوشهٔ دیتابیس Main برای سرویس Coworker و تغییر (Modify) روی پوشه‌های خودش.'; en = '  Will grant  the coworker service Read on the Main database folder and Modify on its own folders.' }
-    'guided.open'     = @{ fa = '  باز می‌شود  پورت TCP {0} فقط روی پروفایل Private و فقط برای محدودهٔ شبکه‌ای که در مرحلهٔ بعد تأیید می‌کنید؛ HTTP بدون رمزنگاری است.'; en = '  Will open  TCP port {0} on the Private profile only, limited to the network scope you approve in the next step; HTTP is unencrypted.' }
+    'guided.open'     = @{ fa = '  باز می‌شود  پورت TCP {0} فقط روی پروفایل‌های Domain و Private و فقط برای محدودهٔ شبکه‌ای که در مرحلهٔ بعد تأیید می‌کنید؛ HTTP بدون رمزنگاری است.'; en = '  Will open  TCP port {0} on the Domain and Private profiles only, limited to the network scope you approve in the next step; HTTP is unencrypted.' }
     'guided.not'      = @{ fa = '  انجام نمی‌شود  دانلود از اینترنت، توقف یا شروع CPA، و قانون فایروال با محدودهٔ Any.'; en = '  Will not do  download from the internet, stop or start CPA, or add any Any-scope firewall rule.' }
     'guided.nothingYet' = @{ fa = 'این پیش‌نمایش است. تا تأیید نهایی با تایپ کلمه، هیچ تغییری انجام نمی‌شود.'; en = 'This is a preview only. Nothing changes until the final typed confirmation.' }
     'guided.continue'  = @{ fa = 'ادامه و بررسی نصب؟'; en = 'Continue to review the install?' }
@@ -163,11 +163,8 @@ $script:CoworkerTextCatalog = @{
     'loc.labelIncumbent' = @{ fa = 'پوشهٔ کیپر اصلی'; en = 'Main Keeper folder (incumbent)' }
     'loc.labelMainDb'  = @{ fa = 'پایگاه داده اصلی (app.db)'; en = 'Main database (app.db)' }
     'loc.labelAppRoot' = @{ fa = 'پوشهٔ برنامهٔ همکار'; en = 'Coworker app folder' }
-    'loc.appRootPrompt' = @{ fa = 'مسیر پوشهٔ برنامهٔ همکار (نامش cpa-usage-keeper-coworker باشد و داخل پروفایل کاربر نباشد)'; en = 'Coworker app folder (its name must be cpa-usage-keeper-coworker, outside every user profile)' }
-    'loc.fixAppRoot'  = @{ fa = 'برای رفع: پوشه‌ای با نام cpa-usage-keeper-coworker خارج از پروفایل کاربران ویندوز (مثلاً داخل Program Files) انتخاب کنید.'; en = 'To fix: choose a folder named cpa-usage-keeper-coworker outside the Windows user profiles (for example inside Program Files).' }
-    'loc.reason.appRootName' = @{ fa = 'پوشهٔ برنامهٔ همکار باید {0} نام داشته باشد.'; en = 'The coworker app folder must be named {0}.' }
-    'loc.reason.appRootInProfile' = @{ fa = 'پوشهٔ برنامهٔ همکار نباید داخل پروفایل کاربر ویندوز (Downloads، Desktop، Documents) باشد؛ کاربر می‌تواند برنامهٔ سرویس را جایگزین کند.'; en = 'The coworker app folder must not be inside a Windows user profile (Downloads, Desktop, Documents); a user could replace the service program there.' }
-    'loc.reason.appRootAcl' = @{ fa = 'پوشهٔ {0} به {1} اجازهٔ نوشتن، حذف یا تغییر دسترسی می‌دهد؛ کاربر عادی می‌تواند برنامهٔ سرویس را جایگزین کند. پوشه‌ای انتخاب کنید که فقط مدیران بتوانند تغییر دهند، مثلاً داخل Program Files.'; en = 'The folder {0} lets {1} write, delete or change permissions, so a standard user could replace the service program. Choose a folder only administrators can change, such as one inside Program Files.' }
+    'loc.appRootPrompt' = @{ fa = 'مسیر پوشهٔ برنامهٔ همکار (بهتر است نامش cpa-usage-keeper-coworker و در پوشه‌ای باشد که فقط مدیران تغییر می‌دهند، مانند Program Files)'; en = 'Coworker app folder (recommended: named cpa-usage-keeper-coworker, in a folder only administrators can change, such as Program Files)' }
+    'loc.fixAppRoot'  = @{ fa = 'برای رفع: مسیر کامل محلی را وارد کنید که فایل نباشد، با پوشهٔ کیپر اصلی، WORK_DIR آن، پوشهٔ پایگاه داده اصلی یا C:\ProgramData\CPAUsageKeeperCoworker هم‌پوشانی نداشته باشد، فایل‌های نصب‌کننده (برنامه، WinSW، اسکریپت‌ها یا app.db) را که بازنویسی می‌شوند در خود نداشته باشد و روی درایوی باشد که در دسترس است.'; en = 'To fix: enter a full local path that is not a file; does not overlap the Main Keeper folder, its WORK_DIR, the Main database folder or C:\ProgramData\CPAUsageKeeperCoworker; does not already hold installer files (the program, WinSW, scripts or app.db) that would be overwritten; and is on a drive that is available.' }
     'loc.reason.appOverlapsIncumbent' = @{ fa = 'پوشهٔ برنامهٔ همکار با پوشهٔ کیپر اصلی یا WORK_DIR آن هم‌پوشانی دارد.'; en = 'The coworker app folder overlaps the Main Keeper folder or its WORK_DIR.' }
     'loc.reason.appOverlapsProtected' = @{ fa = 'پوشهٔ برنامهٔ همکار با پوشهٔ وضعیت محافظت‌شده هم‌پوشانی دارد.'; en = 'The coworker app folder overlaps the protected state folder.' }
     'loc.reason.appNotFolder' = @{ fa = 'مسیر پوشهٔ برنامهٔ همکار وجود دارد ولی پوشه نیست.'; en = 'The coworker app folder path exists and is not a folder.' }
@@ -181,15 +178,15 @@ $script:CoworkerTextCatalog = @{
     'loc.confirmNote'  = @{ fa = 'هر پوشه را بررسی کنید. پوشه‌های «پیش‌فرض» یا «ثبت‌شده» پرسیده نشدند؛ اکنون می‌توانید هر کدام را تغییر دهید.'; en = 'Check each folder. Folders marked default or saved record were not asked about; change any of them now.' }
     'loc.confirmPrompt' = @{ fa = 'برای استفاده از این پوشه‌ها «yes»، برای تغییر یک پوشه شمارهٔ آن (1 تا {0}) و برای لغو «c» را تایپ کنید'; en = "Type 'yes' to use these folders, a number from 1 to {0} to change that folder, or 'c' to cancel" }
     'loc.confirmInvalid' = @{ fa = 'فقط «yes»، شمارهٔ یک پوشه از 1 تا {0}، یا «c» برای لغو پذیرفته می‌شود.'; en = "Type exactly 'yes', a folder number from 1 to {0}, or 'c' to cancel." }
-    'loc.defaultInvalid' = @{ fa = '{0}: مسیر پیش‌فرض معتبر نیست: {1}. دلیل: {2}'; en = '{0}: the default is not valid: {1}. Reason: {2}' }
+    'loc.defaultInvalid' = @{ fa = '{0}: نمی‌توان {1} را استفاده کرد. دلیل: {2}'; en = '{0}: cannot use {1}. Reason: {2}' }
     'loc.incumbentPrompt' = @{ fa = 'مسیر پوشهٔ کیپر اصلی (پوشه‌ای که .env دارد)'; en = 'Incumbent keeper folder (the folder that holds .env)' }
     'loc.mainDbPrompt' = @{ fa = 'مسیر کامل app.db کیپر اصلی (داخل WORK_DIR)'; en = 'Full path of the incumbent app.db (inside WORK_DIR)' }
-    'loc.configRootPrompt' = @{ fa = 'مسیر پوشهٔ داده‌های همکار (نامش .cpa-usage-keeper-coworker باشد)'; en = 'Coworker data folder (its name must be .cpa-usage-keeper-coworker)' }
+    'loc.configRootPrompt' = @{ fa = 'مسیر پوشهٔ داده‌های همکار (بهتر است مستقیماً داخل پوشهٔ کاربر شما باشد و نامش .cpa-usage-keeper-coworker باشد)'; en = 'Coworker data folder (recommended: .cpa-usage-keeper-coworker directly inside your user profile)' }
     'loc.refused'      = @{ fa = 'رد شد: {0}'; en = 'Refused: {0}' }
     'loc.gaveUp'       = @{ fa = '{0}: مسیر معتبری وارد نشد. مسیرهای بررسی‌شده: {1}. {2}'; en = '{0}: no valid path was entered. Paths checked: {1}. {2}' }
     'loc.fixIncumbent' = @{ fa = 'برای رفع: پوشه‌ای را انتخاب کنید که .env کیپر اصلی را دارد، روی همین ماشین است و بیرون از پوشه‌های همکار قرار دارد.'; en = 'To fix: choose the folder that holds the incumbent .env, on this machine, outside the coworker folders.' }
-    'loc.fixMainDb'    = @{ fa = 'برای رفع: app.db کیپر اصلی را داخل WORK_DIR آن، در زیرپوشه‌ای غیر از پوشه‌های محافظت‌شدهٔ ویندوز یا پروفایل انتخاب کنید.'; en = 'To fix: choose the incumbent app.db inside its WORK_DIR, in a subfolder rather than a protected Windows or profile folder.' }
-    'loc.fixConfigRoot' = @{ fa = 'برای رفع: پوشه‌ای با نام .cpa-usage-keeper-coworker را مستقیماً داخل پوشهٔ یک کاربر ویندوز انتخاب کنید.'; en = 'To fix: choose a folder named .cpa-usage-keeper-coworker directly inside a Windows user profile.' }
+    'loc.fixMainDb'    = @{ fa = 'برای رفع: مسیر کامل app.db کیپر اصلی را وارد کنید: فایل موجود، نه پایگاه داده خود همکار و نه داخل پوشه‌های همکار.'; en = "To fix: enter the full path of the Main Keeper app.db: an existing file, not the coworker's own database and not inside the coworker folders." }
+    'loc.fixConfigRoot' = @{ fa = 'برای رفع: مسیر کامل محلی را وارد کنید که فایل نباشد، با پوشهٔ برنامهٔ همکار، پوشهٔ کیپر اصلی، WORK_DIR آن، پوشهٔ پایگاه داده اصلی یا پوشهٔ وضعیت محافظت‌شده هم‌پوشانی نداشته باشد، app.db ای را که همکار نساخته در خود نداشته باشد و روی درایوی باشد که در دسترس است.'; en = 'To fix: enter a full local path that is not a file; does not overlap the coworker app folder, the Main Keeper folder, its WORK_DIR, the Main database folder or the protected state folder; does not already hold an app.db the coworker did not create; and is on a drive that is available.' }
     'loc.reason.pathEmpty' = @{ fa = '{0} خالی است. مسیر کامل وارد کنید.'; en = '{0} is empty. Enter a full path.' }
     'loc.reason.pathDevicePrefix' = @{ fa = '{0} نباید پیشوند دستگاه (\\?\ یا \\.\) داشته باشد.'; en = '{0} must not use a device prefix (\\?\ or \\.\).' }
     'loc.reason.pathUnc' = @{ fa = '{0} نباید مسیر UNC (\\server\share) باشد؛ از مسیر محلی درایو استفاده کنید.'; en = '{0} must not be a UNC path (\\server\share); use a local drive path.' }
@@ -202,21 +199,53 @@ $script:CoworkerTextCatalog = @{
     'loc.reason.incumbentOverlapsAppRoot' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی با پوشهٔ برنامهٔ همکار هم‌پوشانی دارد.'; en = 'Incumbent app folder overlaps the coworker app folder.' }
     'loc.reason.incumbentOverlapsConfigRoot' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی با پوشهٔ داده‌های همکار هم‌پوشانی دارد.'; en = 'Incumbent app folder overlaps the coworker data folder.' }
     'loc.reason.incumbentOverlapsProtected' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی با پوشهٔ وضعیت محافظت‌شده هم‌پوشانی دارد.'; en = 'Incumbent app folder overlaps the protected state folder.' }
-    'loc.reason.workDirMissing' = @{ fa = 'WORK_DIR در .env کیپر اصلی تنظیم نشده است. برای رفع: WORK_DIR آن .env را روی پوشه‌ای بگذارید که app.db در آن است، سپس دوباره تلاش کنید.'; en = 'WORK_DIR must be set in the incumbent .env. Fix: set WORK_DIR in that .env to the folder that holds app.db, then retry.' }
     'loc.reason.mainSameAsOwn' = @{ fa = 'مسیر پایگاه داده اصلی به خود پایگاه داده همکار اشاره می‌کند. app.db کیپر اصلی را انتخاب کنید.'; en = 'The Main database path points at the coworker database itself. Choose the incumbent keeper app.db.' }
     'loc.reason.mainNotFound' = @{ fa = 'پایگاه داده اصلی در {0} پیدا نشد.'; en = 'Main database not found at {0}.' }
-    'loc.reason.mainNotSqlite' = @{ fa = 'فایل پایگاه داده اصلی با هدر SQLite شروع نمی‌شود.'; en = 'The Main database file does not start with the SQLite header.' }
-    'loc.reason.mainOutsideWorkDir' = @{ fa = 'پایگاه داده اصلی باید داخل WORK_DIR کیپر اصلی باشد.'; en = 'The Main database must be inside the incumbent WORK_DIR.' }
     'loc.reason.mainInsideOwn' = @{ fa = 'پایگاه داده اصلی نباید داخل پوشه‌های خود همکار باشد.'; en = 'The Main database must not be inside the coworker''s own folders.' }
-    'loc.reason.mainProtectedFolder' = @{ fa = 'پوشهٔ پایگاه داده اصلی یک پوشهٔ محافظت‌شدهٔ ویندوز است (ریشهٔ درایو، پروفایل کاربر، Windows، Program Files یا ProgramData). پایگاه داده را در زیرپوشه قرار دهید.'; en = 'The Main database folder is a protected Windows folder (volume root, user profile, Windows, Program Files or ProgramData). Put the database in a subfolder.' }
-    'loc.reason.configRootName' = @{ fa = 'پوشهٔ داده‌های همکار باید {0} نام داشته باشد.'; en = 'The coworker data folder must be named {0}.' }
-    'loc.reason.configRootNotProfile' = @{ fa = 'پوشهٔ داده‌های همکار باید مستقیماً داخل پروفایل کاربر ویندوز (ورودی ProfileList) باشد.'; en = 'The coworker data folder must sit directly inside a Windows user profile (ProfileList entry).' }
-    'loc.reason.configRootParentMissing' = @{ fa = 'پوشهٔ والد پوشهٔ داده‌های همکار وجود ندارد.'; en = 'The coworker data folder parent does not exist.' }
     'loc.reason.configRootNotFolder' = @{ fa = 'مسیر پوشهٔ داده‌های همکار وجود دارد اما پوشه نیست.'; en = 'The coworker data folder path exists and is not a folder.' }
     'loc.reason.configOverlapsAppRoot' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ برنامهٔ همکار هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the coworker app folder.' }
     'loc.reason.configOverlapsIncumbentApp' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ برنامهٔ کیپر اصلی هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the incumbent app folder.' }
     'loc.reason.configOverlapsWorkDir' = @{ fa = 'پوشهٔ داده‌های همکار با WORK_DIR کیپر اصلی هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the incumbent WORK_DIR.' }
     'loc.reason.configOverlapsProtected' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ وضعیت محافظت‌شده هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the protected state folder.' }
+    'loc.warn.appRootName' = @{ fa = 'نام پوشهٔ برنامهٔ همکار {0} نیست. فقط همکار از این پوشه استفاده کند: حذف برنامه، فایل‌های همکار و زیرپوشهٔ versions آن را پاک می‌کند.'; en = 'The coworker app folder is not named {0}. Use a folder only the coworker uses: uninstall deletes the coworker files and its versions subfolder there.' }
+    'loc.warn.appRootAcl' = @{ fa = 'پوشهٔ {0} به {1} اجازهٔ نوشتن، حذف یا تغییر دسترسی می‌دهد. آن‌ها می‌توانند برنامهٔ سرویس همکار و اسکریپت‌هایش را جایگزین کنند، به دسترسی سرویس (کلید مدیریت CPA و خواندن پایگاه داده اصلی) برسند و اگر مدیری بعداً اسکریپتی از این پوشه اجرا کند، حقوق مدیر بگیرند.'; en = 'The folder {0} lets {1} write, delete or change permissions. They could replace the coworker service program and its scripts, gaining the coworker service''s access (CPA management key, read access to the Main database) and, if an administrator later runs a script from this folder, administrator rights.' }
+    'loc.warn.appRootNotEmpty' = @{ fa = 'پوشهٔ {0} از قبل فایل‌های دیگری دارد؛ همکار کنار آن‌ها نصب می‌شود.'; en = 'The folder {0} already holds other files; the coworker installs beside them.' }
+    'loc.warn.configRootName' = @{ fa = 'نام پوشهٔ داده‌ها {0} نیست. حذف با purge آن را پاک نمی‌کند؛ در صورت نیاز خودتان پاکش کنید.'; en = 'The data folder is not named {0}. Remove with purge will refuse to delete it; delete it yourself if needed.' }
+    'loc.warn.configRootNotProfile' = @{ fa = 'پوشهٔ داده‌ها مستقیماً داخل پروفایل کاربر ویندوز نیست. سرویس همکار دسترسی Modify به آن می‌گیرد؛ دسترسی سایر کاربران محلی به پایگاه داده، لاگ‌ها و پشتیبان‌های همکار به مجوزهای این پوشه بستگی دارد.'; en = 'The data folder is not directly inside a Windows user profile. The coworker service gets Modify on it; other local users'' access to the coworker database, logs and backups depends on that folder''s permissions.' }
+    'loc.warn.configRootVolumeRoot' = @{ fa = 'پوشهٔ داده‌ها خود ریشهٔ درایو است؛ سرویس همکار دسترسی Modify به کل درایو می‌گیرد.'; en = 'The data folder is a drive root; the coworker service gets Modify on the whole drive.' }
+    'loc.warn.workDirUnknown' = @{ fa = 'WORK_DIR در .env کیپر اصلی تنظیم نشده یا مسیر کامل محلی نیست، پس پایگاه داده اصلی خودکار پیدا نمی‌شود؛ مسیر کامل آن را وارد کنید.'; en = 'WORK_DIR in the Main Keeper .env is not set or not a full local path, so the Main database cannot be found automatically; enter its full path.' }
+    'loc.warn.mainNotSqlite' = @{ fa = 'فایل پایگاه داده اصلی با هدر SQLite شروع نمی‌شود؛ همکار نمی‌تواند از آن همگام‌سازی کند.'; en = 'The Main database file does not start with the SQLite header; the coworker will not be able to sync from it.' }
+    'loc.warn.mainOutsideWorkDir' = @{ fa = 'پایگاه داده اصلی بیرون از WORK_DIR کیپر اصلی است؛ همکار ممکن است از نسخه‌ای بخواند که کیپر اصلی استفاده نمی‌کند.'; en = 'The Main database is outside the Main Keeper WORK_DIR; the coworker may read a copy the Main Keeper does not use.' }
+    'loc.warn.mainProtectedFolder' = @{ fa = 'پایگاه داده اصلی مستقیماً داخل یک پوشهٔ مشترک ویندوز است (ریشهٔ درایو، پروفایل کاربر، Windows، Program Files یا ProgramData)؛ سرویس همکار دسترسی خواندن به همهٔ فایل‌های مستقیم آن پوشه می‌گیرد.'; en = 'The Main database is directly in a shared Windows folder (drive root, user profile, Windows, Program Files or ProgramData); the coworker service gets read access to every file directly in it.' }
+    'loc.warn.reparsePoint' = @{ fa = '{0} یک پیوند نمادین یا junction است؛ فایل‌های همکار به مقصد آن می‌روند.'; en = '{0} is a symbolic link or junction; the coworker files go to its target.' }
+    'loc.warn.reparsePointRead' = @{ fa = '{0} یک پیوند نمادین یا junction است؛ همکار از مقصد آن می‌خواند.'; en = '{0} is a symbolic link or junction; the coworker reads its target.' }
+    'loc.warn.pluginFolderMissing' = @{ fa = 'پوشهٔ {0} وجود ندارد و ساخته خواهد شد. CPA فقط DLL را از plugins.dir خود بارگذاری می‌کند.'; en = 'Folder {0} does not exist; it will be created. CPA loads the DLL only from its plugins.dir.' }
+    'loc.warn.pluginVersionedFile' = @{ fa = 'CPA همچنان فایل نسخه‌دار {0} را در {1} به‌جای credit-manager.dll بارگذاری می‌کند؛ این جایگزینی تغییری در آنچه CPA بارگذاری می‌کند نمی‌دهد.'; en = 'CPA will keep loading the versioned file {0} in {1} over credit-manager.dll — this swap will not change what CPA loads.' }
+    'loc.warn.pluginShadowed' = @{ fa = 'CPA همچنان {0} را پیش از {1} بارگذاری می‌کند؛ این جایگزینی تغییری در آنچه CPA بارگذاری می‌کند نمی‌دهد.'; en = 'CPA will keep loading {0} before {1} — this swap will not change what CPA loads.' }
+    'loc.warn.freeSpace' = @{ fa = 'فضای آزاد {0} بایت کمتر از {1} بایتی است که همکار برای آماده‌سازی پایگاه داده اصلی لازم دارد؛ همگام‌سازی تا آزاد شدن فضا صبر می‌کند.'; en = 'Free space {0} bytes is below the {1} bytes the coworker needs to stage the Main database; sync will wait until space is freed.' }
+    'loc.warn.freeSpaceUnknown' = @{ fa = 'فضای آزاد پوشه اندازه‌گیری نشد.'; en = 'Free space could not be measured.' }
+    'loc.warn.inspectFailed' = @{ fa = 'بررسی {0} ممکن نشد: {1}'; en = 'Could not inspect {0}: {1}' }
+    'loc.thing.appFolder'         = @{ fa = 'پوشهٔ برنامهٔ همکار'; en = 'the app folder' }
+    'loc.thing.dataFolder'        = @{ fa = 'پوشهٔ داده‌های همکار'; en = 'the data folder' }
+    'loc.thing.incumbentFolder'   = @{ fa = 'پوشهٔ کیپر اصلی'; en = 'the incumbent folder' }
+    'loc.thing.mainDatabase'      = @{ fa = 'پایگاه داده اصلی'; en = 'the Main database' }
+    'loc.thing.profileList'       = @{ fa = 'فهرست ProfileList ویندوز'; en = 'the Windows ProfileList' }
+    'loc.thing.appOwnerAcl'       = @{ fa = 'مالک و ACL پوشهٔ برنامهٔ همکار'; en = 'the app folder owner and ACL' }
+    'loc.thing.appContents'       = @{ fa = 'محتوای پوشهٔ برنامهٔ همکار'; en = 'the app folder contents' }
+    'loc.thing.appLinks'          = @{ fa = 'پیوندهای پوشهٔ برنامهٔ همکار'; en = 'the app folder links' }
+    'loc.thing.dataProfile'       = @{ fa = 'پروفایل کاربری پوشهٔ داده‌های همکار'; en = 'the data folder profile' }
+    'loc.thing.dataLinks'         = @{ fa = 'پیوندهای پوشهٔ داده‌های همکار'; en = 'the data folder links' }
+    'loc.thing.mainLocation'      = @{ fa = 'مکان پایگاه داده اصلی'; en = 'the Main database location' }
+    'loc.thing.mainHeader'        = @{ fa = 'سرآیند پایگاه داده اصلی'; en = 'the Main database header' }
+    'loc.thing.mainFolder'        = @{ fa = 'پوشهٔ پایگاه داده اصلی'; en = 'the Main database folder' }
+    'loc.thing.mainLinks'         = @{ fa = 'پیوندهای پایگاه داده اصلی'; en = 'the Main database links' }
+    'loc.thing.incumbentLinks'    = @{ fa = 'پیوندهای پوشهٔ کیپر اصلی'; en = 'the incumbent folder links' }
+    'loc.warning' = @{ fa = '  هشدار: {0}'; en = '  WARNING: {0}' }
+    'loc.reason.appRootForeignFile' = @{ fa = 'پوشهٔ {0} از قبل {1} را دارد که این نصب‌کننده نساخته است؛ نصب آن را بازنویسی و حذف آن را پاک می‌کند. پوشهٔ خالی انتخاب کنید یا آن مورد را جابه‌جا کنید.'; en = 'The folder {0} already holds {1}, which this installer did not create; installing would overwrite it and uninstall would delete it. Choose an empty folder or move that item.' }
+    'loc.reason.configRootForeignDb' = @{ fa = 'پوشهٔ {0} از قبل {1} را دارد که این نصب‌کننده نساخته است؛ کیپر آن را اتخاذ و مهاجرت می‌دهد. پوشهٔ خالی انتخاب کنید یا آن فایل را جابه‌جا کنید.'; en = 'The folder {0} already holds {1}, which this installer did not create; the keeper would adopt and migrate it. Choose an empty folder or move that file.' }
+    'loc.reason.driveMissing' = @{ fa = 'درایو {0} در دسترس نیست.'; en = 'Drive {0} is not available.' }
+    'loc.reason.appOverlapsMainFolder' = @{ fa = 'پوشهٔ برنامهٔ همکار با پوشهٔ پایگاه داده اصلی هم‌پوشانی دارد.'; en = 'The coworker app folder overlaps the Main database folder.' }
+    'loc.reason.configOverlapsMainFolder' = @{ fa = 'پوشهٔ داده‌های همکار با پوشهٔ پایگاه داده اصلی هم‌پوشانی دارد.'; en = 'The coworker data folder overlaps the Main database folder.' }
     'loc.reasonLabel.incumbent' = @{ fa = 'پوشهٔ برنامهٔ کیپر اصلی'; en = 'Incumbent app folder' }
     'loc.reasonLabel.workDir' = @{ fa = 'WORK_DIR کیپر اصلی'; en = 'Incumbent WORK_DIR' }
     'loc.reasonLabel.mainDb' = @{ fa = 'مسیر پایگاه داده اصلی'; en = 'Main database path' }
@@ -229,7 +258,7 @@ $script:CoworkerTextCatalog = @{
     'guided.scopePrompt' = @{ fa = 'منابع IPv4 مجاز، جداشده با کاما: میزبان، CIDR یا بازهٔ a-b داخل فضای خصوصی (10.0.0.0/8، 172.16.0.0/12، 192.168.0.0/16)، یا private برای همهٔ آدرس‌های خصوصی'; en = 'Allowed IPv4 sources, comma-separated: hosts, CIDRs or a-b ranges inside private space (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), or private for all private addresses' }
     'guided.scopeOk'   = @{ fa = 'محدودهٔ {0}: {1} بازه، {2} آدرس، همه داخل فضای آدرس خصوصی.'; en = 'Scope {0}: {1} range(s), {2} address(es), all inside private address space.' }
     'guided.scopeNone' = @{ fa = 'محدودهٔ قابل‌قبولی وارد نشد.'; en = 'No acceptable network scope was entered.' }
-    'guided.scopeQ'    = @{ fa = 'TCP {0} روی پروفایل Private با محدودهٔ {1} و HTTP بدون رمزنگاری را تأیید می‌کنید؟'; en = 'Approve TCP {0} on the Private profile, scope {1}, unencrypted HTTP?' }
+    'guided.scopeQ'    = @{ fa = 'TCP {0} روی پروفایل‌های Domain و Private با محدودهٔ {1} و HTTP بدون رمزنگاری را تأیید می‌کنید؟'; en = 'Approve TCP {0} on the Domain and Private profiles, scope {1}, unencrypted HTTP?' }
     'guided.exposureWarn' = @{ fa = 'هشدار: قوانین فایروال دیگر تغییر داده نشدند. {0}'; en = 'Warning: other firewall rules were not changed. {0}' }
     'guided.backupIntro' = @{ fa = 'پیش از ادامه باید نسخهٔ SQLite قابل‌اعتماد از app.db اصلی و نسخهٔ Credit Manager آماده باشد.'; en = 'A verified SQLite copy of the Main database and a Credit Manager copy must exist before continuing.' }
     'guided.mainBackupPrompt' = @{ fa = 'مسیر کامل نسخهٔ پشتیبان app.db اصلی'; en = 'Full path to the verified Main database backup' }
@@ -272,15 +301,15 @@ $script:CoworkerTextCatalog = @{
     'verify.automatedNo' = @{ fa = 'برخی بررسی‌های خودکار نگذشتند. خطوط FAIL را ببینید؛ keeper آماده اعلام نمی‌شود.'; en = 'Automated checks did not all pass. Read the FAIL lines; the keeper is not declared ready.' }
     'pending.header'   = @{ fa = 'در انتظار: این ابزار این موارد را تأیید نمی‌کند:'; en = 'PENDING: this tool does not verify these external checks:' }
     'pending.items'    = @{ fa = 'دسترسی از میزبان دیگر درون شبکه؛ رد شدن از بیرون شبکه؛ جداسازی حساب در دو مرورگر؛ بازبینی پنهان‌سازی اطلاعات؛ ابطال اعتبار؛ همگام‌سازی واقعی و شواهد هزینه'; en = 'inside-network reachability from another host; outside-network refusal; two-browser account isolation; secret redaction review; credential revocation; actual sync and cost evidence' }
-    'adopt.summary'    = @{ fa = 'قانون فایروال موجود فقط {0} را برای پروفایل Private باز می‌کند: {1} بازه، {2} آدرس. با تأیید، همین محدوده ثبت می‌شود؛ هیچ قانون فایروالی تغییر نمی‌کند.'; en = 'The existing owned firewall rule allows {0} on the Private profile: {1} range(s), {2} address(es). Adopting records this scope as approved; no firewall rule changes.' }
+    'adopt.summary'    = @{ fa = 'قانون فایروال موجود فقط {0} را برای پروفایل Private (یا Domain و Private) باز می‌کند: {1} بازه، {2} آدرس. با تأیید، همین محدوده ثبت می‌شود؛ هیچ قانون فایروالی تغییر نمی‌کند.'; en = 'The existing owned firewall rule allows {0} on the Private profile (or Domain and Private): {1} range(s), {2} address(es). Adopting records this scope as approved; no firewall rule changes.' }
     'adopt.question'   = @{ fa = 'این محدوده ثبت شود؟'; en = 'Adopt this scope?' }
     'adopt.done'       = @{ fa = 'محدودهٔ {0} ثبت شد.'; en = 'Adopted network scope {0}.' }
     'adopt.changed'    = @{ fa = 'قانون یا محدودهٔ موجود بعد از بررسی تغییر کرد. هیچ تغییری داده نشد.'; en = 'The rule or scope changed after review. Nothing was changed.' }
     'adopt.reason'     = @{ fa = 'پذیرش ممکن نیست: {0}'; en = 'Adoption is not possible: {0}' }
     'adopt.noRule'     = @{ fa = 'قانون فایروال مالک این نصب وجود ندارد.'; en = 'The owned firewall rule does not exist.' }
-    'adopt.notOwned'   = @{ fa = 'قانون هم‌نام مالک این نصب نیست (Allow، Inbound، TCP، پورت دقیق و پروفایل Private لازم است).'; en = 'The same-name rule is not owned by this install (needs exact Allow, Inbound, TCP, port and Private profile).' }
+    'adopt.notOwned'   = @{ fa = 'قانون هم‌نام مالک این نصب نیست (Allow، Inbound، TCP، پورت دقیق و پروفایل Private یا Domain و Private لازم است).'; en = 'The same-name rule is not owned by this install (needs exact Allow, Inbound, TCP, port and the Private or Domain and Private profile).' }
     'adopt.notCovered' = @{ fa = 'سیاست مؤثر فایروال این محدوده را برای پورت تأیید نمی‌کند (ممکن است Block یا قاعدهٔ دیگری در کار باشد).'; en = 'Effective firewall policy does not cover this scope on the port (a Block or other rule may apply).' }
-    'guided.fingerprintNote' = @{ fa = 'اثرانگشت شامل وضعیت SCM، ACL پوشه‌ها، زیرشبکه‌های Private و داده‌های باقی‌مانده است.'; en = 'The fingerprint covers SCM state, folder ACLs, connected Private subnets and retained data.' }
+    'guided.fingerprintNote' = @{ fa = 'اثرانگشت شامل وضعیت SCM، ACL پوشه‌ها و داده‌های باقی‌مانده است.'; en = 'The fingerprint covers SCM state, folder ACLs and retained data.' }
     'session.stopped'  = @{ fa = 'جلسه بسته شد.'; en = 'Session closed.' }
     'session.attemptsEnded' = @{ fa = 'پس از ۳ تلاش شمارهٔ معتبری وارد نشد. جلسه بسته شد.'; en = 'No valid number after 3 attempts. The session is closed.' }
     'session.lockHeld' = @{ fa = 'قفل عملیات هنوز نگه داشته شده است. جلسه متوقف می‌شود و عملیات دیگری اجرا نمی‌شود.'; en = 'An operation lock is still held. The session stops and runs no other operation.' }
@@ -751,7 +780,7 @@ function Test-CoworkerInstalledKeeperTrust {
     $fail = { param($Key) [pscustomobject]@{ Trusted = $false; ReasonKey = $Key } }
     if (-not $Identity.ServiceFound) { return & $fail 'trust.noService' }
     $expectedPath = '"' + (Join-Path $Layout.AppRoot $script:ManagerInstalledWinSwName) + '"'
-    if (-not [string]::Equals([string]$Identity.PathName, $expectedPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (-not (Test-CoworkerServicePathNameMatches -PathName ([string]$Identity.PathName) -ExpectedPathName $expectedPath)) {
         return & $fail 'trust.pathName'
     }
     if (-not [string]::Equals([string]$Identity.StartName, $script:CoworkerServiceIdentity, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -1134,24 +1163,6 @@ function Read-CoworkerNetworkScope {
 # Main database and backup checks. Only the SQLite header and file identity are read.
 # ---------------------------------------------------------------------------
 
-function Test-CoworkerSqliteFileHeader {
-    param([Parameter(Mandatory)] [string] $Path)
-    $magic = [System.Text.Encoding]::ASCII.GetBytes("SQLite format 3`0")
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-    try {
-        $buffer = [byte[]]::new($magic.Length)
-        $read = $stream.Read($buffer, 0, $buffer.Length)
-        if ($read -ne $magic.Length) { return $false }
-        for ($index = 0; $index -lt $magic.Length; $index++) {
-            if ($buffer[$index] -ne $magic[$index]) { return $false }
-        }
-        return $true
-    }
-    finally {
-        $stream.Dispose()
-    }
-}
-
 function Assert-CoworkerMainDatabaseChoice {
     param(
         [Parameter(Mandatory)] [string] $Path,
@@ -1159,16 +1170,12 @@ function Assert-CoworkerMainDatabaseChoice {
     )
     $canonical = Assert-CoworkerAbsoluteWindowsPath -Path $Path -Label 'Main database path'
     $ownDatabase = ConvertTo-CoworkerManagerPath -Path (Join-Path $Layout.ConfigRoot 'app.db')
-    if ($canonical -ieq $ownDatabase) {
+    if ($canonical -ieq $ownDatabase -or (Get-CoworkerPhysicalPath $canonical) -ieq (Get-CoworkerPhysicalPath $ownDatabase)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.mainSameAsOwn' `
                 -Message 'The Main database path points at the coworker database itself. Choose the incumbent keeper app.db.')
     }
     if (-not (Test-Path -LiteralPath $canonical -PathType Leaf)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.mainNotFound' -Arguments @($canonical) -Message "Main database not found at $canonical.")
-    }
-    if (-not (Test-CoworkerSqliteFileHeader -Path $canonical)) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.mainNotSqlite' `
-                -Message 'The Main database file does not start with the SQLite header.')
     }
     return $canonical
 }
@@ -1265,7 +1272,7 @@ function Get-CoworkerInstallInspection {
     $incumbentWorkDir = ''
     $incumbentAppPort = ''
     foreach ($key in $entries.Keys) {
-        if ($key -ieq 'WORK_DIR') { $incumbentWorkDir = ([string]$entries[$key]).Trim() }
+        if ($key -ieq 'WORK_DIR') { $incumbentWorkDir = Get-CoworkerUsableWorkDir -Path ([string]$entries[$key]) }
         elseif ($key -ieq 'APP_PORT') { $incumbentAppPort = ([string]$entries[$key]).Trim() }
     }
 
@@ -1306,7 +1313,6 @@ function Assert-CoworkerIncumbentFolderChoice {
         [Parameter(Mandatory)] [string] $ParserPath
     )
     $canonical = Assert-CoworkerLocationPath -Path $Path -Label 'Incumbent app folder'
-    Assert-CoworkerNoReparsePointOnPath -Path $canonical
     if (-not (Test-Path -LiteralPath $canonical -PathType Container)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.incumbentNotFound' -Arguments @($canonical) -Message "Incumbent app folder not found at $canonical.")
     }
@@ -1314,7 +1320,6 @@ function Assert-CoworkerIncumbentFolderChoice {
     if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.incumbentNoEnv' -Arguments @($canonical) -Message "Incumbent app folder $canonical has no .env file.")
     }
-    Assert-CoworkerNoReparsePointOnPath -Path $envPath
 
     $ownFolders = @(
         @{ Key = 'loc.reason.incumbentOverlapsAppRoot'; Path = $Layout.AppRoot; Message = 'Incumbent app folder overlaps the coworker app folder.' }
@@ -1322,7 +1327,7 @@ function Assert-CoworkerIncumbentFolderChoice {
         @{ Key = 'loc.reason.incumbentOverlapsProtected'; Path = $script:CoworkerProtectedStateRoot; Message = 'Incumbent app folder overlaps the protected state folder.' }
     )
     foreach ($folder in $ownFolders) {
-        if ($folder.Path -and -not (Test-CoworkerPathsDisjoint -A $canonical -B $folder.Path)) {
+        if ($folder.Path -and -not (Test-CoworkerLocationsDisjoint -A $canonical -B $folder.Path)) {
             throw (New-CoworkerReasonException -Key $folder.Key -Message $folder.Message)
         }
     }
@@ -1331,45 +1336,32 @@ function Assert-CoworkerIncumbentFolderChoice {
     $incumbentLayout.IncumbentAppRoot = $canonical
     $incumbentLayout.IncumbentEnvPath = $envPath
     $inspection = Get-CoworkerInstallInspection -Layout $incumbentLayout -ParserPath $ParserPath
-    $incumbentWorkDir = ([string]$inspection.IncumbentWorkDir).Trim()
-    if (-not $incumbentWorkDir) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.workDirMissing' `
-                -Message 'WORK_DIR must be set in the incumbent .env. Fix: set WORK_DIR in that .env to the folder that holds app.db, then retry.')
-    }
-    Assert-CoworkerLocationPath -Path $incumbentWorkDir -Label 'Incumbent WORK_DIR' | Out-Null
     return [pscustomobject]@{ Path = $canonical; Inspection = $inspection }
 }
 
 function Assert-CoworkerMainDatabaseLocation {
     param(
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir
+        [Parameter(Mandatory)] [pscustomobject] $Layout
     )
     Assert-CoworkerLocationPath -Path $Path -Label 'Main database path' | Out-Null
-    if (([string]$IncumbentWorkDir).Trim()) {
-        Assert-CoworkerLocationPath -Path ([string]$IncumbentWorkDir).Trim() -Label 'Incumbent WORK_DIR' | Out-Null
-    }
     $canonical = Assert-CoworkerMainDatabaseChoice -Path $Path -Layout $Layout
-    Assert-CoworkerNoReparsePointOnPath -Path $canonical
-    if (-not (Test-CoworkerPathWithin -Child $canonical -Parent $IncumbentWorkDir)) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.mainOutsideWorkDir' -Message 'The Main database must be inside the incumbent WORK_DIR.')
-    }
     foreach ($ownRoot in @($Layout.AppRoot, $Layout.ConfigRoot, $script:CoworkerProtectedStateRoot)) {
-        if (Test-CoworkerPathWithin -Child $canonical -Parent $ownRoot) {
+        if (Test-CoworkerLocationWithin -Child $canonical -Parent $ownRoot) {
             throw (New-CoworkerReasonException -Key 'loc.reason.mainInsideOwn' `
                     -Message 'The Main database must not be inside the coworker''s own folders.')
         }
     }
-
-    # The service receives a Read grant on the database folder, so a shared folder is refused.
-    $directoryKey = ConvertTo-CoworkerComparablePath (Split-Path -Parent $canonical)
-    $sharedDirectories = @([IO.Path]::GetPathRoot($canonical), $env:SystemRoot, $env:ProgramFiles, $env:ProgramData) + @(Get-CoworkerProfileListPaths)
-    foreach ($shared in $sharedDirectories) {
-        $sharedKey = ConvertTo-CoworkerComparablePath ([string]$shared)
-        if ($sharedKey -and $sharedKey -eq $directoryKey) {
-            throw (New-CoworkerReasonException -Key 'loc.reason.mainProtectedFolder' `
-                    -Message 'The Main database folder is a protected Windows folder (volume root, user profile, Windows, Program Files or ProgramData). Put the database in a subfolder.')
+    # The Main database folder is checked against the coworker folders in both directions: a coworker folder
+    # inside it is an overlap, as the choice validators for those folders report.
+    $mainFolder = [IO.Path]::GetDirectoryName($canonical)
+    $folderOverlaps = @(
+        @{ Path = $Layout.AppRoot; Key = 'loc.reason.appOverlapsMainFolder'; Message = 'The coworker app folder overlaps the Main database folder.' }
+        @{ Path = $Layout.ConfigRoot; Key = 'loc.reason.configOverlapsMainFolder'; Message = 'The coworker data folder overlaps the Main database folder.' }
+    )
+    foreach ($folder in $folderOverlaps) {
+        if ($folder.Path -and -not (Test-CoworkerLocationsDisjoint -A $folder.Path -B $mainFolder)) {
+            throw (New-CoworkerReasonException -Key $folder.Key -Message $folder.Message)
         }
     }
     return $canonical
@@ -1379,21 +1371,27 @@ function Assert-CoworkerAppRootChoice {
     param(
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
         [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
+        [AllowEmptyString()] [string] $MainDatabasePath = ''
     )
     $canonical = Assert-CoworkerAppRootValue -Path $Path
-    Assert-CoworkerNoReparsePointOnPath -Path $canonical
-    if ((Test-Path -LiteralPath $canonical) -and -not (Test-Path -LiteralPath $canonical -PathType Container)) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.appNotFolder' -Message 'The coworker app folder path exists and is not a folder.')
-    }
-    foreach ($incumbentRoot in @($Layout.IncumbentAppRoot, $IncumbentWorkDir)) {
-        if ($incumbentRoot -and -not (Test-CoworkerPathsDisjoint -A $canonical -B $incumbentRoot)) {
+    Assert-CoworkerDriveAvailable -Path $canonical
+    $workDir = Get-CoworkerUsableWorkDir -Path $IncumbentWorkDir
+    foreach ($incumbentRoot in @($Layout.IncumbentAppRoot, $workDir)) {
+        if ($incumbentRoot -and -not (Test-CoworkerLocationsDisjoint -A $canonical -B $incumbentRoot)) {
             throw (New-CoworkerReasonException -Key 'loc.reason.appOverlapsIncumbent' -Message 'The coworker app folder overlaps the Main Keeper folder or its WORK_DIR.')
         }
     }
-    if (-not (Test-CoworkerPathsDisjoint -A $canonical -B $script:CoworkerProtectedStateRoot)) {
+    if ($MainDatabasePath) {
+        $mainFolder = [IO.Path]::GetDirectoryName($MainDatabasePath)
+        if ($mainFolder -and -not (Test-CoworkerLocationsDisjoint -A $canonical -B $mainFolder)) {
+            throw (New-CoworkerReasonException -Key 'loc.reason.appOverlapsMainFolder' -Message 'The coworker app folder overlaps the Main database folder.')
+        }
+    }
+    if (-not (Test-CoworkerLocationsDisjoint -A $canonical -B $script:CoworkerProtectedStateRoot)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.appOverlapsProtected' -Message 'The coworker app folder overlaps the protected state folder.')
     }
+    Assert-CoworkerNoForeignOverwrite -AppRoot $canonical -ConfigRoot ''
     return $canonical
 }
 
@@ -1401,39 +1399,34 @@ function Assert-CoworkerConfigRootChoice {
     param(
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $Path,
         [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
+        [AllowEmptyString()] [string] $MainDatabasePath = ''
     )
     $canonical = Assert-CoworkerLocationPath -Path $Path -Label 'Coworker data folder'
-    if ([IO.Path]::GetFileName($canonical) -cne $script:CoworkerConfigRootLeaf) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.configRootName' -Arguments @($script:CoworkerConfigRootLeaf) `
-                -Message "The coworker data folder must be named $($script:CoworkerConfigRootLeaf).")
-    }
-    $parent = Split-Path -Parent $canonical
-    $parentKey = ConvertTo-CoworkerComparablePath $parent
-    $profileKeys = @(Get-CoworkerProfileListPaths | ForEach-Object { ConvertTo-CoworkerComparablePath ([string]$_) })
-    if (-not $parentKey -or $parentKey -notin $profileKeys) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.configRootNotProfile' `
-                -Message 'The coworker data folder must sit directly inside a Windows user profile (ProfileList entry).')
-    }
-    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-        throw (New-CoworkerReasonException -Key 'loc.reason.configRootParentMissing' -Message 'The coworker data folder parent does not exist.')
-    }
-    Assert-CoworkerNoReparsePointOnPath -Path $canonical
+    Assert-CoworkerDriveAvailable -Path $canonical
     if ((Test-Path -LiteralPath $canonical) -and -not (Test-Path -LiteralPath $canonical -PathType Container)) {
         throw (New-CoworkerReasonException -Key 'loc.reason.configRootNotFolder' -Message 'The coworker data folder path exists and is not a folder.')
     }
 
+    $workDir = Get-CoworkerUsableWorkDir -Path $IncumbentWorkDir
     $ownFolders = @(
         @{ Key = 'loc.reason.configOverlapsAppRoot'; Path = $Layout.AppRoot; Message = 'The coworker data folder overlaps the coworker app folder.' }
         @{ Key = 'loc.reason.configOverlapsIncumbentApp'; Path = $Layout.IncumbentAppRoot; Message = 'The coworker data folder overlaps the incumbent app folder.' }
-        @{ Key = 'loc.reason.configOverlapsWorkDir'; Path = $IncumbentWorkDir; Message = 'The coworker data folder overlaps the incumbent WORK_DIR.' }
+        @{ Key = 'loc.reason.configOverlapsWorkDir'; Path = $workDir; Message = 'The coworker data folder overlaps the incumbent WORK_DIR.' }
         @{ Key = 'loc.reason.configOverlapsProtected'; Path = $script:CoworkerProtectedStateRoot; Message = 'The coworker data folder overlaps the protected state folder.' }
     )
+    if ($MainDatabasePath) {
+        $mainFolder = [IO.Path]::GetDirectoryName($MainDatabasePath)
+        if ($mainFolder -and -not (Test-CoworkerLocationsDisjoint -A $canonical -B $mainFolder)) {
+            throw (New-CoworkerReasonException -Key 'loc.reason.configOverlapsMainFolder' -Message 'The coworker data folder overlaps the Main database folder.')
+        }
+    }
     foreach ($folder in $ownFolders) {
-        if ($folder.Path -and -not (Test-CoworkerPathsDisjoint -A $canonical -B $folder.Path)) {
+        if ($folder.Path -and -not (Test-CoworkerLocationsDisjoint -A $canonical -B $folder.Path)) {
             throw (New-CoworkerReasonException -Key $folder.Key -Message $folder.Message)
         }
     }
+    Assert-CoworkerNoForeignOverwrite -AppRoot '' -ConfigRoot $canonical
     return $canonical
 }
 
@@ -1448,9 +1441,9 @@ function Assert-CoworkerInstallLocations {
         [Parameter(Mandatory)] [string] $ParserPath
     )
     Assert-CoworkerIncumbentFolderChoice -Path $Layout.IncumbentAppRoot -Layout $Layout -ParserPath $ParserPath | Out-Null
-    Assert-CoworkerAppRootChoice -Path $Layout.AppRoot -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir | Out-Null
-    Assert-CoworkerMainDatabaseLocation -Path $MainDatabasePath -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir | Out-Null
-    Assert-CoworkerConfigRootChoice -Path $Layout.ConfigRoot -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir | Out-Null
+    Assert-CoworkerAppRootChoice -Path $Layout.AppRoot -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir -MainDatabasePath $MainDatabasePath | Out-Null
+    Assert-CoworkerMainDatabaseLocation -Path $MainDatabasePath -Layout $Layout | Out-Null
+    Assert-CoworkerConfigRootChoice -Path $Layout.ConfigRoot -Layout $Layout -IncumbentWorkDir $IncumbentWorkDir -MainDatabasePath $MainDatabasePath | Out-Null
 }
 
 function Test-CoworkerPortListener {
@@ -1462,27 +1455,31 @@ function Assert-CoworkerInstallDestination {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Layout,
         [Parameter(Mandatory)] [string] $MainDatabasePath,
-        [Parameter(Mandatory)] [string] $IncumbentWorkDir,
-        [Parameter(Mandatory)] [string] $IncumbentAppPort
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $IncumbentWorkDir,
+        [Parameter(Mandatory)] [string] $IncumbentAppPort,
+        [switch] $ShowWarnings
     )
-    $profileList = @(Get-CoworkerProfileListPaths)
-    $profileParent = Split-Path -Path $Layout.ConfigRoot -Parent
-    $profileParentExists = ($profileParent -and (Test-Path -LiteralPath $profileParent -PathType Container))
     $mainBytes = [long](Get-Item -LiteralPath $MainDatabasePath -Force).Length
     $walPath = "$MainDatabasePath-wal"
     $walBytes = if (Test-Path -LiteralPath $walPath -PathType Leaf) { [long](Get-Item -LiteralPath $walPath -Force).Length } else { 0L }
     $requiredBytes = Get-CoworkerRequiredStagingBytes -DatabaseBytes $mainBytes -WalBytes $walBytes
     $freeBytes = Get-CoworkerAvailableFreeBytes -Path $Layout.ConfigRoot
-    if ($null -eq $freeBytes) { throw "Could not determine free space for $($Layout.ConfigRoot). Nothing was created." }
+    $freeBytesKnown = ($null -ne $freeBytes)
     $portInUse = [bool](Test-CoworkerPortListener -Port $Layout.Port)
 
     $destination = Test-CoworkerDestination -AppRoot $Layout.AppRoot -ConfigRoot $Layout.ConfigRoot `
         -MainSqlitePath $MainDatabasePath -IncumbentAppRoot $Layout.IncumbentAppRoot -IncumbentWorkDir $IncumbentWorkDir `
-        -IncumbentAppPort $IncumbentAppPort -CoworkerPort $Layout.Port -ProfileList $profileList `
-        -ProfileParentExists $profileParentExists -PortInUse $portInUse -FreeBytes $freeBytes -RequiredBytes $requiredBytes
+        -IncumbentAppPort $IncumbentAppPort -CoworkerPort $Layout.Port `
+        -PortInUse $portInUse -FreeBytes ([long]$freeBytes) -RequiredBytes $requiredBytes -FreeBytesKnown $freeBytesKnown `
+        -ExtraIncumbentRoots @([IO.Path]::GetDirectoryName($MainDatabasePath))
     if (-not $destination.Ok) {
         $details = (@($destination.Failures) | ForEach-Object { "  - $_" }) -join "`n"
         throw "Destination preflight failed; nothing was created:`n$details"
+    }
+    if ($ShowWarnings) {
+        foreach ($warning in @($destination.Warnings | Where-Object { $_.Key -in @('loc.warn.freeSpace', 'loc.warn.freeSpaceUnknown') })) {
+            Write-CoworkerText -Key 'loc.warning' -Arguments @(Get-CoworkerSanitizedText -Text (Get-CoworkerLocationWarningText -Warning $warning)) -Color 'Yellow'
+        }
     }
 }
 
@@ -1492,12 +1489,6 @@ function Get-CoworkerPathAclFingerprint {
     if (-not (Test-Path -LiteralPath $Path)) { return 'Absent' }
     $sddl = [string](Get-Acl -LiteralPath $Path).Sddl
     return Get-CoworkerTextSha256 -Text $sddl
-}
-
-# Connected IPv4 facts, sorted, so a change in any subnet fact is visible to the fingerprint.
-function Get-CoworkerAdapterFacts {
-    $adapters = @(Get-CoworkerConnectedIPv4Adapters)
-    return @($adapters | ForEach-Object { '{0}/{1}/{2}' -f $_.IPAddress, $_.PrefixLength, $_.Category } | Sort-Object)
 }
 
 # Folder facts behind the Read approval: the direct file names and the folder ACL. One definition is
@@ -1552,6 +1543,7 @@ function Get-CoworkerInstallSnapshot {
         PackageTag              = $Generation.Tag
         PackageSha256           = $Generation.PackageSha256
         IncumbentAppRoot        = $Layout.IncumbentAppRoot
+        IncumbentAppRootPhysical = Get-CoworkerPhysicalPath -Path $Layout.IncumbentAppRoot
         IncumbentEnvPath        = $Layout.IncumbentEnvPath
         IncumbentWorkDir        = $Inspection.IncumbentWorkDir
         State                   = $Status.State
@@ -1567,10 +1559,6 @@ function Get-CoworkerInstallSnapshot {
         MainDatabasePath        = $MainDatabasePath
         MainDatabaseFolderNames = @($mainFolderNow.Names)
         MainDatabaseFolderAcl   = $mainFolderNow.Acl
-        IncumbentAppRootAcl     = Get-CoworkerPathAclFingerprint -Path $Layout.IncumbentAppRoot
-        AppRootAcl              = Get-CoworkerPathAclFingerprint -Path $Layout.AppRoot
-        ConfigRootAcl           = Get-CoworkerPathAclFingerprint -Path $Layout.ConfigRoot
-        ConnectedPrivateFacts   = @(Get-CoworkerAdapterFacts)
         MainBackup              = $mainBackupNow
         CreditManagerBackup     = $creditBackupNow
         NetworkScope            = $ScopeCanonical
@@ -1685,7 +1673,9 @@ function Invoke-CoworkerKeeperGate {
 function Write-CoworkerGateSummary {
     param([Parameter(Mandatory)] [pscustomobject] $Gate)
     $passLines = @($Gate.Output | Where-Object { $_ -cmatch '\A\s*PASS\s' }).Count
+    $warnLines = @($Gate.Output | Where-Object { $_ -cmatch '\A\s*WARN\s' })
     $failLines = @($Gate.Output | Where-Object { $_ -cmatch '\A\s*FAIL\s' })
+    foreach ($warning in $warnLines) { Write-Host "  $warning" -ForegroundColor Yellow }
     foreach ($failure in $failLines) { Write-Host "  $failure" -ForegroundColor Red }
     if ($Gate.ExitCode -eq 0) {
         Write-CoworkerText -Key 'verify.gatePass' -Arguments @($passLines) -Color 'Green'
@@ -2207,6 +2197,7 @@ function Find-CoworkerTestedPairEitherWay {
 }
 
 function Get-CoworkerMaintenanceStagingRoot {
+    New-CoworkerProtectedDirectory -Path $script:CoworkerProtectedStateRoot | Out-Null
     $root = Join-Path $script:CoworkerProtectedStateRoot 'maintenance-staging'
     New-Item -ItemType Directory -Path $root -Force | Out-Null
     return $root
@@ -2990,25 +2981,26 @@ function Resolve-CoworkerInstallLocations {
     $inspection = $incumbent.Value.Inspection
 
     # A recorded app folder, or one the caller already placed in the layout, wins; otherwise the default sits
-    # beside the Main Keeper folder, or in Program Files when that sibling would not be an allowed app folder.
+    # beside the Main Keeper folder, or in Program Files when that sibling is not a valid app folder or draws an app folder warning.
     $layoutHoldsChoice = $script:CoworkerLocationsFromRecord -or -not [string]::Equals([string]$resolved.AppRoot, $script:CoworkerDefaultAppRoot, [StringComparison]::OrdinalIgnoreCase)
     $appCandidate = if ($layoutHoldsChoice) { [string]$resolved.AppRoot } else { Get-CoworkerDefaultAppRootFor -IncumbentAppRoot $incumbent.Value.Path }
     $appSource = if ($script:CoworkerLocationsFromRecord) { 'record' } elseif ($layoutHoldsChoice) { 'entered' } else { 'default' }
-    $appRoot = Resolve-CoworkerLocationValue -Candidate $appCandidate -CandidateSource $appSource `
-        -LabelKey 'loc.labelAppRoot' -PromptKey 'loc.appRootPrompt' -FixKey 'loc.fixAppRoot' `
-        -Validate { param($Path) Assert-CoworkerAppRootChoice -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir }
-    $resolved.AppRoot = $appRoot.Value
-
+    # The Main database candidate is known before the app folder is asked, so the app folder is checked against it.
     $hasRecordedMainDatabase = $script:CoworkerLocationsFromRecord -and [bool]$script:CoworkerMainSqlitePath
     $mainCandidate = if ($hasRecordedMainDatabase) { [string]$script:CoworkerMainSqlitePath } else { [string]$inspection.DefaultDatabasePath }
     $mainSource = if ($hasRecordedMainDatabase) { 'record' } else { 'default' }
+    $appRoot = Resolve-CoworkerLocationValue -Candidate $appCandidate -CandidateSource $appSource `
+        -LabelKey 'loc.labelAppRoot' -PromptKey 'loc.appRootPrompt' -FixKey 'loc.fixAppRoot' `
+        -Validate { param($Path) Assert-CoworkerAppRootChoice -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir -MainDatabasePath $mainCandidate }
+    $resolved.AppRoot = $appRoot.Value
+
     $mainDatabase = Resolve-CoworkerLocationValue -Candidate $mainCandidate -CandidateSource $mainSource `
         -LabelKey 'loc.labelMainDb' -PromptKey 'loc.mainDbPrompt' -FixKey 'loc.fixMainDb' `
-        -Validate { param($Path) Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir }
+        -Validate { param($Path) Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $resolved }
 
     $configRoot = Resolve-CoworkerLocationValue -Candidate ([string]$resolved.ConfigRoot) -CandidateSource $recordedSource `
         -LabelKey 'loc.labelConfigRoot' -PromptKey 'loc.configRootPrompt' -FixKey 'loc.fixConfigRoot' `
-        -Validate { param($Path) Assert-CoworkerConfigRootChoice -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir }
+        -Validate { param($Path) Assert-CoworkerConfigRootChoice -Path $Path -Layout $resolved -IncumbentWorkDir $inspection.IncumbentWorkDir -MainDatabasePath ([string]$mainDatabase.Value) }
     $resolved.ConfigRoot = $configRoot.Value
 
     $sources = @{ incumbent = $incumbent.Source; mainDb = $mainDatabase.Source; configRoot = $configRoot.Source; appRoot = $appRoot.Source }
@@ -3022,12 +3014,71 @@ function Resolve-CoworkerInstallLocations {
     }
 }
 
+# Non-blocking findings for the four resolved folders, each tagged with the summary row it belongs to.
+# The Main database folder also carries the WORK_DIR finding, because WORK_DIR is what it is checked against.
+# A location probe that throws becomes a row warning, so the summary still prints and nothing is refused.
+function Invoke-CoworkerLocationProbe {
+    param(
+        [Parameter(Mandatory)] [string] $Location,
+        [Parameter(Mandatory)] [string] $Thing,
+        [Parameter(Mandatory)] [scriptblock] $Probe
+    )
+    try { return @(& $Probe) }
+    catch { return @(New-CoworkerInspectFailedRisk -Location $Location -Thing $Thing -Reason $_.Exception.Message) }
+}
+
+function Get-CoworkerLocationWarnings {
+    param([Parameter(Mandatory)] [pscustomobject] $Locations)
+    $rowIdByLocation = @{ IncumbentAppRoot = 'incumbent'; MainDatabase = 'mainDb'; ConfigRoot = 'configRoot'; AppRoot = 'appRoot' }
+    $layout = $Locations.Layout
+    # The ProfileList is read once for this summary and shared by every row that needs it.
+    $profileSnapshot = Get-CoworkerProfileListSnapshot
+    $risks = [System.Collections.Generic.List[object]]::new()
+    $risks.AddRange([object[]]@(Get-CoworkerProfileListRisk -Location 'ConfigRoot' -Snapshot $profileSnapshot))
+    if ($layout.IncumbentAppRoot) {
+        $risks.AddRange([object[]]@(Invoke-CoworkerLocationProbe -Location 'IncumbentAppRoot' -Thing 'incumbentFolder' `
+                    -Probe { Get-CoworkerIncumbentRisks -Path ([string]$layout.IncumbentAppRoot) }))
+    }
+    if ($layout.AppRoot) {
+        $risks.AddRange([object[]]@(Invoke-CoworkerLocationProbe -Location 'AppRoot' -Thing 'appFolder' `
+                    -Probe { Get-CoworkerAppRootRisks -Path ([string]$layout.AppRoot) -ProfileSnapshot $profileSnapshot }))
+    }
+    if ($layout.ConfigRoot) {
+        $risks.AddRange([object[]]@(Invoke-CoworkerLocationProbe -Location 'ConfigRoot' -Thing 'dataFolder' `
+                    -Probe { Get-CoworkerConfigRootRisks -Path ([string]$layout.ConfigRoot) -ProfileSnapshot $profileSnapshot }))
+    }
+    if ($Locations.MainDatabase) {
+        $risks.AddRange([object[]]@(Invoke-CoworkerLocationProbe -Location 'MainDatabase' -Thing 'mainDatabase' `
+                    -Probe { Get-CoworkerMainDatabaseRisks -Path ([string]$Locations.MainDatabase) -IncumbentWorkDir ([string]$Locations.IncumbentWorkDir) -ProfileSnapshot $profileSnapshot }))
+    }
+    return @(foreach ($risk in $risks) {
+            [pscustomobject]@{ Id = $rowIdByLocation[$risk.Location]; Key = $risk.Key; Arguments = $risk.Arguments; Message = $risk.Message }
+        })
+}
+
+# Renders one location finding. An inspection row names its probe through the catalog, so the name follows the
+# operator's language; every other finding renders from its own key and arguments.
+function Get-CoworkerLocationWarningText {
+    param([Parameter(Mandatory)] [pscustomobject] $Warning, [string] $Language = $script:CoworkerActiveLanguage)
+    $arguments = @($Warning.Arguments)
+    if ($Warning.Key -ceq 'loc.warn.inspectFailed') {
+        $arguments[0] = Get-CoworkerText -Key ('loc.thing.' + [string]$arguments[0]) -Language $Language
+    }
+    return Get-CoworkerText -Key $Warning.Key -Arguments $arguments -Language $Language
+}
+
 function Write-CoworkerLocationSummary {
-    param([Parameter(Mandatory)] [object[]] $Summary)
+    param(
+        [Parameter(Mandatory)] [object[]] $Summary,
+        [object[]] $Warnings = @()
+    )
     Write-CoworkerText -Key 'loc.heading'
     for ($index = 0; $index -lt $Summary.Count; $index++) {
         $row = $Summary[$index]
         Write-CoworkerText -Key 'loc.summary' -Arguments @(($index + 1), $row.Label, (Get-CoworkerSanitizedText -Text $row.Path), $row.Source)
+        foreach ($warning in @($Warnings | Where-Object { $_.Id -ceq $row.Id })) {
+            Write-CoworkerText -Key 'loc.warning' -Arguments @(Get-CoworkerSanitizedText -Text (Get-CoworkerLocationWarningText -Warning $warning)) -Color 'Yellow'
+        }
     }
     Write-CoworkerText -Key 'loc.confirmNote'
 }
@@ -3071,11 +3122,15 @@ function Get-CoworkerIncumbentChange {
     $mainSource = [string]$Locations.Sources['mainDb']
     $mainCandidate = [string]$choice.Inspection.DefaultDatabasePath
     if ($mainSource -cne 'default') {
-        try { $mainCandidate = Assert-CoworkerMainDatabaseLocation -Path ([string]$Locations.MainDatabase) -Layout $layout -IncumbentWorkDir $workDir }
+        try {
+            $kept = Assert-CoworkerMainDatabaseLocation -Path ([string]$Locations.MainDatabase) -Layout $layout
+            if ($workDir -and (Test-CoworkerPathWithin -Child $kept -Parent $workDir)) { $mainCandidate = $kept }
+            else { $mainSource = 'default' }
+        }
         catch { $mainSource = 'default' }
     }
     $mainFits = $true
-    try { Assert-CoworkerMainDatabaseLocation -Path $mainCandidate -Layout $layout -IncumbentWorkDir $workDir | Out-Null }
+    try { Assert-CoworkerMainDatabaseLocation -Path $mainCandidate -Layout $layout | Out-Null }
     catch { $mainFits = $false }
     if ($appFits -and $mainFits) {
         Assert-CoworkerInstallLocations -Layout $layout -MainDatabasePath $mainCandidate -IncumbentWorkDir $workDir -ParserPath $ParserPath
@@ -3137,7 +3192,7 @@ function Update-CoworkerInstallLocation {
         'mainDb' {
             $answer = Read-CoworkerLocationAnswer -LabelKey $keys.Label -PromptKey $keys.Prompt -FixKey $keys.Fix -Validate {
                 param($Path)
-                $value = Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $Locations.Layout -IncumbentWorkDir $Locations.IncumbentWorkDir
+                $value = Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $Locations.Layout
                 Assert-CoworkerInstallLocations -Layout $Locations.Layout -MainDatabasePath $value -IncumbentWorkDir $Locations.IncumbentWorkDir -ParserPath $parserPath
                 $value
             }
@@ -3172,7 +3227,7 @@ function Update-CoworkerInstallLocation {
             $database = Resolve-CoworkerLocationValue -Candidate $change.MainCandidate -CandidateSource $change.MainSource `
                 -LabelKey $mainKeys.Label -PromptKey $mainKeys.Prompt -FixKey $mainKeys.Fix -Validate {
                 param($Path)
-                $value = Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $layout -IncumbentWorkDir $workDir
+                $value = Assert-CoworkerMainDatabaseLocation -Path $Path -Layout $layout
                 Assert-CoworkerInstallLocations -Layout $layout -MainDatabasePath $value -IncumbentWorkDir $workDir -ParserPath $parserPath
                 $value
             }
@@ -3209,7 +3264,7 @@ function Confirm-CoworkerInstallLocations {
     $showList = $true
     while ($true) {
         if ($showList) {
-            Write-CoworkerLocationSummary -Summary $current.Summary
+            Write-CoworkerLocationSummary -Summary $current.Summary -Warnings (Get-CoworkerLocationWarnings -Locations $current)
             $showList = $false
         }
         $count = @($current.Summary).Count
@@ -3292,7 +3347,7 @@ function Invoke-CoworkerGuidedInstall {
         Read-CoworkerApproval -Question (Get-CoworkerText -Key 'guided.inheritQ')
 
         Assert-CoworkerInstallDestination -Layout $Layout -MainDatabasePath $mainDatabase `
-            -IncumbentWorkDir $inspection.IncumbentWorkDir -IncumbentAppPort $inspection.IncumbentAppPort
+            -IncumbentWorkDir $inspection.IncumbentWorkDir -IncumbentAppPort $inspection.IncumbentAppPort -ShowWarnings
 
         $scope = Read-CoworkerNetworkScope
         Assert-CoworkerFirewallRuleNameAvailable -Port $Layout.Port -Scope $scope.Canonical
@@ -3415,6 +3470,7 @@ function Invoke-CoworkerInstallExecution {
             ApproveIncumbentDirectoryRead = $true
             PricingModel                  = $Approved.Model
             CreditManagerBaseUrl          = $script:ManagerCreditManagerBaseUrl
+            SuppressLocationWarnings      = $true
         }
         try {
             Invoke-CoworkerInstallScript -ScriptPath (Join-Path $Generation.BundleDir 'Install-CoworkerKeeper.ps1') `
@@ -3523,7 +3579,8 @@ function Resolve-CoworkerCreditTarget {
     param(
         [AllowNull()] [securestring] $ManagementKey,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [switch] $AllowMissing
+        [switch] $AllowMissing,
+        [switch] $WillCreate
     )
     Write-CoworkerText -Key 'plugin.resolving'
     $path = $null
@@ -3565,7 +3622,11 @@ function Resolve-CoworkerCreditTarget {
         else { $path = $answer }
         $source = 'operator'
     }
-    $full = Assert-CmTargetPath -Path $path -AllowMissing:$AllowMissing
+    $target = Assert-CmTargetPath -Path $path -AllowMissing:$AllowMissing -WillCreate:$WillCreate
+    foreach ($finding in @($target.Findings)) {
+        Write-CoworkerText -Key 'loc.warning' -Arguments @(Get-CoworkerSanitizedText -Text (Get-CoworkerText -Key $finding.Key -Arguments $finding.Arguments)) -Color 'Yellow'
+    }
+    $full = $target.Path
     $exists = Test-Path -LiteralPath $full -PathType Leaf
     if ($source -ceq 'cpa' -and $loadedSha256 -and $exists) {
         if ((Get-CmFileSha256 -Path $full) -ceq $loadedSha256) { $source = 'cpa-verified' }
@@ -3668,11 +3729,22 @@ function Get-CoworkerPluginHoldIntentPath {
     return Join-Path $script:CoworkerAppRoot 'plugin-hold-intent.json'
 }
 
+# Only the hold file itself is judged: a folder or link at its path is refused. The app folder is not
+# checked here. It may be reached through a link or carry an ordinary inherited ACL, and the hold file
+# is protected by its own DACL when it is written.
+function Test-CoworkerPluginHoldIntentPresent {
+    param([Parameter(Mandatory)] [string] $Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $false }
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw (New-CoworkerReasonException -Key 'plugin.holdIntentInvalid' -Message (Get-CoworkerText -Key 'plugin.holdIntentInvalid'))
+    }
+    return $true
+}
+
 function Read-CoworkerPluginHoldIntentText {
     $path = Get-CoworkerPluginHoldIntentPath
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    if (Test-Path -LiteralPath $path -PathType Container) { throw (Get-CoworkerText -Key 'plugin.holdIntentInvalid') }
-    Assert-CoworkerNoReparsePointOnPath -Path $path
+    if (-not (Test-CoworkerPluginHoldIntentPresent -Path $path)) { return $null }
     return [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
 }
 
@@ -3690,7 +3762,7 @@ function ConvertTo-CoworkerPluginHoldText {
 # Refuses anything this tool did not write. A missing or altered field is never filled in.
 function ConvertFrom-CoworkerPluginHoldIntent {
     param([Parameter(Mandatory)] [string] $Text)
-    $invalid = Get-CoworkerText -Key 'plugin.holdIntentInvalid'
+    $invalid = New-CoworkerReasonException -Key 'plugin.holdIntentInvalid' -Message (Get-CoworkerText -Key 'plugin.holdIntentInvalid')
     try { $record = $Text | ConvertFrom-Json -ErrorAction Stop }
     catch { throw $invalid }
     if ($null -eq $record -or $record.Schema -notin @(2, 3) -or $record.Owner -cne 'plugin-hold') { throw $invalid }
@@ -3749,10 +3821,9 @@ function Read-CoworkerPluginHoldIntent {
 function Write-CoworkerPluginHoldIntent {
     param([Parameter(Mandatory)] [hashtable] $Fields)
     $path = Get-CoworkerPluginHoldIntentPath
-    if (Test-Path -LiteralPath $path) { throw (Get-CoworkerText -Key 'plugin.holdIntentExists') }
+    if (Test-CoworkerPluginHoldIntentPresent -Path $path) { throw (Get-CoworkerText -Key 'plugin.holdIntentExists') }
     $text = ConvertTo-CoworkerPluginHoldText -Fields $Fields
     [void](ConvertFrom-CoworkerPluginHoldIntent -Text $text)
-    New-CoworkerProtectedDirectory -Path (Split-Path -Path $path -Parent) | Out-Null
     Write-CoworkerProtectedText -Path $path -Text $text
     return $text
 }
@@ -4198,7 +4269,7 @@ function Invoke-CoworkerCreditUpdate {
     $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
     if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
     $key = Read-CoworkerCreditKey
-    $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing
+    $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing -WillCreate
     Assert-CoworkerCreditNoOpenAttempt -Paths $paths
     $release = Read-CoworkerReleaseTag
     $operation = if ($paths.Exists) { 'update' } else { 'create' }

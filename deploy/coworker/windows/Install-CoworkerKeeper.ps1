@@ -42,17 +42,19 @@
 
 .PARAMETER IncumbentAppRoot
     Incumbent keeper app folder (the one holding .env). Defaults to
-    C:\Program Files\CLIProxyAPI\cpa-usage-keeper. Must be an absolute path
-    with no reparse point. Recorded for every later script.
+    C:\Program Files\CLIProxyAPI\cpa-usage-keeper. Must be a fully qualified
+    local path. Recorded for every later script.
 
 .PARAMETER AppRoot
-    Coworker app folder (named cpa-usage-keeper-coworker, outside every user profile). Defaults to the recorded
-    folder, or C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker when no record exists.
+    Coworker app folder. Recommended: a folder named cpa-usage-keeper-coworker that only administrators can
+    change (for example under Program Files). Defaults to the recorded folder, or
+    C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker when no record exists. Any other folder is accepted
+    with a warning that names the risk.
 
 .PARAMETER ConfigRoot
-    Coworker data folder. Defaults to .cpa-usage-keeper-coworker in the current
-    user's profile. Its leaf must be .cpa-usage-keeper-coworker. Recorded for
-    every later script.
+    Coworker data folder. Defaults to .cpa-usage-keeper-coworker in the current user's profile. Its leaf should
+    be .cpa-usage-keeper-coworker; any other folder is accepted with a warning, and -PurgeData then refuses to
+    delete it. Recorded for every later script.
 
 .PARAMETER ManagementKey
     CPA management key (the `secret-key` under `management` in CPA's
@@ -71,6 +73,10 @@
     recreates app.db-wal/-shm, so per-file grants cannot last; the directory
     grant exposes every file in it to the service identity. Without this
     switch the install lists the directory's direct files and stops.
+
+.PARAMETER SuppressLocationWarnings
+    Set by the guided controller, which has already printed every location WARNING for the folders it
+    showed the operator. Direct runs omit it and print each WARNING here, before the install continues.
 
 .PARAMETER PricingModel
     A model name from your Credit Manager pricing list, used by the pre-install
@@ -96,6 +102,7 @@ param(
     [securestring] $ManagementKey,
     [securestring] $LoginPassword,
     [switch] $ApproveIncumbentDirectoryRead,
+    [switch] $SuppressLocationWarnings,
     [string] $CreditManagerBaseUrl = 'http://127.0.0.1:8317',
     [string] $PricingModel = 'low'
 )
@@ -110,20 +117,27 @@ Assert-Administrator
 # values keep the record value or the default.
 if ($PSBoundParameters.ContainsKey('IncumbentAppRoot')) {
     $script:IncumbentAppRoot = Assert-CoworkerLocationPath -Path $PSBoundParameters['IncumbentAppRoot'] -Label 'IncumbentAppRoot'
-    Assert-CoworkerNoReparsePointOnPath -Path $script:IncumbentAppRoot
 }
 if ($PSBoundParameters.ContainsKey('AppRoot')) {
     $script:CoworkerAppRoot = Assert-CoworkerAppRootValue -Path $PSBoundParameters['AppRoot'] -Label 'AppRoot'
-    Assert-CoworkerNoReparsePointOnPath -Path $script:CoworkerAppRoot
 }
 if ($PSBoundParameters.ContainsKey('ConfigRoot')) {
     $script:CoworkerConfigRoot = Assert-CoworkerLocationPath -Path $PSBoundParameters['ConfigRoot'] -Label 'ConfigRoot'
-    if ([IO.Path]::GetFileName($script:CoworkerConfigRoot) -cne $script:CoworkerConfigRootLeaf) {
-        throw "ConfigRoot must end in $($script:CoworkerConfigRootLeaf): '$script:CoworkerConfigRoot'."
-    }
-    Assert-CoworkerNoReparsePointOnPath -Path $script:CoworkerConfigRoot
 }
 Assert-CoworkerLocationsResolved
+Assert-CoworkerDriveAvailable -Path $script:CoworkerAppRoot
+Assert-CoworkerDriveAvailable -Path $script:CoworkerConfigRoot
+if (-not $SuppressLocationWarnings) {
+    # The ProfileList is read once per run and shared by every risk that needs it.
+    $profileSnapshot = Get-CoworkerProfileListSnapshot
+    $locationRisks = @(
+        Get-CoworkerIncumbentRisks -Path $script:IncumbentAppRoot
+        Get-CoworkerAppRootRisks -Path $script:CoworkerAppRoot -ProfileSnapshot $profileSnapshot
+        Get-CoworkerConfigRootRisks -Path $script:CoworkerConfigRoot -ProfileSnapshot $profileSnapshot
+        Get-CoworkerProfileListRisk -Location 'ConfigRoot' -Snapshot $profileSnapshot
+    )
+    foreach ($risk in $locationRisks) { Write-Warning $risk.Message }
+}
 Enter-CoworkerOperationLock
 try {
 
@@ -187,6 +201,8 @@ foreach ($key in $incumbentEntries.Keys) {
     if ($key -ieq 'WORK_DIR') { $incumbentWorkDir = [string]$incumbentEntries[$key] }
     elseif ($key -ieq 'APP_PORT') { $incumbentAppPort = [string]$incumbentEntries[$key] }
 }
+# Every check below uses this one value: '' when WORK_DIR is unusable, so a relative path never resolves against the current folder.
+$usableWorkDir = Get-CoworkerUsableWorkDir -Path $incumbentWorkDir
 
 if ($PSBoundParameters.ContainsKey('MainSqlitePath')) {
     Assert-CoworkerLocationPath -Path $MainSqlitePath -Label 'MainSqlitePath' | Out-Null
@@ -198,7 +214,9 @@ if (-not $MainSqlitePath) {
     if (-not $incumbentWorkDir.Trim()) {
         throw 'The incumbent .env sets no WORK_DIR, so the Main database default cannot be derived. Pass -MainSqlitePath.'
     }
-    Assert-CoworkerLocationPath -Path $incumbentWorkDir.Trim() -Label 'WORK_DIR in the incumbent .env' | Out-Null
+    if (-not $usableWorkDir) {
+        throw 'WORK_DIR in the incumbent .env is not a usable full local path, so the Main database default cannot be derived. Pass -MainSqlitePath.'
+    }
     $MainSqlitePath = Get-CoworkerDefaultMainDatabasePath -Entries $incumbentEntries
 }
 if (-not (Test-Path -LiteralPath $MainSqlitePath -PathType Leaf)) {
@@ -210,6 +228,11 @@ try {
 }
 catch {
     throw "Incumbent database exists but is not readable: $($_.Exception.Message)"
+}
+if (-not $SuppressLocationWarnings) {
+    foreach ($risk in @(Get-CoworkerMainDatabaseRisks -Path $MainSqlitePath -IncumbentWorkDir $usableWorkDir -ProfileSnapshot $profileSnapshot)) {
+        Write-Warning $risk.Message
+    }
 }
 # The keeper itself rejects MAIN_SQLITE_PATH pointing at the coworker's own
 # database (internal/config) — a readable survivor of an earlier install would
@@ -235,12 +258,16 @@ if ($canonMain -ieq $canonSelf) {
 # an 8.3 short name, or a junction makes two different spellings one file.
 # String equality alone would miss those; compare resolved identity whenever
 # the target exists.
+# The real database file and its folder, through any junction or link: the exclusions and the
+# grant below must act on the target, not on the spelling the operator typed.
+$mainDatabaseRealPath = Get-CoworkerPhysicalPath $canonMain
+$mainDatabaseRealFolder = [IO.Path]::GetDirectoryName($mainDatabaseRealPath)
 if (Test-Path -LiteralPath $canonSelf -PathType Leaf) {
     try {
         $mainItem = Get-Item -LiteralPath $canonMain -Force -ErrorAction Stop
         $selfItem = Get-Item -LiteralPath $canonSelf -Force -ErrorAction Stop
-        if ($mainItem.LinkType -or ($mainItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "MainSqlitePath '$MainSqlitePath' is a link or reparse point — refusing to sync from an indirection that may resolve to the coworker database."
+        if ((Get-CoworkerPhysicalPath $canonMain) -ieq (Get-CoworkerPhysicalPath $canonSelf)) {
+            throw "MainSqlitePath '$MainSqlitePath' resolves to the coworker's own database through a link. Point at the incumbent keeper's app.db."
         }
         # An 8.3 short-name alias has NO LinkType, and Get-Item resolves the
         # alias to the long name — so the resolved FullName comparison is what
@@ -275,22 +302,7 @@ if ($foreignListener) {
     Write-Host "  port $($script:CoworkerPort) is already in use by PID $ownerPid ($($ownerProc.ProcessName))" -ForegroundColor DarkYellow
 }
 
-Write-Step 'Checking destination paths, profile, port and free space before touching anything'
-$profileList = @()
-$profileListRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-try {
-    if (Test-Path -LiteralPath $profileListRoot) {
-        $profileList = @(Get-ChildItem -LiteralPath $profileListRoot -ErrorAction Stop | ForEach-Object {
-            $item = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
-            if ($item -and $item.ProfileImagePath) { [string]$item.ProfileImagePath }
-        })
-    }
-}
-catch {
-    throw "Could not read Windows ProfileList: $($_.Exception.Message). Refusing to create any directories."
-}
-$profileParent = Split-Path -Path $script:CoworkerConfigRoot -Parent
-$profileParentExists = ($profileParent -and (Test-Path -LiteralPath $profileParent -PathType Container))
+Write-Step 'Checking destination paths, port and free space before touching anything'
 $mainDatabaseBytes = [long](Get-Item -LiteralPath $MainSqlitePath -ErrorAction Stop).Length
 $mainWalBytes = 0L
 $mainWalPath = "$MainSqlitePath-wal"
@@ -299,16 +311,21 @@ if (Test-Path -LiteralPath $mainWalPath -PathType Leaf) {
 }
 $requiredFree = Get-CoworkerRequiredStagingBytes -DatabaseBytes $mainDatabaseBytes -WalBytes $mainWalBytes
 $freeBytes = Get-CoworkerAvailableFreeBytes -Path $script:CoworkerConfigRoot
-if ($null -eq $freeBytes) {
-    throw "Could not determine available free space for $($script:CoworkerConfigRoot). Refusing to create any directories."
-}
+$freeBytesKnown = ($null -ne $freeBytes)
 $destination = Test-CoworkerDestination -AppRoot $script:CoworkerAppRoot -ConfigRoot $script:CoworkerConfigRoot `
-    -MainSqlitePath $MainSqlitePath -IncumbentAppRoot $script:IncumbentAppRoot -IncumbentWorkDir $incumbentWorkDir `
-    -IncumbentAppPort $incumbentAppPort -CoworkerPort $script:CoworkerPort -ProfileList $profileList `
-    -ProfileParentExists $profileParentExists -PortInUse $portInUse -FreeBytes $freeBytes -RequiredBytes $requiredFree
+    -MainSqlitePath $MainSqlitePath -IncumbentAppRoot $script:IncumbentAppRoot -IncumbentWorkDir $usableWorkDir `
+    -IncumbentAppPort $incumbentAppPort -CoworkerPort $script:CoworkerPort `
+    -PortInUse $portInUse -FreeBytes ([long]$freeBytes) -RequiredBytes $requiredFree -FreeBytesKnown $freeBytesKnown `
+    -ExtraIncumbentRoots @($mainDatabaseRealFolder)
 if (-not $destination.Ok) {
     $details = (@($destination.Failures) | ForEach-Object { "  - $_" }) -join "`n"
     throw "Destination preflight failed; no directories were created:`n$details"
+}
+# The location findings above already name every other destination warning; only free space is new here.
+if (-not $SuppressLocationWarnings) {
+    foreach ($warning in @($destination.Warnings | Where-Object { $_.Key -in @('loc.warn.freeSpace', 'loc.warn.freeSpaceUnknown') })) {
+        Write-Warning $warning.Message
+    }
 }
 # A surviving ledger from an earlier install is appended to, never replaced;
 # an unreadable one must stop the install before any grant is made.
@@ -318,7 +335,7 @@ Read-CoworkerAclLedger | Out-Null
 # recreated by SQLite and per-file ACEs die with them. The broader grant needs
 # informed approval: list the direct file names (never contents) and stop
 # here, before any mutation, unless the operator approved it.
-$incumbentDbDirForApproval = Split-Path -LiteralPath $MainSqlitePath
+$incumbentDbDirForApproval = $mainDatabaseRealFolder
 $directFiles = @(Get-ChildItem -LiteralPath $incumbentDbDirForApproval -File -Force -ErrorAction Stop | Select-Object -ExpandProperty Name)
 $listedFiles = if ($directFiles.Count -gt 0) { $directFiles -join ', ' } else { '(no direct files)' }
 Write-Host "  incumbent database directory $incumbentDbDirForApproval holds: $listedFiles" -ForegroundColor DarkYellow
@@ -486,8 +503,10 @@ $aclSnapshots = [System.Collections.Generic.List[object]]::new()
 # the process, so a kill or power loss after the first mutation would leave
 # nothing to unwind from. The journal is the crash path's only compensation
 # record; it is deleted only on commit or complete unwind.
+$recordedIncumbentWorkDir = $usableWorkDir
 Assert-CoworkerDeploymentPathsSafe -AppRoot $script:CoworkerAppRoot -ConfigRoot $script:CoworkerConfigRoot `
-    -IncumbentAppRoot $script:IncumbentAppRoot -IncumbentWorkDir $incumbentWorkDir
+    -IncumbentAppRoot $script:IncumbentAppRoot -IncumbentWorkDir $recordedIncumbentWorkDir `
+    -ExtraIncumbentRoots @($mainDatabaseRealFolder)
 $payloadTargets = @(
     (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe')
     (Get-CoworkerEnvPath)
@@ -495,13 +514,10 @@ $payloadTargets = @(
     (Join-Path $script:CoworkerAppRoot 'coworker-deploy-parser.exe')
     (Join-Path $script:CoworkerAppRoot 'winsw.xml')
 ) + @($script:CoworkerManagedScriptNames | ForEach-Object { Join-Path $script:CoworkerAppRoot $_ })
-Assert-CoworkerPayloadTargetsSafe -AppRoot $script:CoworkerAppRoot -Targets $payloadTargets
+Assert-CoworkerPayloadTargetsSafe -Targets $payloadTargets
+Assert-CoworkerNoForeignOverwrite -AppRoot $script:CoworkerAppRoot -ConfigRoot $script:CoworkerConfigRoot
 # The approved locations are recorded before the journal so every later script and any
 # recovery reads the same folders. The record is not reverted if this install unwinds.
-$recordedIncumbentWorkDir = ''
-if ($incumbentWorkDir.Trim()) {
-    $recordedIncumbentWorkDir = Assert-CoworkerLocationPath -Path $incumbentWorkDir.Trim() -Label 'WORK_DIR in the incumbent .env'
-}
 Write-CoworkerDeploymentLocations -Locations @{
     AppRoot          = $script:CoworkerAppRoot
     IncumbentAppRoot = $script:IncumbentAppRoot
@@ -520,16 +536,7 @@ try {
     )) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }
-    # The folder may have been created by someone else between the preflight and New-Item -Force, so its owner and ACL are proven again before any payload goes in.
-    try { Assert-CoworkerAppRootValue -Path $script:CoworkerAppRoot -Label 'AppRoot' | Out-Null }
-    catch {
-        # The record names this folder and every script re-validates it, so an unsafe folder this run just created is removed rather than left to block later runs.
-        if ((Test-Path -LiteralPath $script:CoworkerAppRoot -PathType Container) -and -not @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force).Count) {
-            Remove-Item -LiteralPath $script:CoworkerAppRoot -Force -ErrorAction SilentlyContinue
-        }
-        throw
-    }
-    New-CoworkerProtectedDirectory -Path (Join-Path $script:CoworkerAppRoot 'versions') | Out-Null
+    New-CoworkerProtectedDirectory -Path (Join-Path $script:CoworkerAppRoot 'versions') -ReparseCheckStopAt $script:CoworkerAppRoot | Out-Null
 
     Write-Step 'Creating service entry stopped so the virtual account becomes resolvable'
     # Ordering constraint that shapes this whole script: NT SERVICE\<name> only
@@ -643,9 +650,9 @@ try {
     # writes its ledger intent before the DACL changes.
     # LiteralPath alone already returns the parent; -Parent is not valid in
     # the LiteralPath parameter set (throws ParameterBindingException on pwsh 7).
-    $incumbentDbDir = Split-Path -LiteralPath $MainSqlitePath
+    $incumbentDbDir = $mainDatabaseRealFolder
     $serviceSid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    $existingDbFiles = @($MainSqlitePath, "$MainSqlitePath-wal", "$MainSqlitePath-shm") |
+    $existingDbFiles = @($mainDatabaseRealPath, "$mainDatabaseRealPath-wal", "$mainDatabaseRealPath-shm") |
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
     # A protected child DACL never receives the directory's inherited ACE. Refuse
     # before granting over the directory if such a file lacks read of its own.
@@ -726,7 +733,7 @@ try {
         Assert-CoworkerVolumeBudget -Path $script:CoworkerConfigRoot -RequiredBytes $snapshotBudget
         # Protected, never TEMP: the snapshot is a plaintext copy of the operator's database.
         $snapDir = Join-Path $script:CoworkerConfigRoot ('preinstall-' + [guid]::NewGuid().ToString('N'))
-        New-CoworkerProtectedDirectory -Path $snapDir | Out-Null
+        New-CoworkerProtectedDirectory -Path $snapDir -ReparseCheckStopAt $script:CoworkerConfigRoot | Out-Null
         # Capture completeness is recorded INDEPENDENTLY of what got copied.
         # A failed copy mid-set must not leave a partial list that the unwind
         # reads as a complete inventory — committed frames live only in the

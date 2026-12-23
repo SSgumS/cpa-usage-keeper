@@ -150,6 +150,11 @@ if (Test-CoworkerPurgeValidationRequired -PurgeRequested ([bool]$PurgeData) -Rec
     if ($canonicalTarget -ne $canonicalConfigured) {
         throw "Refusing to purge: configured root '$canonicalConfigured' resolves to '$canonicalTarget' — a reparse point or alias. Investigate before deleting anything."
     }
+    # The config root is only deleted recursively when it carries the standard
+    # leaf, so a general folder such as Documents can never be purged.
+    if ([IO.Path]::GetFileName($canonicalTarget) -cne $script:CoworkerConfigRootLeaf) {
+        throw "Refusing to purge: '$canonicalTarget' is not named $($script:CoworkerConfigRootLeaf), so it may hold other data. No files were deleted. Delete the coworker files in it yourself."
+    }
     # Namespace identity: a local path and a UNC share can name the SAME
     # directory with no reparse point anywhere, and lexical comparison cannot
     # see it. Prove both sides use the same namespace, or refuse — a confirmed
@@ -468,6 +473,7 @@ foreach ($name in $managedFiles) {
 # version-mismatched) once the service is gone.
 $versionsDir = Join-Path $script:CoworkerAppRoot 'versions'
 if (Test-Path -LiteralPath $versionsDir) {
+    Assert-CoworkerDeletionTarget -Path $versionsDir -ExpectedCanonical (([IO.Path]::GetFullPath($versionsDir)).TrimEnd('\'))
     Remove-Item -LiteralPath $versionsDir -Recurse -Force -ErrorAction Stop
 }
 

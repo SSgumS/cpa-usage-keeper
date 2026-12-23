@@ -9,8 +9,8 @@
     health/readiness waits, exact version match, health of BOTH keepers, the
     credit-manager effective-pricing contract, ACL ledger consistency, honest
     sync state, firewall coverage computed by the same probe Register uses,
-    and the coworker's own firewall rule present, Private-only and in scope
-    (other rules only warn). Exits
+    and the coworker's own firewall rule present, Domain and Private only and in
+    scope (other rules and an uncovered port only warn). Exits
     nonzero when any gate fails.
 
 .PARAMETER PricingModel
@@ -77,12 +77,20 @@ if ($BeforeCommit) {
     Write-Host '  INFO  SCM failure actions are configured and verified by Register -Commit' -ForegroundColor DarkYellow
 }
 else {
-    Gate 'SCM failure actions are restart 10s, restart 30s, then none' {
-        $parsed = Get-CoworkerServiceFailureActions
-        $shape = Test-CoworkerScFailureShape -Parsed $parsed -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
-        if (-not $shape.Ok) {
-            throw "$($shape.Failure) — re-run Register-CoworkerKeeperService.ps1 -Commit"
-        }
+    # Advisory: a recovery-action mismatch warns and never fails the gates, so a healthy install is not undone.
+    $actionsProblem = $null
+    try {
+        $shape = Test-CoworkerScFailureShape -Parsed (Get-CoworkerServiceFailureActions) -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
+        if (-not $shape.Ok) { $actionsProblem = $shape.Failure }
+    }
+    catch {
+        $actionsProblem = $_.Exception.Message
+    }
+    if ($actionsProblem) {
+        Write-Host "WARN  SCM failure actions not confirmed: $actionsProblem — re-run Register-CoworkerKeeperService.ps1 -Commit" -ForegroundColor Yellow
+    }
+    else {
+        Write-Host '  PASS  SCM failure actions are restart 10s, restart 30s, then none' -ForegroundColor Green
     }
 }
 
@@ -93,7 +101,7 @@ Gate "port $($script:CoworkerPort) listener owned by keeper binary" {
     $ownerProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
     if (-not $ownerProc -or -not $ownerProc.ExecutablePath) { throw "listener owner PID $ownerPid has no readable executable path — cannot prove it is the keeper" }
     $expectedExe = (Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe')
-    if ($ownerProc.ExecutablePath -ne $expectedExe) {
+    if (-not (Test-CoworkerListenerIsKeeper -ExecutablePath $ownerProc.ExecutablePath -ExpectedExecutable $expectedExe)) {
         throw "port is owned by '$($ownerProc.ExecutablePath)' (PID $ownerPid), not the coworker keeper at '$expectedExe' — a foreign process is squatting the port"
     }
 }
@@ -150,6 +158,7 @@ Gate 'service identity has inherited read ACE on incumbent database directory' {
     $env = Read-CoworkerEnv -ParserPath $ParserPath
     $mainDb = $env['MAIN_SQLITE_PATH']
     if (-not $mainDb) { throw 'env missing MAIN_SQLITE_PATH' }
+    $mainDb = Get-CoworkerPhysicalPath $mainDb
     if (-not (Test-Path -LiteralPath $mainDb -PathType Leaf)) { throw "incumbent db missing at $mainDb" }
     # Per-service virtual account SIDs are derived from the service name, not
     # constant — resolve through the account object instead.
@@ -187,6 +196,7 @@ Gate 'service identity can read every existing incumbent database file' {
     $env = Read-CoworkerEnv -ParserPath $ParserPath
     $mainDb = $env['MAIN_SQLITE_PATH']
     if (-not $mainDb) { throw 'env missing MAIN_SQLITE_PATH' }
+    $mainDb = Get-CoworkerPhysicalPath $mainDb
     $serviceSid = (New-Object System.Security.Principal.NTAccount($script:CoworkerServiceIdentity)).Translate([System.Security.Principal.SecurityIdentifier]).Value
     $existing = @($mainDb, "$mainDb-wal", "$mainDb-shm") | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
     foreach ($dbFile in $existing) {
@@ -225,20 +235,23 @@ else {
     Write-Host '    coworker db not yet created — first sync pending; verify lanes in the browser checklist' -ForegroundColor DarkYellow
 }
 
-Gate 'firewall coverage matches declared scope' {
-    if (-not (Test-CoworkerPortCovered)) {
-        throw "port $($script:CoworkerPort) is not reachable under the declared scope '$($script:CoworkerAllowedRemoteAddress)' — no effective allow rule covers it (or a block rule overrides one). Re-run Register-CoworkerKeeperService.ps1."
-    }
+# Coverage is advisory: a Public network or a block rule can leave the port unreachable without
+# the keeper being broken, so it warns rather than failing the gates.
+if (Test-CoworkerPortCovered) {
+    Write-Host '  PASS  firewall coverage matches declared scope' -ForegroundColor Green
+}
+else {
+    Write-Host "WARN  port $($script:CoworkerPort) is not reachable under the declared scope '$($script:CoworkerAllowedRemoteAddress)'. Windows blocks coworkers on a Public network: set that network to Private, or check for a block rule." -ForegroundColor Yellow
 }
 
-Gate 'the coworker firewall rule is present, Private-only and scoped to the declared scope' {
+Gate 'the coworker firewall rule is present, enabled, Domain and Private only, and scoped to the declared scope' {
     $ownRuleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
     $ownRule = Get-NetFirewallRule -Name $ownRuleName -ErrorAction SilentlyContinue
     if (-not $ownRule) {
         throw "firewall rule $ownRuleName is missing. Re-run Register-CoworkerKeeperService.ps1."
     }
     if (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule $ownRule)) {
-        throw "firewall rule $ownRuleName is not an enabled, Private-only allow for TCP $($script:CoworkerPort) scoped to '$($script:CoworkerAllowedRemoteAddress)'. Re-run Register-CoworkerKeeperService.ps1."
+        throw "firewall rule $ownRuleName is not an enabled Domain and Private allow for TCP $($script:CoworkerPort) scoped to '$($script:CoworkerAllowedRemoteAddress)'. Re-run Register-CoworkerKeeperService.ps1."
     }
 }
 

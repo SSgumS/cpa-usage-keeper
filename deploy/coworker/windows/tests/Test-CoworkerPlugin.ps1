@@ -620,22 +620,105 @@ Check 'a restore name the ledger does not record is refused before any downtime 
 }
 
 Check 'a target CPA would not load is refused before the tag is asked' {
-    $versioned = New-PluginFixture -LiveSeed 'live-original'
-    [IO.File]::WriteAllBytes((Join-Path $versioned.Target 'credit-manager-v1.0.0.dll'), (New-SyntheticPe -Seed 'versioned'))
-    Set-PluginAnswers @()
-    Expect ((Invoke-PluginAction -Id 'update' -Fixture $versioned) -eq 1) 'update ran with a versioned sibling CPA prefers'
-    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked for a refused target'
-
     $wrongName = New-PluginFixture -NoLiveDll
     Set-PluginAnswers @((Join-Path $wrongName.Target 'other.dll'))
     Expect ((Invoke-PluginAction -Id 'update' -Fixture $wrongName) -eq 1) 'a non credit-manager.dll name was accepted'
-
+    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked for a wrong file name'
+}
+Check 'a versioned sibling CPA prefers warns and the target is still offered for the tag' {
+    $versioned = New-PluginFixture -LiveSeed 'live-original'
+    [IO.File]::WriteAllBytes((Join-Path $versioned.Target 'credit-manager-v1.0.0.dll'), (New-SyntheticPe -Seed 'versioned'))
+    Set-PluginAnswers @()
+    $output = @(Invoke-PluginAction -Id 'update' -Fixture $versioned *>&1)
+    $text = $output | Out-String
+    Expect ([regex]::Matches($text, 'will not change what CPA loads').Count -eq 1) 'the versioned sibling warning was not rendered once'
+    Expect (Test-Prompted 'release tag') 'the tag was not asked for a versioned sibling'
+}
+Check 'a missing plugin folder warns and the target is still offered for the tag' {
     $missingDir = New-PluginFixture -NoLiveDll
-    Set-PluginAnswers @((Join-Path $missingDir.Root 'no-such-folder\credit-manager.dll'))
-    Expect ((Invoke-PluginAction -Id 'update' -Fixture $missingDir) -eq 1) 'a missing folder was accepted'
-    Expect (-not (Test-Prompted 'release tag')) 'the tag was asked for a missing folder'
+    Set-PluginAnswers @((Join-Path $missingDir.Root 'no-such-folder' 'credit-manager.dll'))
+    $output = @(Invoke-PluginAction -Id 'update' -Fixture $missingDir *>&1)
+    $text = $output | Out-String
+    Expect ($text.Contains('will be created')) 'the missing folder warning was not rendered'
+    Expect (Test-Prompted 'release tag') 'the tag was not asked for a missing folder'
 }
 
+function Invoke-WithHoldSeams {
+    param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
+    $saved = @{}
+    foreach ($name in $Seams.Keys) {
+        $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
+        Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
+    }
+    try { & $Body }
+    finally {
+        foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
+    }
+}
+# A refusal counts only when it carries the expected reason key, so an unrelated exception cannot pass.
+function Expect-HoldRefusal {
+    param([Parameter(Mandatory)] [scriptblock] $Action, [Parameter(Mandatory)] [string] $Key, [Parameter(Mandatory)] [string] $Label)
+    $reasonKey = ''
+    try { & $Action | Out-Null } catch { $reasonKey = [string]$_.Exception.Data['CoworkerReasonKey'] }
+    Expect ($reasonKey -ceq $Key) "$Label (reason key '$reasonKey', expected '$Key')"
+}
+function New-HoldIntentText {
+    $fields = @{
+        OperationId = ('a' * 32); Operation = 'update'; ServiceName = 'CPAUsageKeeperCoworker'; KeeperTag = 'v1.0.0'
+        KeeperSha256 = ('b' * 64); PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true
+        ActivePath = 'C:\CPA\plugins\credit-manager.dll'; OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64)
+        Phase = 'holding'; Written = '2026-01-01T00:00:00Z'
+    }
+    return ConvertTo-CoworkerPluginHoldText -Fields $fields
+}
+Check 'hold intent: written and read back when the app folder is a link under an unprotected ACL' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('coworker-hold-link-' + [guid]::NewGuid().ToString('N'))
+    $script:tempRoots.Add($root)
+    $real = Join-Path $root 'real-app'
+    New-Item -ItemType Directory -Path $real -Force | Out-Null
+    $link = Join-Path $root 'linked-app'
+    New-Item -ItemType SymbolicLink -Path $link -Target $real | Out-Null
+    $savedAppRoot = $script:CoworkerAppRoot
+    $script:CoworkerAppRoot = $link
+    try {
+        $seams = @{
+            'Test-CoworkerOnWindows'                = { $true }
+            'Assert-CoworkerProtectedDirectoryAtPath' = { param([string] $Path) throw "app folder ACL checked: $Path" }
+            'New-CoworkerProtectedDirectory'         = { param([string] $Path, [string] $ReparseCheckStopAt = '') throw "directory created or checked: $Path" }
+            'Assert-CoworkerNoReparsePointOnPath'   = { param([string] $Path, [string] $StopAt = '') throw "ancestors walked: $Path" }
+        }
+        Invoke-WithHoldSeams -Seams $seams -Body {
+            $text = New-HoldIntentText
+            [void](Write-CoworkerPluginHoldIntent -Fields @{
+                    OperationId = ('a' * 32); Operation = 'update'; ServiceName = 'CPAUsageKeeperCoworker'; KeeperTag = 'v1.0.0'
+                    KeeperSha256 = ('b' * 64); PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true
+                    ActivePath = 'C:\CPA\plugins\credit-manager.dll'; OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64)
+                    Phase = 'holding'; Written = '2026-01-01T00:00:00Z' })
+            Expect ((Read-CoworkerPluginHoldIntentText) -ceq $text) 'hold intent read back differs from the written text'
+        }
+    }
+    finally { $script:CoworkerAppRoot = $savedAppRoot }
+}
+Check 'hold intent: a link or a directory at the hold path is refused on read and on write' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('coworker-hold-refuse-' + [guid]::NewGuid().ToString('N'))
+    $script:tempRoots.Add($root)
+    $app = Join-Path $root 'app'
+    New-Item -ItemType Directory -Path $app -Force | Out-Null
+    $savedAppRoot = $script:CoworkerAppRoot
+    $script:CoworkerAppRoot = $app
+    try {
+        $intentPath = Get-CoworkerPluginHoldIntentPath
+        $target = Join-Path $root 'elsewhere.json'
+        Set-Content -LiteralPath $target -Value '{}' -NoNewline
+        New-Item -ItemType SymbolicLink -Path $intentPath -Target $target | Out-Null
+        Expect-HoldRefusal -Action { Read-CoworkerPluginHoldIntentText } -Key 'plugin.holdIntentInvalid' -Label 'a linked hold intent was read'
+        Expect-HoldRefusal -Action { Write-CoworkerPluginHoldIntent -Fields @{ OperationId = ('a' * 32); Operation = 'update'; ServiceName = 'S'; KeeperTag = 't'; KeeperSha256 = ('b' * 64); PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true; ActivePath = 'C:\x'; OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64); Phase = 'holding'; Written = 'now' } } -Key 'plugin.holdIntentInvalid' -Label 'a linked hold intent was overwritten'
+        Remove-Item -LiteralPath $intentPath -Force
+        New-Item -ItemType Directory -Path $intentPath | Out-Null
+        Expect-HoldRefusal -Action { Read-CoworkerPluginHoldIntentText } -Key 'plugin.holdIntentInvalid' -Label 'a directory at the hold path was read'
+    }
+    finally { $script:CoworkerAppRoot = $savedAppRoot }
+}
 Check 'an interrupted attempt that matches neither the candidate nor the original is kept untouched' {
     $f = New-PluginFixture -LiveSeed 'live-original'
     $recordPath = Join-Path $f.Target 'credit-manager.swap-record.txt'

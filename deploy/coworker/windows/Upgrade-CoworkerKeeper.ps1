@@ -386,7 +386,7 @@ if (Test-Path -LiteralPath $versionsRoot -PathType Leaf) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     throw "versions path $versionsRoot is a file — cannot create a protected recovery-point directory."
 }
-New-CoworkerProtectedDirectory -Path $versionsRoot | Out-Null
+New-CoworkerProtectedDirectory -Path $versionsRoot -ReparseCheckStopAt $script:CoworkerAppRoot | Out-Null
 if ($svcWmi) {
     $originalStartMode = $svcWmi.StartMode
     $originalDelayedAuto = [bool]$svcWmi.DelayedAutoStart
@@ -496,7 +496,7 @@ Write-Step 'Capturing recovery point'
 $dbBackedUp = $false
 # Repair protection before every capture: versions may predate the protected
 # DACL or have been altered; recovery points hold DB copies.
-New-CoworkerProtectedDirectory -Path $versionsRoot | Out-Null
+New-CoworkerProtectedDirectory -Path $versionsRoot -ReparseCheckStopAt $script:CoworkerAppRoot | Out-Null
 # Capture into a hidden staging directory and publish by rename only after the
 # WHOLE set is captured. A visible partial directory would silently become the
 # newest recovery point — and rollback would accept a snapshot missing its WAL.

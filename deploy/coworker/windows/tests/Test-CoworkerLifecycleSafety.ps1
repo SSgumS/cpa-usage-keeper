@@ -195,6 +195,18 @@ Check 'CPA stop gate fails closed when the process table is unreadable' {
 }
 
 # --- Swap ------------------------------------------------------------------
+Check 'swap into a missing plugin folder creates the folder and installs the candidate' {
+    $fx = New-DllFixture
+    try {
+        Write-TestDll -Path $fx.Candidate -Tag 'NEW'
+        $newDir = Join-Path $fx.Root 'fresh/plugins'
+        $target = Join-Path $newDir 'credit-manager.dll'
+        $result = Invoke-CmDllSwap -TargetPath $target -CandidatePath $fx.Candidate -BackupPath '' -RecordPath (Join-Path $newDir 'credit-manager.swap-record.txt')
+        Expect ($result.Changed -eq $true) 'install into a missing folder not reported as changed'
+        Expect ((Get-TestDllTag $target) -ceq 'NEW') 'missing folder did not receive the candidate bytes'
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
 Check 'swap backs up the original, trusts it in the ledger, replaces the DLL and records success' {
     $fx = New-DllFixture
     try {
@@ -425,20 +437,86 @@ Check 'target validation: an empty path is refused with a clear message, not a b
     Expect ($message -like '*empty*') "empty path message: $message"
     Expect ($message -notlike '*Cannot bind*') 'the raw parameter-binding error leaked'
 }
-Check 'target validation: wrong name, missing folder, versioned sibling and missing file are refused; a real DLL passes' {
+function Invoke-CmTargetValidation {
+    param([string] $Path, [switch] $AllowMissing, [switch] $WillCreate)
+    $check = Assert-CmTargetPath -Path $Path -AllowMissing:$AllowMissing -WillCreate:$WillCreate
+    [pscustomobject]@{
+        Path     = [string]$check.Path
+        Warnings = @($check.Findings | ForEach-Object { $_.Message })
+    }
+}
+Check 'target validation: a missing folder is returned as a finding for the swap to create, and only when it will be created' {
     $fx = New-DllFixture
     try {
-        Write-TestDll -Path $fx.Target -Tag 'RUNNING'
-        Expect ((Assert-CmTargetPath -Path $fx.Target) -ceq [IO.Path]::GetFullPath($fx.Target)) 'a real DLL was refused'
-        $dir = Split-Path -Parent $fx.Target
-        Expect-Throw { Assert-CmTargetPath -Path (Join-Path $dir 'other.dll') } 'a wrong file name was accepted'
-        Expect-Throw { Assert-CmTargetPath -Path (Join-Path $fx.Root 'no-such-folder/credit-manager.dll') } 'a missing folder was accepted'
-        Write-TestDll -Path (Join-Path $dir 'credit-manager-v1.0.0.dll') -Tag 'VERSIONED'
-        Expect-Throw { Assert-CmTargetPath -Path $fx.Target } 'a versioned sibling CPA prefers was accepted'
+        $missingTarget = Join-Path $fx.Root 'no-such-folder/credit-manager.dll'
+        $created = Assert-CmTargetPath -Path $missingTarget -AllowMissing -WillCreate
+        Expect (@($created.Findings.Key) -contains 'loc.warn.pluginFolderMissing') 'the missing folder was not returned as a finding'
+        Expect ($created.Path.EndsWith('credit-manager.dll')) 'the target path was not returned with the findings'
+        $notCreated = Assert-CmTargetPath -Path $missingTarget -AllowMissing
+        Expect (@($notCreated.Findings).Count -eq 0) 'a folder that the run will not create drew a finding'
     }
     finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Check 'target validation follows CPA across both folders: a root versioned file or a shadowing platform file is refused' {
+Check 'target validation: a wrong name, a missing file and a real DLL are decided as before' {
+    $fx = New-DllFixture
+    try {
+        Write-TestDll -Path $fx.Target -Tag 'RUNNING'
+        Expect ((Assert-CmTargetPath -Path $fx.Target).Path -ceq [IO.Path]::GetFullPath($fx.Target)) 'a real DLL was refused'
+        $dir = Split-Path -Parent $fx.Target
+        Expect-Throw { Assert-CmTargetPath -Path (Join-Path $dir 'other.dll') } 'a wrong file name was accepted'
+        Remove-Item -LiteralPath $fx.Target -Force
+        Expect-Throw { Assert-CmTargetPath -Path $fx.Target } 'a missing file was accepted without AllowMissing'
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'target validation: a missing folder without AllowMissing warns nothing and is refused' {
+    $fx = New-DllFixture
+    try {
+        $missingTarget = Join-Path $fx.Root 'no-such-folder/credit-manager.dll'
+        $warnings = [System.Collections.Generic.List[string]]::new()
+        $refused = $false
+        try {
+            & { Assert-CmTargetPath -Path $missingTarget } 3>&1 |
+                ForEach-Object { if ($_ -is [System.Management.Automation.WarningRecord]) { $warnings.Add($_.Message) } }
+        }
+        catch { $refused = $true }
+        Expect $refused 'a missing folder passed without AllowMissing'
+        Expect ($warnings.Count -eq 0) "a refused target warned first: $($warnings -join '|')"
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'target validation: a missing folder draws no creation warning on restore or on a swap without -CreateTarget' {
+    $fx = New-DllFixture
+    try {
+        $missingTarget = Join-Path $fx.Root 'no-such-folder/credit-manager.dll'
+        $result = Invoke-CmTargetValidation -Path $missingTarget -AllowMissing
+        Expect ($result.Warnings.Count -eq 0) "a folder that the swap will not create was announced as created: $($result.Warnings -join '|')"
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'target validation: a missing folder only warns and is created by the swap' {
+    $fx = New-DllFixture
+    try {
+        $missingTarget = Join-Path $fx.Root 'no-such-folder/credit-manager.dll'
+        $result = Invoke-CmTargetValidation -Path $missingTarget -AllowMissing -WillCreate
+        Expect ($result.Path -ceq [IO.Path]::GetFullPath($missingTarget)) 'a missing folder was refused'
+        Expect ($result.Warnings.Count -eq 1 -and $result.Warnings[0] -like '*will be created*') "folder warning: $($result.Warnings -join '|')"
+        Expect-Throw { Assert-CmTargetPath -Path $missingTarget } 'a missing folder and file passed without AllowMissing'
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'target validation: a versioned sibling CPA prefers only warns' {
+    $fx = New-DllFixture
+    try {
+        Write-TestDll -Path $fx.Target -Tag 'RUNNING'
+        Write-TestDll -Path (Join-Path (Split-Path -Parent $fx.Target) 'credit-manager-v1.0.0.dll') -Tag 'VERSIONED'
+        $result = Invoke-CmTargetValidation -Path $fx.Target
+        Expect ($result.Path -ceq [IO.Path]::GetFullPath($fx.Target)) 'a versioned sibling refused the target'
+        Expect ($result.Warnings.Count -eq 1 -and $result.Warnings[0] -like '*will not change what CPA loads*') "versioned warning: $($result.Warnings -join '|')"
+    }
+    finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'target validation follows CPA across both folders: a root versioned file or a shadowing platform file only warns' {
     $root = New-TempRoot
     try {
         $platform = Join-Path $root 'plugins/windows/amd64'
@@ -446,12 +524,16 @@ Check 'target validation follows CPA across both folders: a root versioned file 
         $platformDll = Join-Path $platform 'credit-manager.dll'
         $rootDll = Join-Path $root 'plugins/credit-manager.dll'
         Write-TestDll -Path $platformDll -Tag 'PLATFORM'
-        Expect ((Assert-CmTargetPath -Path $platformDll) -ceq [IO.Path]::GetFullPath($platformDll)) 'a clean platform target was refused'
+        Expect ((Assert-CmTargetPath -Path $platformDll).Path -ceq [IO.Path]::GetFullPath($platformDll)) 'a clean platform target was refused'
         Write-TestDll -Path (Join-Path $root 'plugins/credit-manager-v2.0.0.dll') -Tag 'ROOTVERSIONED'
-        Expect-Throw { Assert-CmTargetPath -Path $platformDll } 'a versioned root file that beats the platform DLL was accepted'
+        $versionedResult = Invoke-CmTargetValidation -Path $platformDll
+        Expect ($versionedResult.Path -ceq [IO.Path]::GetFullPath($platformDll)) 'a versioned root file refused the platform DLL'
+        Expect ($versionedResult.Warnings.Count -eq 1) "versioned root warnings: $($versionedResult.Warnings.Count)"
         Remove-Item -LiteralPath (Join-Path $root 'plugins/credit-manager-v2.0.0.dll') -Force
         Write-TestDll -Path $rootDll -Tag 'ROOT'
-        Expect-Throw { Assert-CmTargetPath -Path $rootDll } 'a root DLL shadowed by the platform DLL was accepted'
+        $shadowResult = Invoke-CmTargetValidation -Path $rootDll
+        Expect ($shadowResult.Path -ceq [IO.Path]::GetFullPath($rootDll)) 'a shadowed root DLL refused the target'
+        Expect ($shadowResult.Warnings.Count -eq 1 -and $shadowResult.Warnings[0] -like '*will not change what CPA loads*') "shadow warning: $($shadowResult.Warnings -join '|')"
     }
     finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -459,7 +541,7 @@ Check 'target validation: a missing file passes only with AllowMissing' {
     $fx = New-DllFixture
     try {
         Expect-Throw { Assert-CmTargetPath -Path $fx.Target } 'a missing file was accepted without AllowMissing'
-        Expect ((Assert-CmTargetPath -Path $fx.Target -AllowMissing) -ceq [IO.Path]::GetFullPath($fx.Target)) 'AllowMissing refused a creatable target'
+        Expect ((Assert-CmTargetPath -Path $fx.Target -AllowMissing).Path -ceq [IO.Path]::GetFullPath($fx.Target)) 'AllowMissing refused a creatable target'
     }
     finally { Remove-Item -LiteralPath $fx.Root -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1602,24 +1684,25 @@ Check 'payload guard: a file link at a payload destination is refused, including
     Set-Content -LiteralPath $outside -Value 'x' -NoNewline
     $linkedWinsw = Join-Path $app 'winsw.exe'
     New-Item -ItemType SymbolicLink -Path $linkedWinsw -Target $outside | Out-Null
-    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -AppRoot $app -Targets @($linkedWinsw) } 'linked payload accepted'
+    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -Targets @($linkedWinsw) } 'linked payload accepted'
     $dangling = Join-Path $app 'cpa-usage-keeper.exe'
     New-Item -ItemType SymbolicLink -Path $dangling -Target (Join-Path $root 'missing.exe') | Out-Null
-    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -AppRoot $app -Targets @($dangling) } 'dangling payload link accepted'
+    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -Targets @($dangling) } 'dangling payload link accepted'
 }
 Check 'payload guard: regular payload files and absent destinations pass' {
     $app = New-TempRoot
     $existing = Join-Path $app 'winsw.xml'
     Set-Content -LiteralPath $existing -Value '<service/>' -NoNewline
-    Assert-CoworkerPayloadTargetsSafe -AppRoot $app -Targets @($existing, (Join-Path $app 'absent.exe'))
+    Assert-CoworkerPayloadTargetsSafe -Targets @($existing, (Join-Path $app 'absent.exe'))
 }
-Check 'payload guard: an app root reached through a link is refused' {
+Check 'payload guard: a payload under a folder link is accepted, its file is checked as is' {
     $root = New-TempRoot
     $real = Join-Path $root 'real-app'
     New-Item -ItemType Directory -Force -Path $real | Out-Null
+    Set-Content -LiteralPath (Join-Path $real 'winsw.xml') -Value '<service/>' -NoNewline
     $link = Join-Path $root 'linked-app'
     New-Item -ItemType SymbolicLink -Path $link -Target $real | Out-Null
-    Expect-Throw { Assert-CoworkerPayloadTargetsSafe -AppRoot $link -Targets @() } 'linked app root accepted'
+    Assert-CoworkerPayloadTargetsSafe -Targets @((Join-Path $link 'winsw.xml'))
 }
 Check 'recovery ops: the file hash probe reads the live executable' {
     $exe = Join-Path (New-TempRoot) 'cpa-usage-keeper.exe'
@@ -1641,16 +1724,24 @@ foreach ($dir in @($realConfig, $incumbentApp, $incumbentWork)) { New-Item -Item
 Check 'deployment paths: a clean layout passes before any mutation' {
     Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $realConfig -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork
 }
-Check 'deployment paths: a config root reached through a link is refused' {
+Check 'deployment paths: a config root reached through a link to a free folder is accepted' {
     $link = Join-Path $pathsRoot 'config-link'
     New-Item -ItemType SymbolicLink -Path $link -Target $realConfig | Out-Null
-    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot (Join-Path $link 'deep') -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'redirected config root accepted'
+    Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot (Join-Path $link 'deep') -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork
 }
-Check 'deployment paths: a logs redirect inside the config root is refused' {
+Check 'deployment paths: a config root reached through a link into an incumbent root is refused' {
+    $link = Join-Path $pathsRoot 'config-into-incumbent'
+    New-Item -ItemType SymbolicLink -Path $link -Target $incumbentWork | Out-Null
+    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $link -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'config root resolving into the incumbent accepted'
+}
+Check 'deployment paths: a logs redirect into an incumbent root is refused, one to a free folder is accepted' {
     $configWithLink = Join-Path $pathsRoot 'config-logs'
     New-Item -ItemType Directory -Force -Path $configWithLink | Out-Null
     New-Item -ItemType SymbolicLink -Path (Join-Path $configWithLink 'logs') -Target (Join-Path $pathsRoot 'elsewhere') | Out-Null
-    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $configWithLink -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'logs redirect accepted'
+    Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $configWithLink -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork
+    $incumbentLogs = Join-Path $configWithLink 'backups'
+    New-Item -ItemType SymbolicLink -Path $incumbentLogs -Target $incumbentApp | Out-Null
+    Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot $realApp -ConfigRoot $configWithLink -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'backups redirect into the incumbent accepted'
 }
 Check 'deployment paths: overlap with incumbent roots and between app and config is refused' {
     Expect-Throw { Assert-CoworkerDeploymentPathsSafe -AppRoot (Join-Path $incumbentApp 'sub') -ConfigRoot $realConfig -IncumbentAppRoot $incumbentApp -IncumbentWorkDir $incumbentWork } 'app root inside incumbent accepted'

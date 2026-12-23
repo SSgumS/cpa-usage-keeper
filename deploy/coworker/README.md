@@ -125,8 +125,8 @@ recovery set and current installs remain upgradeable.
   `REMOVE`, `PURGE`, `UPDATE`, `RESTORE`, `RESOLVE`,
   `STOPPED`, `STARTED`; `c` cancels). A machine-wide operation lock is held
   while it writes. Its review fingerprint covers SCM state, folder ACLs,
-  connected Private subnets and retained data; drift under the lock stops the
-  operation with nothing changed.
+  the approved scope and retained data; network changes are not fingerprinted.
+  Drift under the lock stops the operation with nothing changed.
 - **Plugin hold and interruption.** Plugin maintenance (`UPDATE`, `RESTORE`,
   `RESOLVE`, `RECOVER HOLD`) only stops CPA when the
   operator does it by hand. For `UPDATE` (which also creates a missing DLL) and `RESTORE`, a verified
@@ -187,14 +187,14 @@ recovery set and current installs remain upgradeable.
     Incumbent folder `C:\Program Files\CLIProxyAPI\cpa-usage-keeper`;
     app folder `cpa-usage-keeper-coworker` beside the incumbent folder, or
     `C:\Program Files\CLIProxyAPI\cpa-usage-keeper-coworker` when that sibling
-    fails any app folder rule (profile, ACL, owner, name, link); Main DB `<incumbent WORK_DIR>\app.db`; `ConfigRoot` is
+    already holds other files, cannot be inspected, or draws an owner/ACL or link warning; Main DB `<incumbent WORK_DIR>\app.db`; `ConfigRoot` is
     `<user profile>\.cpa-usage-keeper-coworker`, with the profile read from the
     environment (empty profile means no default).
   - **Asking.** The guided install resolves all four right after the state check,
     before the first approval and before any write. A valid candidate is taken
     without a question at this step. An invalid one is shown with its reason and asked up to 3
     times; giving up prints every path checked and the fix, then cancels
-    (exit 0, nothing written). An empty incumbent `WORK_DIR` is refused early.
+    (exit 0, nothing written). Only a location that cannot be used is asked again: a missing incumbent folder or `.env`, a missing Main DB, a file at a folder path, an overlap (including with the Main database folder), a path that is not a full local path, a folder that already holds an installer file or `app.db` the coworker did not create, or a drive that is not available. Anything else is accepted with a `WARNING:` line under its row. An empty or unusable incumbent `WORK_DIR` draws a warning and the Main DB is asked with no default.
   - **Confirming.** All four are then listed numbered with their source (default,
     saved record or entered), so no folder is used unseen. The operator types
     `yes` to accept, a number to change that folder, or `c` to cancel; 3 other
@@ -205,34 +205,31 @@ recovery set and current installs remain upgradeable.
     incumbent folder re-derives, from itself, the app folder and the Main DB that
     are still marked default; a saved or entered app folder, and the data folder, must still
     fit the new incumbent folder and its `WORK_DIR` or the incumbent is asked
-    again, and a saved or entered Main DB is kept only if it still passes every
-    Main DB rule for the new incumbent (inside its `WORK_DIR`, outside the
-    coworker folders, not in a protected folder), otherwise the new default replaces it. A new
+    again, and a saved or entered Main DB is kept only if it lies inside the new `WORK_DIR` and passes the hard Main DB checks, otherwise the new default replaces it. A new
     default that does not fit is shown with its reason and asked for. The list is printed again
     after each change, and the install state is recomputed from the accepted
     app and data folders before the preview.
-    The accepted values are re-validated at review and again under the lock; any
-    change in between refuses with exit 1 before a write.
-  - **Rules.** Paths must be fully qualified; UNC, `\\?\` or `\\.\` device
-    prefixes and 8.3 short-name segments are refused, as is any reparse point on
-    the path and any overlap with the coworker's own roots. The app folder
-    is named `cpa-usage-keeper-coworker`, is not a file or link, and must be outside
-    every ProfileList profile folder and `%PUBLIC%` (a user could replace the
-    service program in `Downloads`). On Windows the owner and ACL of the folder (or
-    of the parent it inherits from) and of every higher ancestor must give
-    non-administrators no write, delete or re-permission rights and no inheritable
-    write to the new folder, and every owner must be SYSTEM, Administrators or
-    TrustedInstaller. The folder is also disjoint from the incumbent folder, its
-    `WORK_DIR`, the Main DB folder and the protected state root. Every script start
-    re-validates the record, so a later ACL drift fails closed everywhere; install
-    re-proves the folder right after creating it.
-    The `ConfigRoot` leaf
-    is fixed to `.cpa-usage-keeper-coworker` and its parent must be a Windows
-    ProfileList entry: purge deletes `ConfigRoot` recursively and install grants
-    Modify on it, so a free-form folder (for example `Documents`) would be
-    destructive. The Main DB must sit inside the incumbent `WORK_DIR`, and its
-    folder (which receives the service Read grant) must not be a volume root,
-    a profile folder, the Windows folder, Program Files or ProgramData.
+    The accepted values are re-validated at review and again under the lock; any change in between refuses with exit 1 before a write. Of the folder ACLs only the Main DB folder's listing and ACL are part of that fingerprint; network changes are not. Warnings are printed under each listed folder, and typing `yes` accepts them. The guided controller passes `-SuppressLocationWarnings` to the installer, so the installer does not print them a second time; a direct run of `Install-CoworkerKeeper.ps1` omits the switch and prints each WARNING before it continues.
+  - **Hard stops.** These are the only cases that re-prompt or stop: a path that is
+    not fully qualified and local (UNC, `\\?\` or `\\.\` device prefixes and 8.3
+    segments are refused); a file at a folder path; an overlap between the coworker
+    roots, the incumbent folder, `WORK_DIR`, the Main DB folder and the protected state
+    root, checked on the resolved target of a link or junction; a Main DB that is
+    missing or is the coworker database itself; a non-standard app folder that already holds the install's payload files, `versions` or `pre-rollback-data`; a non-standard data folder that already holds an
+    `app.db` (or its `-wal`/`-shm`) the record does not name; a drive that does not
+    exist. Uninstall's purge also refuses a data folder not named
+    `.cpa-usage-keeper-coworker`, and deletes nothing.
+  - **Warnings.** Everything else is accepted and printed as a `WARNING:` line under
+    the folder it concerns, with its consequence. App folder: name not
+    `cpa-usage-keeper-coworker`; an owner or ACL chain that lets non-administrators
+    write, delete or re-permission it; a reparse point on the path. A folder other
+    users can write means any other local account there could replace the service
+    program or `.env` (which holds the CPA management key) and so gain the service's
+    access. The warning names that account; the current user is trusted.
+    Data folder: name not `.cpa-usage-keeper-coworker` (purge deletes it recursively);
+    not directly in a profile (the service gets inheritable Modify there); a drive root.
+    Main DB: outside `WORK_DIR`; in a shared or protected folder; not SQLite (sync
+    fails). `WORK_DIR` unknown or unusable. Free space short or unknown. A probe that cannot run (the owner and ACL, the ProfileList, a link, the Main database header or folder) is listed on its row as `Could not inspect ...`; nothing is refused for it.
   - **Record.** `Install-CoworkerKeeper.ps1` (its `-IncumbentAppRoot`,
     `-AppRoot`, `-ConfigRoot` and `-MainSqlitePath` parameters carry the choices) writes
     `deployment-locations.json` in `C:\ProgramData\CPAUsageKeeperCoworker`, after
@@ -243,14 +240,12 @@ recovery set and current installs remain upgradeable.
     at dot-source, so every script and the controller (each iteration) use it;
     the launcher reads it separately to refuse source folders under the recorded
     `ConfigRoot` and incumbent folder. The protected state folder must be
-    Administrators and SYSTEM only before the record is read. A record that is
-    present but malformed, linked, wrong-owner or fails the rules above stops the
-    script (fail closed); delete it only when no Coworker Keeper is installed.
+    Administrators and SYSTEM only before the record is read. A record that is present but malformed, linked, wrong-owner or fails the hard stops above stops the script (fail closed); delete it only when no Coworker Keeper is installed. Warnings are never re-evaluated at script start.
   - **Precedence.** Record, then defaults. When a record exists, defaults are not
     consulted; in the guided install the record values are the first candidates.
-  - **Known limitation.** Scripts from releases older than this change, for
+  - **Known limitation.** Release scripts that predate the record, for
     example ones restored by a rollback, do not know the record. Upgrade and
-    rollback are disabled in this build, so there is no live exposure.
+    rollback are disabled in this build, so there is no live exposure. Older release scripts that still enforce the app folder name and ACL on the record throw at dot-source on a record with a non-standard `ConfigRoot` leaf or a weak-ACL `AppRoot`; a direct-CLI rollback to such a script against a record written by this build stops there.
   - **No record.** `ConfigRoot` defaults to the current user's profile. An install
     made from another Windows account than the current one is not found, and
     uninstall refuses on its receipt check (fail closed).
@@ -276,9 +271,10 @@ recovery set and current installs remain upgradeable.
   interfaces and exit codes. They do not show the guided review and do not ask
   for a network scope. Without a recorded approved scope, the direct install
   path uses the release default `CoworkerAllowedRemoteAddress = 'Any'`, which
-  opens TCP 8319 to the whole Private-profile LAN. The direct CLI also keeps the
+  opens TCP 8319 from any address on a Domain or Private network, so the
+  default also covers a domain network. The direct CLI also keeps the
   `-ApproveIncumbentDirectoryRead` switch and the `-PurgeData -ConfirmPurge`
-  guard. Operator installs go through the guided controller.
+  guard, which also refuses a config root not named `.cpa-usage-keeper-coworker`. Operator installs go through the guided controller. Run scripts from the release, not from the install folder, where other users may be able to write.
 - **Tested release pairs.** Upgrade and rollback are offered by the controller
   only for a source/target pair listed in `$script:ManagerTestedReleasePairs` in
   `Manage-CoworkerKeeper.ps1`. That list is empty in this build, so the
@@ -352,15 +348,15 @@ Maintainer runbook:
 | --- | --- |
 | `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, published as a separate release asset beside the Windows ZIP and never inside it. Language prompt, source prompt (GitHub release or local files; Enter chooses GitHub), `-ReleaseTag` direct download, numbered release picker, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), a verified GitHub pair saved under `ProgramData\CoworkerKeeperDeployment\releases\<tag>` (kept, reused on later runs after `checksums.txt` is refetched, replaced when invalid), local mode defaulting to that folder with a version list, source folders refused from the deployment-locations record, checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
 | `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then a menu loop until Exit (exit code = most severe operation code, 2 > 3 > 1 > 0): guided install (resolves the incumbent folder, Main DB and coworker data folder before any approval), install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade and rollback are gated by the empty tested-pair list. Its status states are clean install, retained data, running, stopped, interrupted, mixed and unknown. |
-| `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall rule name collision and an other-rules warning, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. |
-| `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then none; reset 86400) and verifies them through `sc.exe qfailure`, ensures the own firewall rule (create or repair, Private only, never skipped because another rule covers the port; foreign rules only warn), starts. |
-| `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity and quoted `PathName`, failure-action shape, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also validate that model's item with the same rules as the standalone probe), DB readability, own firewall rule present and correct (foreign rules only warn), ACL ledger present and consistent with the live ACE, firewall coverage. |
+| `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall rule name collision and an other-rules warning, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. Location findings (profile, owner and ACL, name, links, foreign files, Main database placement) are warnings from the shared risk helpers, never refusals; the destination preflight refuses only an overlap on the resolved physical path (including the Main database folder), a port clash, and a non-standard folder that already holds an installer file or `app.db`. |
+| `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then none; reset 86400) and verifies them through `sc.exe qfailure` (an unconfirmed result is a WARN and the service stays installed), ensures the own firewall rule (create or repair, Domain and Private only, never skipped because another rule covers the port; foreign rules only warn), starts. |
+| `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity and quoted `PathName`, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also validate that model's item with the same rules as the standalone probe), DB readability, own firewall rule present and correct (foreign rules only warn), ACL ledger present and consistent with the live ACE. Failure-action shape and firewall coverage only warn. |
 | `windows/Upgrade-CoworkerKeeper.ps1` | Verified staged upgrade with a WAL-consistent recovery point, durable operation journal written before the service is disabled, protected `versions` directory, automatic rollback, retention of only the newest manifest-valid recovery point after commit. The guided controller does not offer it until a tested pair is recorded. |
 | `windows/Rollback-CoworkerKeeper.ps1` | Restores the binary together with its matching script generation and deployment parser (plus optional database set), verified by `/readyz`. Before any replacement, every rollback archives the live coworker database set into a protected `pre-rollback-data` directory below the app root; after success only the newest three archives are kept. `-RecoverInterrupted` consumes an upgrade/rollback journal: journals that stopped before the first replacement restore only the prior start mode and running state, and later journals restore from the complete recovery point. A standalone rollback that fails restores the archived pre-rollback state and restarts the service only after that restore is verified. An inherited or interrupted rollback that fails never restarts the unverified generation: the service startup type is set to Disabled where possible and the service is stopped, the journal is kept, and unresolved errors need operator review. The guided controller does not offer it until a tested pair is recorded; its journal-directed recovery is offered through the guided menu. |
 | `windows/Uninstall-CoworkerKeeper.ps1` | Service/rule/file removal; refuses while any journal exists and never deletes it; reverts an ACL ledger entry only when the live ACE still matches the recorded delta and reports anything else untouched; data preserved unless `-PurgeData -ConfirmPurge`. |
-| `windows/Update-CreditManagerDll.ps1` | Optional plugin updater for the CPA-loaded `credit-manager.dll`. Nothing about the target is saved between runs: every run resolves the DLL again. The CLI uses `-CreditTargetPath <dll>` when given, otherwise it derives the path from CPA's services, processes and `config.yaml` (CPA looks in `<plugins.dir>\windows\amd64` first, then `<plugins.dir>`) and refuses an ambiguous or missing result. A target is refused when a versioned `credit-manager-v*.dll` sits beside it, because CPA prefers that file. Operator order: stop CPA, then swap with `-CreditManagerVersion <release tag>`, or restore with `-RestoreBackup`. Swap and restore refuse while `cli-proxy-api.exe` or any CPA service is not stopped (a restore whose live bytes already equal the backup changes nothing and skips the stop gate), and take no backup on a byte-identical no-op. Backups are timestamped `credit-manager-*.dll` in `.backup` beside the target; each is hashed and its line written to `credit-manager.backup-ledger.txt` before the live DLL is replaced. Restore accepts only a backup with a trusted ledger hash, a valid PE header, and a matching hash; backups without a ledger line are refused. Downloads require an explicit `-CreditManagerVersion` release tag (stable or prerelease, e.g. `v1.10.2`) whose single `checksums.txt` row comes from the trusted Credit Manager release repository; `checksums.txt` is decoded from bytes because GitHub serves release assets as `application/octet-stream`. `-RestoreBackup` needs no version. A first-time install needs `-CreateTarget`. Keeper pins no plugin version. The script does not read the operation journal. |
+| `windows/Update-CreditManagerDll.ps1` | Optional plugin updater for the CPA-loaded `credit-manager.dll`. Nothing about the target is saved between runs: every run resolves the DLL again. The CLI uses `-CreditTargetPath <dll>` when given, otherwise it derives the path from CPA's services, processes and `config.yaml` (CPA looks in `<plugins.dir>\windows\amd64` first, then `<plugins.dir>`) and refuses an ambiguous or missing result. A target with a versioned `credit-manager-v*.dll` beside it, or one that a platform-folder `credit-manager.dll` shadows, draws a warning, because CPA keeps loading its own file and the swap changes nothing it loads. A missing target folder is created by the swap when -CreateTarget is given. A wrong file name and a missing file are still refused. Operator order: stop CPA, then swap with `-CreditManagerVersion <release tag>`, or restore with `-RestoreBackup`. Swap and restore refuse while `cli-proxy-api.exe` or any CPA service is not stopped (a restore whose live bytes already equal the backup changes nothing and skips the stop gate), and take no backup on a byte-identical no-op. Backups are timestamped `credit-manager-*.dll` in `.backup` beside the target; each is hashed and its line written to `credit-manager.backup-ledger.txt` before the live DLL is replaced. Restore accepts only a backup with a trusted ledger hash, a valid PE header, and a matching hash; backups without a ledger line are refused. Downloads require an explicit `-CreditManagerVersion` release tag (stable or prerelease, e.g. `v1.10.2`) whose single `checksums.txt` row comes from the trusted Credit Manager release repository; `checksums.txt` is decoded from bytes because GitHub serves release assets as `application/octet-stream`. `-RestoreBackup` needs no version. A first-time install needs `-CreateTarget`. Keeper pins no plugin version. The script does not read the operation journal. |
 | `windows/Test-CreditManagerPricingGate.ps1` | Standalone pricing/effective probe for one model using the shared validator in `CoworkerKeeper.Common.ps1`: requested pair, revision, coherent status/allowed/price, explicit integer micro-USD rates (missing is never free). A valid `disabled`, `denied` or `unpriced` item (not allowed, no price) passes with a warning that usage records as unknown cost, so the default `low` model never blocks install; explicit free passes; the seeded `bootstrap-all-models` rule and policy-allowed zero (`allowed_zero`, or an all-zero `default_priced` card) pass with a warning. |
-| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and pricing validator, ACL helpers and ledger, journal read/assert with operation awareness, atomic replace and file-in-use checks, SCM probe with failure-action parser, parser resolution and invocation, env publish, firewall exposure evaluator and warning summary, own-rule identity and ensure/undo helpers. Dot-sourced, never run. |
+| `windows/CoworkerKeeper.Common.ps1` | Shared pins (keeper, WinSW), Credit Manager release-tag resolver and pricing validator, ACL helpers and ledger, journal read/assert with operation awareness, atomic replace and file-in-use checks, SCM probe with failure-action parser, parser resolution and invocation, env publish, firewall exposure evaluator and warning summary, own-rule identity and ensure/undo helpers. Location risks (`Get-Coworker*Risks`, one ProfileList read), physical-path overlap, and link-aware service and listener identity (`Test-CoworkerServicePathNameMatches`, `Test-CoworkerListenerIsKeeper`). Dot-sourced, never run. |
 
 **Requirements**: PowerShell 7+ (`pwsh`) — the scripts refuse to run on 5.1
 because they are UTF-8 without BOM and contain non-ASCII characters that 5.1
@@ -425,7 +421,7 @@ coworker override could be silently defeated.
 
 | Path | Service account rights |
 | --- | --- |
-| `<app root>\` (default Program Files; any other folder must pass the ACL check) | The folder keeps the ACL it inherits (default Program Files: admins write, Users read). Install refuses an app folder whose inherited or existing ACL lets non-administrators write, delete or re-permission it or its parent chain. PLUS one additive inheritable `ReadAndExecute` grant for the service SID — the virtual account is not in `Users`, so it would otherwise have nothing |
+| `<app root>\` (default Program Files; any other folder draws a warning when its owner or ACL chain lets non-administrators write) | The folder keeps the ACL it inherits (default Program Files: admins write, Users read). Install accepts a folder whose inherited or existing ACL lets non-administrators write, delete or re-permission it or its parent chain, with a warning: such a user can replace the service program or `.env` (which holds the CPA management key), and so gains the service's access. PLUS one additive inheritable `ReadAndExecute` grant for the service SID — the virtual account is not in `Users`, so it would otherwise have nothing |
 | `<app root>\.env` | Protected DACL created with the file: SYSTEM+Administrators full, service SID **Read** |
 | `<config root>` (= `WORK_DIR`) | Additive inheritable **Modify** for the service SID, plus explicit **Modify** on its `logs` and `backups` subfolders — SQLite creates `app.db` and `-wal`/`-shm` here |
 | Incumbent DB directory | One additive **Read** ACE for the service SID with `ObjectInherit` and `NoPropagateInherit` (direct files only, not subfolders) — granted only with `-ApproveIncumbentDirectoryRead` after the installer lists the directory's direct file names; sidecars recreated by the incumbent inherit read |
@@ -536,12 +532,12 @@ settle after recovery.
 - **WinSW and SCM restart cap.** WinSW XML sets `autoRefresh=false` and
   carries no `onfailure` elements. SCM failure actions are set once through
   `sc.exe`: restart 10s, restart 30s, then none, reset 86400; registration and
-  the deployment gate verify the shape through `sc.exe qfailure`. SCM must be
+  the deployment check verify the shape through `sc.exe qfailure`; a mismatch is a WARN, not a failure. SCM must be
   the single failure-action source, because a repeated last action would
   restart forever and WinSW auto-refresh would rewrite service settings from
   the XML.
 - **Own firewall rule only.** The installer manages exactly one rule,
-  `CPAUsageKeeperCoworker-TCP8319` (inbound Allow, TCP, Private profile only,
+  `CPAUsageKeeperCoworker-TCP8319` (inbound Allow, TCP, Domain and Private profiles only,
   the approved scope as remote addresses). Install and upgrade ensure it: a
   missing rule is created, a drifted one (disabled, wrong profile or scope,
   stale filters) is repaired in place and restored on failure, a correct one is
@@ -550,14 +546,14 @@ settle after recovery.
   removes only a rule that passes that identity check.
 - **Other firewall rules only warn.** A shared exposure probe lists enabled
   inbound Allow rules not owned by the installer that match TCP 8319 and either
-  include a non-Private profile or a remote scope outside
+  include a profile other than Domain or Private (Public) or a remote scope outside
   `CoworkerAllowedRemoteAddress` (judged against the merged allowed ranges; an
   unparseable scope counts as exposure). Rules bound to another program or service, an app
   package (Store/UWP) or owner cannot admit this service's traffic and are
   ignored. The remaining hits produce one summary warning (count plus up to
   three names) at install, register and gate time. They never block the
   install, upgrade, adoption or gate, and are never modified. The deployment
-  gate checks only that the own rule is present, Private-only and in scope.
+  gate checks only that the own rule is present, enabled, Domain and Private only and in scope. On a Public-only network the gate prints a WARN instead of failing, because Windows blocks inbound there.
 - **Upgrade and rollback journals.** Upgrade and Rollback write a durable
   operation journal (`install-journal.txt` in `<app root>`, with the
   operation, prior start mode, recovery directory, and phase markers) before
@@ -588,12 +584,13 @@ settle after recovery.
   fail the rollback. The binary and script copies from the same rollback are
   `.rollback-archive-*` items in the app root; the binary copy and parser copy
   are removed once readiness verifies the restored binary.
+- **State folder repair.** `C:\ProgramData\CPAUsageKeeperCoworker` is re-protected in place when it is still a plain folder with an inherited DACL: not a link or reparse point, no files directly in it, and owned by SYSTEM, Administrators or the current user. The installer sets the protected DACL (SYSTEM and Administrators only) and prints one line. Any other shape is left unchanged, and the read-back check then refuses it for manual review.
 - **Versions ACL and retention.** `<app root>\versions` is created with a
   protected DACL (SYSTEM and Administrators FullControl, no inheritance) and
   reused before every capture only when it already has exactly that DACL. An existing directory with any other DACL, or a link or reparse point, is refused for manual review and never rewritten; the operation stops before any binary or database replacement. After a committed upgrade only the newest
   manifest-valid recovery point is kept, and stale `.capturing-*` remnants
   are removed.
-- **Plugin target resolution.** Plugin maintenance resolves the DLL on every run and stores no target for later runs (the open hold record and the swap and attempt records name the path only until the operation closes). Order: ask the running CPA (`GET /v8/management/plugins`, then `/v0/management/plugins`, with the management key asked once up front and reused for the pricing check); a relative or escaped path counts only when it exists on disk, and a matching `artifact_sha256` marks it verified. Next, derive it from CPA's service, process and `config.yaml`. Last, ask the operator for this run only. The target is refused when a `credit-manager-v*.dll` sits in either CPA folder (`windows\amd64` or the plugins root; CPA prefers it), when a root-level file would be shadowed by the `windows\amd64` one, when the file name is not `credit-manager.dll`, or when its folder is missing. A 401 or 403 from CPA stops the run before any downtime. On Windows CPA loads a shadow copy of the DLL, so an unlocked source file does not prove CPA stopped; only the process and service check does.
+- **Plugin target resolution.** Plugin maintenance resolves the DLL on every run and stores no target for later runs (the open hold record and the swap and attempt records name the path only until the operation closes). Order: ask the running CPA (`GET /v8/management/plugins`, then `/v0/management/plugins`, with the management key asked once up front and reused for the pricing check); a relative or escaped path counts only when it exists on disk, and a matching `artifact_sha256` marks it verified. Next, derive it from CPA's service, process and `config.yaml`. Last, ask the operator for this run only. A `credit-manager-v*.dll` sitting in either CPA folder (`windows\amd64` or the plugins root; CPA prefers it), and a root-level file that the `windows\amd64` one shadows, draw a warning, because CPA keeps loading its own file. A missing folder is created by the swap when `-CreateTarget` is given and is warned about then. Only a file name other than `credit-manager.dll` is refused, along with a missing file unless the swap creates it. A 401 or 403 from CPA stops the run before any downtime. On Windows CPA loads a shadow copy of the DLL, so an unlocked source file does not prove CPA stopped; only the process and service check does.
 - **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps three records; the controller adds a fourth, `plugin-hold-intent.json`, for the open Coworker hold (see Plugin hold and interruption above).
   Earlier betas also kept `credit-manager-active-path.txt` in `<app root>`, a saved
   operator-typed DLL path; it is never read now and is deleted after the next
@@ -631,8 +628,8 @@ DL-010, DL-020).
 On Windows, `windows/Test-CoworkerKeeperDeployment.ps1` covers what a
 non-mutating gate can prove: SCM identity, listener ownership, exact version,
 coworker `/healthz` and `/readyz` and incumbent `/healthz` on the port read from its `APP_PORT`, with bounded retries, the pricing contract, incumbent DB
-readability through the inherited ACL, and firewall coverage computed by the
-same probe the installer uses. Sync-lane freshness and browser isolation are
+readability through the inherited ACL. Failure actions and firewall coverage
+are reported as warnings only. Sync-lane freshness and browser isolation are
 manual checklist items in the Persian deployment guide — the gate reports sync
 state as informational output only, never claiming a pass it cannot verify.
 
@@ -697,12 +694,12 @@ Run on the target host after install, once:
 10. With internet access disabled but the local CPA and incumbent Keeper available, run the launcher from a trusted folder with the approved ZIP and its `checksums.txt` beside it, or with `-PackagePath` and `-ChecksumPath` pointing at a saved pair. No download and no separate WinSW or parser path should be needed, and the run must make no network call.
 11. After the incumbent keeper restarts and recreates `-wal`/`-shm`, read coworker data again: the inherited directory Read ACE must keep sync working, and the deployment gate must prove the ledger entry matches the live ACE.
 12. Force two consecutive service failures: the SCM must restart once after 10s, once after 30s, then stop (no third restart); `sc.exe qfailure` must show the terminal `none` action and `autoRefresh=false` must be present in `winsw.xml`.
-13. Create a foreign inbound Allow rule for TCP 8319 with a wider scope or a non-Private profile: install must warn (summary line, no block), create or keep the own rule, and leave the foreign rule unchanged; uninstall must remove only the own rule. Rename an unrelated rule to the own rule name with action Block: install must refuse and leave it unchanged.
+13. Create a foreign inbound Allow rule for TCP 8319 with a wider scope or a profile other than Domain and Private (Public): install must warn (summary line, no block), create or keep the own rule, and leave the foreign rule unchanged; uninstall must remove only the own rule. Rename an unrelated rule to the own rule name with action Block: install must refuse and leave it unchanged.
 14. Interrupt an upgrade after the journal is written and before commit, then run `Rollback-CoworkerKeeper.ps1 -RecoverInterrupted` (guided equivalent: the interrupted-operation menu item, confirmed by RECOVER): it must restore the binary, scripts, parser, optional DB set, and prior start mode from the complete recovery point, and complete the journal only after `/readyz` passes.
 15. Uninstall after an admin edits the inherited incumbent-directory ACE: the ledger entry must not be removed when the live ACE no longer matches; the difference must be reported and the ledger kept.
 16. Login with a never-online-validated key while credit-manager is unreachable: it must be rejected; a key validated online before the outage must still log in; revocation after recovery must remove its verifier and sessions at the first healthy refresh.
 17. Cancel at each guided prompt (`c`, or a wrong typed word such as `Yes` for `yes`): the controller must report no deployment change, and the status afterwards must match the status before.
-18. Enter `Any`, `*`, an empty answer, a public address, or a `169.254.x`, `127.x` or `100.64.x` entry at the scope prompt: each must be refused, while a comma-separated list of private ranges such as `192.168.2.0/24,192.168.22.0/24` and the keyword `private` must be accepted (the rule then shows one remote-address entry per range), and the other-rules warning must appear before any change.
+18. Enter `Any`, `*`, an empty answer, a public address, or a `169.254.x`, `127.x` or `100.64.x` entry at the scope prompt: each must be refused, while a comma-separated list of private ranges such as `192.168.2.0/24,192.168.22.0/24` and the keyword `private` must be accepted (the rule then shows the Domain and Private profiles and one remote-address entry per range), and the other-rules warning must appear before any change.
 19. Run the launcher with a ZIP whose checksum row is missing or duplicated, and with a `checksums.txt` beside the ZIP that is not typed `YES`: both must stop before extraction.
 20. Interrupt a plugin `UPDATE` after Coworker is held, or cancel at its start step: `plugin-hold-intent.json` must remain in the app root, the service must stay stopped with start type `Disabled`, and a guided install, removal, upgrade or rollback must be refused. Then run plugin `RECOVER HOLD`: typed `HOLD` completes the stop and disable when the record is still `holding`; with CPA started by hand and a passing pricing check, typed `RESUME` must start Coworker only at that point, and the record must be removed only after the verified run. Interrupt a first creation of a missing DLL: recovery must need no declaration step, and the typed path may appear only in the open hold record and the swap or attempt records, never as a saved target for later runs. With CPA running, `UPDATE` must show the DLL path as reported by CPA and not ask for a path; with CPA stopped and no CPA service, it must ask for the path for that run only, re-ask on an empty answer, and ask again on the next run.
 21. Online, current beta: on a clean host with network access, run the launcher, choose `1`, and pick the current release (`v2.2.3-coworker-beta01` or the newer tag in the picker). Confirm the two downloads come from `https://github.com/SSgumS/cpa-usage-keeper/releases/download/<tag>/`, that the saved pair appears under `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and that the staging folder is gone after exit.
@@ -722,3 +719,5 @@ Run on the target host after install, once:
 35. Run the path checks with 8.3 short-name temp fixtures (for example a `C:\Users\RUNNER~1\...` temp path): short-name segments are refused in entered locations, and canonical comparisons still match the long form.
 36. Non-elevated read of the record: from a standard-user session, try to read `C:\ProgramData\CPAUsageKeeperCoworker\deployment-locations.json`. Record the outcome (the folder must be Administrators and SYSTEM only, so the read is expected to be denied), and confirm no script silently falls back to defaults when the record cannot be read.
 37. On a clean host where every default is valid, the guided install lists the four folders numbered with their source and asks `yes`, a number, or `c` before the preview. Change the app folder by number: the list is printed again with the new path marked entered, and after the install `deployment-locations.json` holds that path.
+38. Install with the app folder under `C:\Users\<user>\Downloads\CPA\cpa-usage-keeper-coworker`: the install proceeds after `WARNING:` lines under the app folder row, verify passes, and no `Refused:` line names that folder.
+39. Purge with a data folder not named `.cpa-usage-keeper-coworker` (set in the record on a disposable host): purge is refused with "is not named .cpa-usage-keeper-coworker" and no files are deleted.

@@ -394,6 +394,10 @@ function Invoke-CmDllSwap {
         $originalHash = 'none'
         $recordBackup = '(none)'
     }
+    $activeDir = Split-Path -Path $activePath -Parent
+    if (-not (Test-Path -LiteralPath $activeDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $activeDir -Force | Out-Null
+    }
     $recordDir = Split-Path -Path (Get-CmSanitizedActivePath -Path $RecordPath) -Parent
     # Intent goes to the attempt file only. The last successful swap record is
     # not touched until the post-swap hash has verified.
@@ -739,17 +743,30 @@ function Resolve-CreditTargetPath {
     throw "Ambiguous credit-manager.dll location — found $($unique.Count) candidates:`n$($unique -join "`n")`nPass -CreditTargetPath explicitly to pick one."
 }
 
-# Validates one resolved target the way CPA would load it: exact file name, existing folder, no
-# versioned sibling that CPA prefers over the unversioned file, and a real PE when the file exists.
+# A warning about a target, as data: Key and Arguments feed the controller's catalog text, Message is the
+# English line the CLI prints.
+function New-CmFinding {
+    param([Parameter(Mandatory)] [string] $Key, [object[]] $Arguments = @(), [Parameter(Mandatory)] [string] $Message)
+    return [pscustomobject]@{ Key = $Key; Arguments = [object[]]$Arguments; Message = $Message }
+}
+
+# Validates one resolved target the way CPA would load it: exact file name, no versioned sibling that CPA
+# prefers over the unversioned file, and a real PE when the file exists. Returns the full path and the findings.
+# A missing folder is reported only when WillCreate is set: the swap creates it when -CreateTarget is given.
 function Assert-CmTargetPath {
     param(
         [AllowEmptyString()] [Parameter(Mandatory)] [string] $Path,
-        [switch] $AllowMissing
+        [switch] $AllowMissing,
+        [switch] $WillCreate
     )
     $full = Get-CmSanitizedActivePath -Path $Path
     if ((Split-Path -Leaf $full) -cne 'credit-manager.dll') { throw "The target file name must be credit-manager.dll, not '$(Split-Path -Leaf $full)'." }
     $dir = [IO.Path]::GetDirectoryName($full)
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "Folder $dir does not exist — refusing to invent a plugin tree CPA will not load." }
+    $findings = [System.Collections.Generic.List[object]]::new()
+    if ($WillCreate -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        $findings.Add((New-CmFinding -Key 'loc.warn.pluginFolderMissing' -Arguments @($dir) `
+                    -Message "Folder $dir does not exist; it will be created. CPA loads the DLL only from its plugins.dir."))
+    }
     # CPA scans <plugins.dir>\windows\amd64 and then <plugins.dir>, one winner across both: a versioned
     # file in either folder beats the unversioned one, and the platform folder beats the root.
     $platformSuffixLength = '/windows/amd64'.Length
@@ -767,15 +784,18 @@ function Assert-CmTargetPath {
         if (-not (Test-Path -LiteralPath $scanDir -PathType Container)) { continue }
         $versioned = @(Get-ChildItem -LiteralPath $scanDir -Filter 'credit-manager-v*.dll' -File -ErrorAction SilentlyContinue)
         if ($versioned.Count -gt 0) {
-            throw "CPA prefers the versioned file $($versioned[0].Name) in $scanDir over credit-manager.dll — swapping credit-manager.dll would change nothing CPA loads."
+            $findings.Add((New-CmFinding -Key 'loc.warn.pluginVersionedFile' -Arguments @($versioned[0].Name, $scanDir) `
+                        -Message "CPA will keep loading the versioned file $($versioned[0].Name) in $scanDir over credit-manager.dll — this swap will not change what CPA loads."))
         }
     }
     if (-not $inPlatformDir -and (Test-Path -LiteralPath (Join-Path $platformDir 'credit-manager.dll') -PathType Leaf)) {
-        throw "CPA loads $(Join-Path $platformDir 'credit-manager.dll') before $full — swapping the root file would change nothing CPA loads."
+        $platformDll = Join-Path $platformDir 'credit-manager.dll'
+        $findings.Add((New-CmFinding -Key 'loc.warn.pluginShadowed' -Arguments @($platformDll, $full) `
+                    -Message "CPA will keep loading $platformDll before $full — this swap will not change what CPA loads."))
     }
     if (Test-Path -LiteralPath $full -PathType Leaf) { Assert-CmPortableExecutable -Path $full }
     elseif (-not $AllowMissing) { throw "Target $full does not exist." }
-    return $full
+    return [pscustomobject]@{ Path = $full; Findings = $findings.ToArray() }
 }
 
 
@@ -801,16 +821,12 @@ if (-not $CreditTargetPath) { $CreditTargetPath = Resolve-CreditTargetPath -Pars
 # Sanitize BEFORE any path-derived record or file work: a path with control
 # characters could otherwise break the swap record's line grammar or point at
 # something other than the intended active DLL.
-$CreditTargetPath = Assert-CmTargetPath -Path $CreditTargetPath -AllowMissing
+$targetCheck = Assert-CmTargetPath -Path $CreditTargetPath -AllowMissing -WillCreate:($CreateTarget -and -not $RestoreBackup)
+foreach ($finding in @($targetCheck.Findings)) { Write-Warning $finding.Message }
+$CreditTargetPath = $targetCheck.Path
 if (-not (Test-Path -LiteralPath $CreditTargetPath -PathType Leaf) -and -not $RestoreBackup) {
     if ($CreateTarget) {
-        # LiteralPath alone already returns the parent; -Parent is not valid
-        # in the LiteralPath parameter set (throws on pwsh 7).
-        $newDir = Split-Path -LiteralPath $CreditTargetPath
-        if (-not (Test-Path -LiteralPath $newDir -PathType Container)) {
-            throw "Directory $newDir does not exist either. Create the plugin directory (or pass the correct active path) — refusing to invent a tree CPA will not load."
-        }
-        Write-Host "  $CreditTargetPath does not exist — creating it (first-time plugin install)" -ForegroundColor DarkYellow
+        Write-Host "  $CreditTargetPath does not exist — the swap creates it (first-time plugin install)" -ForegroundColor DarkYellow
     }
     else {
         throw "Target $CreditTargetPath does not exist. Refusing to write into a tree CPA may not even load — pass the correct active path, or add -CreateTarget for a first-time plugin install."

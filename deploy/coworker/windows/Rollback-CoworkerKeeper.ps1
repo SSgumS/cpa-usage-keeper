@@ -142,8 +142,8 @@ function Get-CoworkerJournalPlan {
 # journal edited to point elsewhere cannot make recovery copy arbitrary files in.
 function Assert-CoworkerRecoveryDirContained {
     param([Parameter(Mandatory)] [string] $RecoveryDir)
-    $versionsPrefix = $script:CoworkerAppRoot.TrimEnd('\') + '\versions\'
-    if (-not $RecoveryDir.StartsWith($versionsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $versionsDir = [IO.Path]::Combine($script:CoworkerAppRoot, 'versions')
+    if (-not (Test-CoworkerLocationWithin -Child $RecoveryDir -Parent $versionsDir)) {
         throw "Recovery point '$RecoveryDir' is outside the protected versions folder — refusing to restore from it. No files were changed."
     }
 }
@@ -996,7 +996,7 @@ Add-CoworkerJournalEntry -Entry 'phase=rollback-writer-stopped'
 # ---------------------------------------------------------------------------
 $dbPath = Join-Path $script:CoworkerConfigRoot 'app.db'
 $archiveStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$archiveSuffix = '.rollback-archive-' + $archiveStamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$archiveSuffix = $script:CoworkerRollbackArchiveMarker + $archiveStamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 # Database archive is protected and bounded, never plaintext beside the live file.
 # Binary and script archives stay in the app root under the suffix as before.
 $preRollbackDataRoot = Join-Path $script:CoworkerAppRoot 'pre-rollback-data'
@@ -1018,8 +1018,8 @@ foreach ($live in @($targetExe) + @('', '-wal', '-shm' | ForEach-Object { "$dbPa
 }
 $archiveError = $null
 try {
-    New-CoworkerProtectedDirectory -Path $preRollbackDataRoot | Out-Null
-    New-CoworkerProtectedDirectory -Path $preRollbackDataDir | Out-Null
+    New-CoworkerProtectedDirectory -Path $preRollbackDataRoot -ReparseCheckStopAt $script:CoworkerAppRoot | Out-Null
+    New-CoworkerProtectedDirectory -Path $preRollbackDataDir -ReparseCheckStopAt $script:CoworkerAppRoot | Out-Null
     Add-CoworkerJournalEntry -Fields @{ pre_rollback_archive = $preRollbackDataDir }
     foreach ($pair in $archivedPairs) {
         Copy-Item -LiteralPath $pair.Live -Destination $pair.Archive -Force -ErrorAction Stop
