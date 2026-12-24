@@ -1943,6 +1943,17 @@ function Wait-CoworkerServiceAbsent {
     throw "Service $($script:CoworkerServiceName) was not definitively absent within ${TimeoutSeconds}s — it may be marked-for-deletion with open handles or still stopping."
 }
 
+function Get-CoworkerActiveInboundRule {
+    param([Parameter(Mandatory)] [ValidateSet('Allow', 'Block')] [string] $Action)
+    try { return @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action $Action -Enabled True -ErrorAction Stop) }
+    catch {
+        # An empty listing surfaces as CmdletizationQuery_NotFound, not an empty array. Only that
+        # ID means zero rules; any other failure must propagate so callers fail closed.
+        if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return @() }
+        throw
+    }
+}
+
 # Returns $true when the active firewall state already allows inbound TCP to
 # the coworker port from the declared remote scope — whether by a pre-existing
 # broad rule or by our own correct rule.
@@ -1962,7 +1973,7 @@ function Test-CoworkerPortCovered {
         # Private would let an unknown network read as a trusted one.
         if ($activeProfiles.Count -eq 0) { return $false }
 
-        $allowRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop)
+        $allowRules = @(Get-CoworkerActiveInboundRule -Action 'Allow')
         foreach ($rule in $allowRules) {
             if (-not (Test-FirewallRuleCoversPort -Rule $rule -Port $Port -RemoteScope $RemoteScope -ActiveProfiles $activeProfiles)) { continue }
             # A matching allow is void when an enabled inbound Block rule overlaps
@@ -1972,7 +1983,7 @@ function Test-CoworkerPortCovered {
             # than the whole scope. Unparseable block scope counts as overlap:
             # uncertainty about a block must never read as coverage.
             $blocked = $false
-            $blockRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Block -Enabled True -ErrorAction Stop)
+            $blockRules = @(Get-CoworkerActiveInboundRule -Action 'Block')
             foreach ($blockRule in $blockRules) {
                 if (Test-FirewallRuleOverlapsScope -Rule $blockRule -Port $Port -RemoteScope $RemoteScope -ActiveProfiles $activeProfiles) {
                     $blocked = $true
@@ -3268,7 +3279,7 @@ function Get-CoworkerForeignExposure {
         [int] $Port = $script:CoworkerPort,
         [string] $AllowedRemoteAddress = $script:CoworkerAllowedRemoteAddress
     )
-    $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop)
+    $rules = @(Get-CoworkerActiveInboundRule -Action 'Allow')
     $descriptors = @()
     foreach ($rule in $rules) {
         $addrFilter = $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
@@ -3458,11 +3469,11 @@ function ConvertFrom-ScFailureActionsBinary {
     return [pscustomobject]@{ Ok = $true; Failure = $null; ResetSeconds = [int]$resetSeconds; Actions = $actionArray; HasTerminalNone = $true }
 }
 
-# sc.exe qfailure is the primary proof. Some Windows builds omit a trailing
-# NONE action from that listing, so when qfailure shows everything except the
-# terminal none, the SCM's stored FailureActions value decides: it is accepted
-# only when its non-terminal actions and reset period equal what qfailure
-# printed. A stored list without a terminal none still fails.
+# sc.exe qfailure is the primary proof, but it never prints a terminal NONE
+# action. When it shows everything except that none, the SCM's stored
+# FailureActions value decides: it is accepted only when its non-terminal
+# actions and reset period equal what qfailure printed. A stored list without
+# a terminal none still fails.
 function Get-CoworkerServiceFailureActions {
     param([string] $ServiceName = $script:CoworkerServiceName)
     $saved = $PSNativeCommandUseErrorActionPreference

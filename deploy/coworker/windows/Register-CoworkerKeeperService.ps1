@@ -93,10 +93,11 @@ if ($Commit) {
     # Two restarts (10s, 30s) then an explicit terminal none; failure counter
     # resets after a day. The terminal none is load-bearing: the SCM repeats
     # the last failure action forever, so restart/restart would loop endlessly.
+    # sc.exe drops an action that has no delay, so the terminal none carries /0.
     $savedFailurePref = $PSNativeCommandUseErrorActionPreference
     $PSNativeCommandUseErrorActionPreference = $false
     try {
-        sc.exe failure $script:CoworkerServiceName reset= 86400 actions= restart/10000/restart/30000/none | Out-Null
+        sc.exe failure $script:CoworkerServiceName reset= 86400 actions= restart/10000/restart/30000/none/0 | Out-Null
         $failureExit = $LASTEXITCODE
     }
     finally {

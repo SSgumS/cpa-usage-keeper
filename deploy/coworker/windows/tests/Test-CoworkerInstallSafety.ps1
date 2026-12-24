@@ -136,6 +136,7 @@ try {
     }
 
     # --- SCM failure actions ------------------------------------------------
+    # Synthetic parser input: sc.exe-shaped text written for these tests, not captured from a host.
     $qfailureGood = @'
 [SC] QueryServiceConfig2 SUCCESS
 
@@ -197,6 +198,16 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes $truncated[0..23]).Ok) 'truncated value accepted'
         Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes (New-FailureActionsBytes -Reset 86400 -Actions @(@(9, 0)))).Ok) 'unknown type accepted'
         Expect (-not (ConvertFrom-ScFailureActionsBinary -Bytes $null).Ok) 'null value accepted'
+    }
+    Check 'SCM failure actions: a listing without a NONE line is confirmed by three stored actions, never by two' {
+        function sc.exe { $global:LASTEXITCODE = 0; $qfailureNoNone }
+        function Get-ItemProperty { [pscustomobject]@{ FailureActions = $fakeStoredBytes } }
+        $fakeStoredBytes = New-FailureActionsBytes -Reset 86400 -Actions @(@(1, 10000), @(1, 30000), @(0, 0))
+        $confirmed = Get-CoworkerServiceFailureActions -ServiceName 'CPAUsageKeeperCoworker'
+        Expect (Test-CoworkerScFailureShape -Parsed $confirmed -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)).Ok 'three stored actions not confirmed'
+        $fakeStoredBytes = New-FailureActionsBytes -Reset 86400 -Actions @(@(1, 10000), @(1, 30000))
+        $unconfirmed = Get-CoworkerServiceFailureActions -ServiceName 'CPAUsageKeeperCoworker'
+        Expect (-not (Test-CoworkerScFailureShape -Parsed $unconfirmed -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)).Ok) 'two stored actions confirmed'
     }
 
     # --- ACL ledger ---------------------------------------------------------
@@ -615,7 +626,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
         $source = Get-Content -LiteralPath (Join-Path $windowsDir 'Register-CoworkerKeeperService.ps1') -Raw
         Expect ($source -match '<autoRefresh>false</autoRefresh>') 'autoRefresh=false missing'
         Expect ($source -notmatch '<onfailure') 'WinSW onfailure still present'
-        Expect ($source -match 'actions= restart/10000/restart/30000/none') 'terminal none missing from sc.exe failure'
+        Expect ($source -match 'actions= restart/10000/restart/30000/none/0\s') 'terminal none/0 missing from sc.exe failure'
         Expect ($source -match 'Test-CoworkerScFailureShape') 'failure actions not verified'
         Expect ($source -match '\$binPath = "`"\$winswExe`""') 'PathName not quoted'
         Expect ($source -match 'Assert-CoworkerRegisteredService -ExpectedPathName \$binPath') 'PathName/StartName not verified'
@@ -662,7 +673,10 @@ function Set-CoworkerServiceStartMode { param($ScStartMode) }
 function Get-CoworkerServiceFailureActions { [pscustomobject]@{} }
 function Test-CoworkerScFailureShape { param($Parsed, $ResetSeconds, $RestartDelaysMs) [pscustomobject]@{ Ok = ($env:STUB_SHAPE_OK -eq '1'); Failure = 'actions differ' } }
 function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) [pscustomobject]@{ StartMode = $env:STUB_START_MODE } }
-function sc.exe { $global:LASTEXITCODE = [int]$env:STUB_SC_EXIT }
+function sc.exe {
+    if ($args[0] -eq 'failure' -and $env:STUB_SC_RECORD) { Add-Content -LiteralPath $env:STUB_SC_RECORD -Value ($args -join ' ') }
+    $global:LASTEXITCODE = [int]$env:STUB_SC_EXIT
+}
 '@
         Set-Content -LiteralPath (Join-Path $commitDir 'CoworkerKeeper.Common.ps1') -Value $stub -Encoding utf8
         $runCommit = {
@@ -673,14 +687,36 @@ function sc.exe { $global:LASTEXITCODE = [int]$env:STUB_SC_EXIT }
             $output = & ([Environment]::ProcessPath) -NoProfile -NonInteractive -File (Join-Path $commitDir 'Register-CoworkerKeeperService.ps1') -Commit 2>&1 | Out-String
             [pscustomobject]@{ Exit = $LASTEXITCODE; Output = $output }
         }
+        $recordPath = Join-Path $commitDir 'sc-failure-calls.txt'
+        $env:STUB_SC_RECORD = $recordPath
         $failedSc = & $runCommit '5' '1' 'Auto'
         Expect ($failedSc.Exit -eq 0) "failed sc.exe stopped the commit: exit $($failedSc.Exit) $($failedSc.Output)"
         Expect ($failedSc.Output -match 'WARN[^\r\n]*SCM failure actions') 'failed sc.exe printed no WARN line'
         Expect ($failedSc.Output.Contains('committed')) 'commit did not complete after the warning'
         $unverified = & $runCommit '0' '0' 'Auto'
         Expect ($unverified.Exit -eq 0 -and $unverified.Output -match 'WARN[^\r\n]*SCM failure actions') "unverified actions: exit $($unverified.Exit) $($unverified.Output)"
+        Remove-Item -LiteralPath $recordPath -ErrorAction SilentlyContinue
         $clean = & $runCommit '0' '1' 'Auto'
         Expect ($clean.Exit -eq 0 -and $clean.Output -notmatch 'WARN') "clean commit warned: $($clean.Output)"
+        $failureCalls = @(Get-Content -LiteralPath $recordPath -ErrorAction SilentlyContinue)
+        Expect ($failureCalls.Count -eq 1) "sc.exe failure calls on commit: $($failureCalls.Count)"
+        Expect ($failureCalls[0] -match 'reset=\s*(\d+)') "no reset in sc.exe failure call: $($failureCalls[0])"
+        $resetSeconds = [uint32]$Matches[1]
+        Expect ($failureCalls[0] -match 'actions=\s*(\S+)') "no actions in sc.exe failure call: $($failureCalls[0])"
+        # sc.exe counts an action only when it reads a delay after the action word.
+        $recordedTokens = @($Matches[1] -split '/')
+        $recordedActions = @()
+        for ($index = 0; $index -lt $recordedTokens.Count; $index++) {
+            $type = switch ($recordedTokens[$index]) { 'run' { 3 } 'restart' { 1 } 'reboot' { 2 } default { 0 } }
+            if ($index + 1 -lt $recordedTokens.Count -and $recordedTokens[$index + 1] -match '^\d+$') {
+                $recordedActions += , @($type, [uint32]$recordedTokens[$index + 1])
+                $index++
+            }
+        }
+        $recordedBytes = New-FailureActionsBytes -Reset $resetSeconds -Actions $recordedActions
+        $storedAsWritten = ConvertFrom-ScFailureActionsBinary -Bytes $recordedBytes
+        $writtenShape = Test-CoworkerScFailureShape -Parsed $storedAsWritten -ResetSeconds 86400 -RestartDelaysMs @(10000, 30000)
+        Expect $writtenShape.Ok "sc.exe wrote actions that fail the shape: $($writtenShape.Failure)"
         $manual = & $runCommit '0' '1' 'Manual'
         Expect ($manual.Exit -ne 0 -and $manual.Output.Contains('Commit verification failed')) "wrong start mode did not stop: exit $($manual.Exit)"
     }

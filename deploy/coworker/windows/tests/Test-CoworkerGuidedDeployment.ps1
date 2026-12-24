@@ -557,7 +557,7 @@ function Reset-Mocks {
         SavedScopes = [System.Collections.Generic.List[string]]::new(); ExposureHits = @(); PortInUse = $false
         Adapters = @([pscustomobject]@{ IPAddress = '192.168.10.5'; PrefixLength = 24; Category = 'Private' })
         Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'Private' })
-        FirewallRules = @(); FirewallWrites = [System.Collections.Generic.List[string]]::new(); ProfileParent = ''; FreeBytes = [long]50GB
+        FirewallRules = @(); FirewallQueryFailure = ''; FirewallWrites = [System.Collections.Generic.List[string]]::new(); ProfileParent = ''; FreeBytes = [long]50GB
         PricingJson = ''; PricingCalls = [System.Collections.Generic.List[object]]::new()
         LockEnters = 0; LockDepth = 0; Answers = [System.Collections.Generic.Queue[object]]::new()
         Prompts = [System.Collections.Generic.List[string]]::new(); ReadyOk = $true; ReadyCalls = 0
@@ -692,12 +692,24 @@ function Get-NetConnectionProfile {
 function Get-NetFirewallRule {
     [CmdletBinding()]
     param([string] $Name, [string] $PolicyStore, [string] $Direction, [string] $Action, [string] $Enabled)
-    return @($script:mock.FirewallRules | Where-Object {
+    # A query that fails for a reason other than "no match" (Windows System Error 53) must never read as an empty listing.
+    if ($script:mock.FirewallQueryFailure -and $Action -eq $script:mock.FirewallQueryFailure) {
+        Write-Error -Message 'The network path was not found.' -ErrorId 'Windows System Error 53' -Category ResourceUnavailable
+        return
+    }
+    $rows = @($script:mock.FirewallRules | Where-Object {
             (-not $Name -or $_.Name -ceq $Name) -and
             (-not $Direction -or $_.Direction -eq $Direction) -and
             (-not $Action -or $_.Action -eq $Action) -and
             (-not $Enabled -or "$($_.Enabled)" -eq $Enabled)
         })
+    # The real cmdlet reports an empty query as a non-terminating CmdletizationQuery_NotFound error, not an empty array.
+    if ($rows.Count -eq 0) {
+        $notFoundId = if ($Name) { 'CmdletizationQuery_NotFound_InstanceID' } else { 'CmdletizationQuery_NotFound' }
+        Write-Error -Message 'No MSFT_NetFirewallRule objects found with property matching the query.' -ErrorId $notFoundId -Category ObjectNotFound
+        return
+    }
+    return $rows
 }
 function Get-NetFirewallPortFilter {
     [CmdletBinding()]
@@ -2348,7 +2360,7 @@ Check 'ensure: a missing own rule is created even while foreign wide rules alrea
     Expect ($transaction['FwAction'] -ceq 'created' -and $null -ne $ledger['CreatedRule']) 'creation not recorded'
     Expect ((@(Get-NetFirewallRule -Name 'Foreign-Wide'))[0].Profile -ceq 'Any') 'foreign rule changed'
     Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $ledger 6>$null
-    Expect (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319').Count -eq 0) 'undo left the created rule'
+    Expect (@(Get-NetFirewallRule -Name 'CPAUsageKeeperCoworker-TCP8319' -ErrorAction SilentlyContinue).Count -eq 0) 'undo left the created rule'
 }
 
 Check 'ensure: a drifted own rule is repaired in place and restored by undo; a correct one is kept; a namesake throws' {
@@ -2402,6 +2414,16 @@ Check 'coverage: a domain-only network is covered by the Domain and Private rule
     $script:mock.Profiles = @([pscustomobject]@{ InterfaceIndex = 1; NetworkCategory = 'DomainAuthenticated' })
     $script:mock.FirewallRules = @(New-FirewallRuleFixture)
     Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') 'domain-only network not covered'
+}
+
+Check 'coverage: a failed firewall query is never coverage, while a correct allow rule with no block rules is' {
+    Reset-Mocks
+    $script:mock.FirewallRules = @(New-FirewallRuleFixture)
+    Expect (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20') 'correct allow rule with no block rules not covered'
+    foreach ($failingAction in @('Allow', 'Block')) {
+        $script:mock.FirewallQueryFailure = $failingAction
+        Expect (-not (Test-CoworkerPortCovered -Port 8319 -RemoteScope '192.168.10.20')) "$failingAction query failure counted as coverage"
+    }
 }
 
 Check 'firewall wording: the guided texts name the Domain and Private profiles in both languages' {
