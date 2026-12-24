@@ -14,6 +14,7 @@ param()
 $ErrorActionPreference = 'Stop'
 $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1')
+. (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 
 $script:failed = 0
 $script:passed = 0

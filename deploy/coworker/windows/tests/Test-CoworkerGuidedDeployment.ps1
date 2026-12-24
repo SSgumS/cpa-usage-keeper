@@ -16,6 +16,7 @@ param()
 $ErrorActionPreference = 'Stop'
 $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
+. (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 # Kept before the backup mock below replaces the function, so the real command can still be exercised.
 $script:realKeeperBackupCommand = (Get-Command -Name Invoke-CoworkerKeeperBackupCommand -CommandType Function).ScriptBlock
 

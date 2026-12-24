@@ -325,6 +325,16 @@ recovery set and current installs remain upgradeable.
 
 Maintainer runbook:
 
+Release with `scripts/release-coworker.sh <tag>` from WSL, never by hand. It
+commits the pin, runs the tests on Linux and on the local Windows, and only then
+pushes `coworker` and the tag; the release run repeats the full CI before it
+publishes. The Windows run is elevated, because several checks execute only for
+an administrator, through a scheduled task registered once with `--setup`. Any
+program under that Windows account can start the task and gain administrator
+rights.
+The script handles the pin, the branch and the push order. The base version in
+the tag, the parser build check and the dev-zip rule below stay manual:
+
 1. Tag every coworker release `v<upstream-base-version>-coworker-betaNN`, where
    the base version matches the upstream release integrated into the coworker
    branch (for example `v2.2.3-coworker-beta01` on upstream `v2.2.3`).

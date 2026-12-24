@@ -21,6 +21,7 @@ $windowsDir = Split-Path -Parent $PSScriptRoot
 $launcherPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\scripts\Start-CoworkerDeployment.ps1'))
 . $launcherPath
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
+. (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 $script:CoworkerActiveLanguage = 'en'
 
 # The plugin hold record sits under the app root on the system drive. Point it at a temp folder so the

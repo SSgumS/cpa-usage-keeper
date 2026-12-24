@@ -17,6 +17,7 @@ $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'Update-CreditManagerDll.ps1') -FunctionsOnly
 . (Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1') -FunctionsOnly
 . (Join-Path $windowsDir 'Rollback-CoworkerKeeper.ps1') -FunctionsOnly
+. (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 
 $script:failed = 0
 $script:passed = 0

@@ -22,6 +22,7 @@ $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1')
 . (Join-Path $windowsDir 'Update-CreditManagerDll.ps1') -FunctionsOnly
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
+. (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 $script:CoworkerActiveLanguage = 'en'
 
 $script:failed = 0
