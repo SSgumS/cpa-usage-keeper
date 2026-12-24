@@ -366,7 +366,7 @@ input is refused) and Windows amd64.
 
 ## Main database backup
 
-The guided install copies the Main database itself; the operator supplies no backup path and stops nothing. The maintenance window is a separate `yes` approval.
+The guided install copies the Main database itself; the operator supplies no backup path and stops nothing. Confirming that now is a good time to install is a separate `yes` approval.
 
 - **When.** After typed `INSTALL`, under the operation lock and after the drift check, before the receipt, network scope and install script. A failed backup (space, folder ACL, open, copy, `integrity_check`) stops the install with exit 1 before any of those three.
 - **Where.** `C:\ProgramData\CPAUsageKeeperCoworker\main-database-backup\app-<UTC yyyyMMddTHHmmssZ>.db`. The review shows the exact path.
