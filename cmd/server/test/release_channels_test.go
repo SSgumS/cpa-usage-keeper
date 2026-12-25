@@ -14,6 +14,10 @@ import (
 type channelWorkflow struct {
 	On struct {
 		WorkflowCall struct {
+			Inputs map[string]struct {
+				Type     string `yaml:"type"`
+				Required bool   `yaml:"required"`
+			} `yaml:"inputs"`
 			Outputs map[string]struct {
 				Value string `yaml:"value"`
 			} `yaml:"outputs"`
@@ -23,6 +27,7 @@ type channelWorkflow struct {
 		Uses    string            `yaml:"uses"`
 		Needs   yaml.Node         `yaml:"needs"`
 		If      string            `yaml:"if"`
+		With    map[string]any    `yaml:"with"`
 		Outputs map[string]string `yaml:"outputs"`
 		Steps   []struct {
 			Name string            `yaml:"name"`
@@ -192,7 +197,7 @@ func TestReleaseChannelPolicy(t *testing.T) {
 }
 
 func TestReleasePublishersUseValidatedChannels(t *testing.T) {
-	for _, file := range []string{"release-docker.yml", "release-binaries.yml"} {
+	for _, file := range []string{"release-docker.yml"} {
 		workflow := readChannelWorkflow(t, file)
 		if workflow.Jobs["release-policy"].Uses != "./.github/workflows/release-policy.yml" {
 			t.Fatalf("%s must call the shared release policy", file)
@@ -233,7 +238,7 @@ func TestReleasePublishersUseValidatedChannels(t *testing.T) {
 
 func TestReleaseJobsInReleaseWorkflowUseValidatedChannels(t *testing.T) {
 	workflow := readChannelWorkflow(t, "release.yml")
-	for _, id := range []string{"publish-release", "update-homebrew-tap", "demo"} {
+	for _, id := range []string{"binaries", "publish-release", "update-homebrew-tap", "demo"} {
 		var dependencies []string
 		job := workflow.Jobs[id]
 		if job.Needs.Kind == yaml.ScalarNode {
@@ -244,6 +249,9 @@ func TestReleaseJobsInReleaseWorkflowUseValidatedChannels(t *testing.T) {
 		if !strings.Contains("|"+strings.Join(dependencies, "|")+"|", "|release-policy|") {
 			t.Errorf("release.yml/%s can bypass the release policy", id)
 		}
+	}
+	if got, want := workflow.Jobs["binaries"].With["prerelease"], "${{ needs.release-policy.outputs.prerelease }}"; got != want {
+		t.Errorf("binaries prerelease input = %v, want %q", got, want)
 	}
 	for _, name := range []string{"Update formula", "Commit and push tap update"} {
 		found := false
@@ -258,6 +266,19 @@ func TestReleaseJobsInReleaseWorkflowUseValidatedChannels(t *testing.T) {
 		if !found {
 			t.Errorf("update-homebrew-tap step %q is missing", name)
 		}
+	}
+}
+
+func TestReleaseBinariesReceivePrereleaseFromPolicy(t *testing.T) {
+	workflow := readChannelWorkflow(t, "release-binaries.yml")
+	for id, job := range workflow.Jobs {
+		if job.Uses == "./.github/workflows/release-policy.yml" {
+			t.Errorf("release-binaries.yml/%s calls the release policy; release.yml passes prerelease instead", id)
+		}
+	}
+	input, ok := workflow.On.WorkflowCall.Inputs["prerelease"]
+	if !ok || input.Type != "string" || !input.Required {
+		t.Fatalf("release-binaries.yml prerelease input = %+v, want a required string", input)
 	}
 }
 

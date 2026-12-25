@@ -9,6 +9,10 @@ on:
         description: 'Run all checks before publishing a release'
         type: boolean
         default: false
+      container:
+        description: 'Build the container image in a full run'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,11 +29,12 @@ jobs:
     outputs:
       backend: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.backend }}
       frontend: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.frontend }}
-      container: ${{ (github.event_name == 'workflow_dispatch' || inputs.full) && 'true' || steps.filter.outputs.container }}
+      container: ${{ (github.event_name == 'workflow_dispatch' || (inputs.full && inputs.container)) && 'true' || steps.filter.outputs.container }}
       other: ${{ steps.filter.outputs.other }}
       backend_runners: ${{ steps.backend_runners.outputs.runners }}
     steps:
       - name: Checkout repository
+        if: ${{ github.event_name == 'pull_request' && !inputs.full }}
         uses: actions/checkout@v6
         with:
           fetch-depth: 20
@@ -263,6 +268,7 @@ jobs:
       - name: Verify CI results
         env:
           FULL_CHECK: ${{ github.event_name == 'workflow_dispatch' || inputs.full }}
+          CONTAINER_REQUIRED: ${{ github.event_name == 'workflow_dispatch' || (inputs.full && inputs.container) }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
           COWORKER_SUITES_RESULT: ${{ needs.coworker-suites.result }}
@@ -273,7 +279,7 @@ jobs:
             exit 1
           fi
 
-          for result in "$BACKEND_RESULT" "$COWORKER_SUITES_RESULT" "$FRONTEND_RESULT" "$CONTAINER_RESULT"; do
+          for result in "$BACKEND_RESULT" "$COWORKER_SUITES_RESULT" "$FRONTEND_RESULT"; do
             if [[ "$result" == "success" ]]; then
               continue
             fi
@@ -282,3 +288,11 @@ jobs:
             fi
             exit 1
           done
+
+          if [[ "$CONTAINER_RESULT" == "success" ]]; then
+            exit 0
+          fi
+          if [[ "$CONTAINER_RESULT" == "skipped" && "$CONTAINER_REQUIRED" != "true" ]]; then
+            exit 0
+          fi
+          exit 1

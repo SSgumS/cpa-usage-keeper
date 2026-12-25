@@ -353,7 +353,7 @@ Maintainer runbook:
 Release with `scripts/release-coworker.sh <tag>` from WSL, never by hand. It
 commits the pin, runs the tests on Linux and on the local Windows, and only then
 pushes `coworker` and the tag; the release run repeats the full CI before it
-publishes. The Windows run is elevated, because several checks execute only for
+publishes; betas skip only the container image build. The Windows run is elevated, because several checks execute only for
 an administrator, through a scheduled task registered once with `--setup`. Any
 program under that Windows account can start the task and gain administrator
 rights.

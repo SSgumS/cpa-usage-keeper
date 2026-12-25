@@ -7,18 +7,17 @@ name: Release · Publish binaries
 # immutable), costing CI its cached test results.
 on:
   workflow_call:
+    inputs:
+      prerelease:
+        description: 'Whether the tag is a prerelease; macOS builds are skipped for prereleases'
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  release-policy:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/release-policy.yml
-
   binary-release-linux:
-    needs: release-policy
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -93,7 +92,6 @@ jobs:
   # cpa-usage-keeper-<tag>-* pattern that publish-release downloads, so the
   # bare exe can never leak into the release assets.
   coworker-deploy-parser:
-    needs: release-policy
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -120,8 +118,7 @@ jobs:
 
   binary-release-darwin:
     # Temporary: skip macOS for beta prerelease tags.
-    if: ${{ needs.release-policy.outputs.prerelease != 'true' }}
-    needs: release-policy
+    if: ${{ inputs.prerelease != 'true' }}
     runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
@@ -188,7 +185,7 @@ jobs:
   binary-release-windows:
     # The amd64 leg downloads the parser artifact; download-artifact does not
     # wait for a producer, so this edge is required.
-    needs: [release-policy, coworker-deploy-parser]
+    needs: coworker-deploy-parser
     runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
@@ -423,7 +420,6 @@ jobs:
   build-gate:
     if: ${{ always() }}
     needs:
-      - release-policy
       - coworker-deploy-parser
       - binary-release-linux
       - binary-release-darwin
@@ -433,15 +429,14 @@ jobs:
     steps:
       - name: Verify build results
         env:
-          POLICY_RESULT: ${{ needs.release-policy.result }}
-          PRERELEASE: ${{ needs.release-policy.outputs.prerelease }}
+          PRERELEASE: ${{ inputs.prerelease }}
           PARSER_RESULT: ${{ needs.coworker-deploy-parser.result }}
           LINUX_RESULT: ${{ needs.binary-release-linux.result }}
           DARWIN_RESULT: ${{ needs.binary-release-darwin.result }}
           WINDOWS_RESULT: ${{ needs.binary-release-windows.result }}
         run: |
           set -euo pipefail
-          for result in "$POLICY_RESULT" "$PARSER_RESULT" "$LINUX_RESULT" "$WINDOWS_RESULT"; do
+          for result in "$PARSER_RESULT" "$LINUX_RESULT" "$WINDOWS_RESULT"; do
             [[ "$result" == "success" ]] || { echo "::error::A required build did not succeed."; exit 1; }
           done
           if [[ "$DARWIN_RESULT" == "success" ]]; then exit 0; fi

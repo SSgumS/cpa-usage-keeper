@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # 两种发布共用同一次完整 CI，任一检查失败或被跳过都不能发布。
+  # 两种发布共用同一次完整 CI；除 beta 预发布跳过的容器镜像构建外，任一检查失败或被跳过都不能发布。
   ci:
     permissions:
       contents: read
@@ -17,6 +17,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       full: true
+      container: ${{ !contains(github.ref_name, '-beta') }}
 
   # Coworker beta prereleases ship binaries only; no image is built or pushed for them.
   docker:
@@ -27,12 +28,15 @@ jobs:
       packages: write
     uses: ./.github/workflows/release-docker.yml
 
-  # Builds only produce run artifacts (read-only token, no secrets), so they start with CI
-  # instead of after it. Every publishing job below waits for ci.
+  # Builds only produce run artifacts (read-only token, no secrets). They start once the tag
+  # is validated, in parallel with CI. Every publishing job below waits for ci.
   binaries:
+    needs: release-policy
     permissions:
       contents: read
     uses: ./.github/workflows/release-binaries.yml
+    with:
+      prerelease: ${{ needs.release-policy.outputs.prerelease }}
 
   release-policy:
     permissions:

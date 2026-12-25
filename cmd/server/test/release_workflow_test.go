@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -31,6 +32,7 @@ type releaseWorkflow struct {
 		Uses        string            `yaml:"uses"`
 		Needs       yaml.Node         `yaml:"needs"`
 		With        map[string]any    `yaml:"with"`
+		Outputs     map[string]string `yaml:"outputs"`
 		Secrets     yaml.Node         `yaml:"secrets"`
 		Permissions map[string]string `yaml:"permissions"`
 		Steps       []workflowStep    `yaml:"steps"`
@@ -322,8 +324,33 @@ func TestBetaReleasesSkipDockerImage(t *testing.T) {
 	if docker.If != "${{ !contains(github.ref_name, '-beta') }}" {
 		t.Errorf("docker job must be skipped for beta tags, got if=%q", docker.If)
 	}
+	if container, _ := workflow.Jobs["ci"].With["container"].(string); container != docker.If {
+		t.Errorf("ci container input = %q, want the docker job condition %q so betas skip both image builds", container, docker.If)
+	}
 	if binaries := workflow.Jobs["binaries"]; binaries.If != "" {
 		t.Errorf("binaries must still run for beta tags, got if=%q", binaries.If)
+	}
+}
+
+func TestCIContainerInputDefaultsToTrueAndGatesOutput(t *testing.T) {
+	workflow := readReleaseWorkflow(t, "ci.yml")
+	var call struct {
+		Inputs map[string]struct {
+			Type    string `yaml:"type"`
+			Default any    `yaml:"default"`
+		} `yaml:"inputs"`
+	}
+	callNode := workflow.On["workflow_call"]
+	if err := callNode.Decode(&call); err != nil {
+		t.Fatal(err)
+	}
+	container, ok := call.Inputs["container"]
+	if !ok || container.Type != "boolean" || container.Default != true {
+		t.Fatalf("workflow_call container input = %+v, want boolean defaulting to true", container)
+	}
+	const wantOutput = "${{ (github.event_name == 'workflow_dispatch' || (inputs.full && inputs.container)) && 'true' || steps.filter.outputs.container }}"
+	if got := workflow.Jobs["changes"].Outputs["container"]; got != wantOutput {
+		t.Errorf("changes.outputs.container = %q, want %q", got, wantOutput)
 	}
 }
 
@@ -438,15 +465,12 @@ func TestCIGateRejectsIncompleteReleaseChecks(t *testing.T) {
 	if len(gate.Steps) != 1 || gate.Steps[0].Run == "" {
 		t.Fatal("missing CI gate script")
 	}
-	runGate := func(t *testing.T, full bool, results [5]string, wantPass bool) {
+	runGate := func(t *testing.T, full, containerRequired bool, results [5]string, wantPass bool) {
 		t.Helper()
 		command := exec.Command(bash, "-e", "-c", strings.ReplaceAll(gate.Steps[0].Run, "\r\n", "\n"))
-		fullValue := "false"
-		if full {
-			fullValue = "true"
-		}
 		command.Env = append(os.Environ(),
-			"FULL_CHECK="+fullValue,
+			"FULL_CHECK="+strconv.FormatBool(full),
+			"CONTAINER_REQUIRED="+strconv.FormatBool(containerRequired),
 			"CHANGES_RESULT="+results[0],
 			"BACKEND_RESULT="+results[1],
 			"COWORKER_SUITES_RESULT="+results[2],
@@ -455,20 +479,37 @@ func TestCIGateRejectsIncompleteReleaseChecks(t *testing.T) {
 		)
 		output, err := command.CombinedOutput()
 		if (err == nil) != wantPass {
-			t.Fatalf("full=%t results=%v: want pass=%t, err=%v\n%s", full, results, wantPass, err, output)
+			t.Fatalf("full=%t containerRequired=%t results=%v: want pass=%t, err=%v\n%s", full, containerRequired, results, wantPass, err, output)
 		}
 	}
-	for _, full := range []bool{false, true} {
-		runGate(t, full, [5]string{"success", "success", "success", "success", "success"}, true)
-		for i, job := range []string{"changes", "backend", "coworker-suites", "frontend", "container"} {
-			for _, result := range []string{"failure", "cancelled", "skipped"} {
-				t.Run(job+"/"+result+"/full="+map[bool]string{false: "false", true: "true"}[full], func(t *testing.T) {
-					results := [5]string{"success", "success", "success", "success", "success"}
-					results[i] = result
-					runGate(t, full, results, !full && i > 0 && result == "skipped")
-				})
+	for _, tc := range []struct {
+		name                    string
+		full, containerRequired bool
+	}{
+		{name: "not full", full: false, containerRequired: false},
+		{name: "full with container required", full: true, containerRequired: true},
+		{name: "full without container", full: true, containerRequired: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allGreen := [5]string{"success", "success", "success", "success", "success"}
+			runGate(t, tc.full, tc.containerRequired, allGreen, true)
+			for i, job := range []string{"changes", "backend", "coworker-suites", "frontend", "container"} {
+				for _, result := range []string{"failure", "cancelled", "skipped"} {
+					t.Run(job+"/"+result, func(t *testing.T) {
+						results := allGreen
+						results[i] = result
+						wantPass := false
+						switch {
+						case result == "skipped" && job == "container":
+							wantPass = !tc.containerRequired
+						case result == "skipped" && i > 0:
+							wantPass = !tc.full
+						}
+						runGate(t, tc.full, tc.containerRequired, results, wantPass)
+					})
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -481,7 +522,7 @@ func TestBuildGateRejectsIncompleteBuilds(t *testing.T) {
 	if gate.If != "${{ always() }}" {
 		t.Errorf("build-gate must run even when a build was skipped or failed, got if=%q", gate.If)
 	}
-	wantNeeds := []string{"binary-release-darwin", "binary-release-linux", "binary-release-windows", "coworker-deploy-parser", "release-policy"}
+	wantNeeds := []string{"binary-release-darwin", "binary-release-linux", "binary-release-windows", "coworker-deploy-parser"}
 	gotNeeds := releaseJobNeeds(t, gate.Needs)
 	sort.Strings(gotNeeds)
 	if strings.Join(gotNeeds, ",") != strings.Join(wantNeeds, ",") {
@@ -489,27 +530,26 @@ func TestBuildGateRejectsIncompleteBuilds(t *testing.T) {
 	}
 	step := findWorkflowStep(t, gate.Steps, "Verify build results")
 
-	// Results order: policy, parser, linux, darwin, windows.
-	run := func(t *testing.T, prerelease string, results [5]string, wantPass bool) {
+	// Results order: parser, linux, darwin, windows.
+	run := func(t *testing.T, prerelease string, results [4]string, wantPass bool) {
 		t.Helper()
 		command := exec.Command(bash, "-e", "-c", strings.ReplaceAll(step.Run, "\r\n", "\n"))
 		command.Env = append(os.Environ(),
 			"PRERELEASE="+prerelease,
-			"POLICY_RESULT="+results[0],
-			"PARSER_RESULT="+results[1],
-			"LINUX_RESULT="+results[2],
-			"DARWIN_RESULT="+results[3],
-			"WINDOWS_RESULT="+results[4],
+			"PARSER_RESULT="+results[0],
+			"LINUX_RESULT="+results[1],
+			"DARWIN_RESULT="+results[2],
+			"WINDOWS_RESULT="+results[3],
 		)
 		output, err := command.CombinedOutput()
 		if (err == nil) != wantPass {
 			t.Fatalf("prerelease=%s results=%v: want pass=%t, err=%v\n%s", prerelease, results, wantPass, err, output)
 		}
 	}
-	for _, prerelease := range []string{"true", "false"} {
-		allGreen := [5]string{"success", "success", "success", "success", "success"}
+	for _, prerelease := range []string{"true", "false", ""} {
+		allGreen := [4]string{"success", "success", "success", "success"}
 		run(t, prerelease, allGreen, true)
-		for i, build := range []string{"policy", "parser", "linux", "darwin", "windows"} {
+		for i, build := range []string{"parser", "linux", "darwin", "windows"} {
 			for _, result := range []string{"failure", "cancelled", "skipped"} {
 				t.Run(build+"/"+result+"/prerelease="+prerelease, func(t *testing.T) {
 					results := allGreen
@@ -600,6 +640,7 @@ func TestGateWiringMatchesJobResults(t *testing.T) {
 		[]string{"changes", "backend", "coworker-suites", "frontend", "container"},
 		map[string]string{
 			"FULL_CHECK":             "${{ github.event_name == 'workflow_dispatch' || inputs.full }}",
+			"CONTAINER_REQUIRED":     "${{ github.event_name == 'workflow_dispatch' || (inputs.full && inputs.container) }}",
 			"CHANGES_RESULT":         "${{ needs.changes.result }}",
 			"BACKEND_RESULT":         "${{ needs.backend.result }}",
 			"COWORKER_SUITES_RESULT": "${{ needs.coworker-suites.result }}",
@@ -607,10 +648,9 @@ func TestGateWiringMatchesJobResults(t *testing.T) {
 			"CONTAINER_RESULT":       "${{ needs.container.result }}",
 		})
 	check("release-binaries.yml", "build-gate", "Verify build results",
-		[]string{"release-policy", "coworker-deploy-parser", "binary-release-linux", "binary-release-darwin", "binary-release-windows"},
+		[]string{"coworker-deploy-parser", "binary-release-linux", "binary-release-darwin", "binary-release-windows"},
 		map[string]string{
-			"POLICY_RESULT":  "${{ needs.release-policy.result }}",
-			"PRERELEASE":     "${{ needs.release-policy.outputs.prerelease }}",
+			"PRERELEASE":     "${{ inputs.prerelease }}",
 			"PARSER_RESULT":  "${{ needs.coworker-deploy-parser.result }}",
 			"LINUX_RESULT":   "${{ needs.binary-release-linux.result }}",
 			"DARWIN_RESULT":  "${{ needs.binary-release-darwin.result }}",
