@@ -31,6 +31,10 @@ func TestLoadOptionalAccessFlags(t *testing.T) {
 		for _, enabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%t", tc.key, enabled), func(t *testing.T) {
 				isolateConfigEnv(t)
+				// An incumbent install: clear the coworker variables TestMain injects, since a coworker install forces the request-log flag off.
+				t.Setenv("MAIN_SQLITE_PATH", "")
+				t.Setenv("CREDIT_MANAGER_BASE_URL", "")
+				t.Setenv("CREDIT_MANAGER_ADMIN_KEY", "")
 				setRequiredConfig(t)
 				if enabled {
 					t.Setenv(tc.key, "true")

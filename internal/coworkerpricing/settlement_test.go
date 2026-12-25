@@ -3,6 +3,7 @@ package coworkerpricing
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -469,5 +470,95 @@ func TestLocalPairsOrdersByStatusThenRecencyWithoutOmissions(t *testing.T) {
 		if pairs[i] != want[i] {
 			t.Fatalf("pairs = %v, want %v", pairs, want)
 		}
+	}
+}
+
+// Settlement also reaches events that have moved to the local archive, and the pair of such an event
+// is still quoted. The page limit is 1000, so the archive holds more than one page.
+func TestSettlementReachesArchivedEvents(t *testing.T) {
+	db := openSettlementDB(t)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const archived = 1003
+	for i := range archived {
+		seedSettlementEvent(t, db, "anthropic", "claude-test", CostStatusPending, 0, now.AddDate(0, 0, -100).Add(time.Duration(i)*time.Second))
+	}
+	currentID := seedSettlementEvent(t, db, "openai", "gpt-current", CostStatusFinal, 2_000_000, now.Add(-time.Hour))
+	var events []entities.UsageEvent
+	if err := db.Order("id ASC").Find(&events).Error; err != nil {
+		t.Fatalf("load events: %v", err)
+	}
+	seedOverviewForEvents(t, db, events, now)
+	archiveSettlementEvents(t, db, "id <> ?", currentID)
+
+	pairs, err := LocalPairs(context.Background(), db, nil)
+	if err != nil {
+		t.Fatalf("local pairs: %v", err)
+	}
+	if len(pairs) != 2 || pairs[0].Model != "claude-test" {
+		t.Fatalf("pairs = %v, want the pending pair of the archived events first", pairs)
+	}
+
+	store := NewSnapshotStore(db)
+	if err := store.Replace("sha256:fresh", pricedItemsJSON(t, 4_000_000), now); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	baselineHourly, baselineDaily, baselineHourlyUnavailable, baselineDailyUnavailable := readBucketCosts(t, db)
+	settler := NewSettler(SettlerOptions{Store: store, DB: db, Gate: &fakeSettlementGate{}, StaleAfter: 180 * time.Second, Now: func() time.Time { return now }})
+	for _, run := range []string{"first run", "repeated run"} {
+		if err := settler.Run(context.Background()); err != nil {
+			t.Fatalf("%s: %v", run, err)
+		}
+		hourly, daily, hourlyUnavailable, dailyUnavailable := readBucketCosts(t, db)
+		if hourly-baselineHourly != 4*archived || daily-baselineDaily != 4*archived {
+			t.Fatalf("%s: buckets rose by %v and %v USD, want %d", run, hourly-baselineHourly, daily-baselineDaily, 4*archived)
+		}
+		if baselineHourlyUnavailable-hourlyUnavailable != archived || baselineDailyUnavailable-dailyUnavailable != archived {
+			t.Fatalf("%s: unavailable counts fell by %d and %d, want %d", run, baselineHourlyUnavailable-hourlyUnavailable, baselineDailyUnavailable-dailyUnavailable, archived)
+		}
+	}
+	var final int64
+	if err := db.Model(&entities.UsageEventArchive{}).Where("cost_status = ? AND cost_micro_usd = 4000000 AND cost_usd = 4 AND cost_available = 1", CostStatusFinal).Count(&final).Error; err != nil {
+		t.Fatalf("count settled archived events: %v", err)
+	}
+	if final != archived {
+		t.Fatalf("%d archived events are final, want %d", final, archived)
+	}
+}
+
+// After a first copy the archive holds the highest local ids, which must not put old pairs first.
+func TestLocalPairsPutsCurrentEventsBeforeArchivedOnes(t *testing.T) {
+	db := openSettlementDB(t)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	seedSettlementEvent(t, db, "openai", "gpt-current", CostStatusFinal, 100, now)
+	seedSettlementEvent(t, db, "anthropic", "claude-both", CostStatusFinal, 100, now)
+	seedSettlementEvent(t, db, "google", "gemini-archived", CostStatusFinal, 100, now.AddDate(0, 0, -100))
+	seedSettlementEvent(t, db, "anthropic", "claude-both", CostStatusFinal, 100, now.AddDate(0, 0, -100))
+	seedSettlementEvent(t, db, "xai", "grok-archived", CostStatusPending, 0, now.AddDate(0, 0, -100))
+	archiveSettlementEvents(t, db, "timestamp < ?", now.AddDate(0, 0, -90))
+
+	pairs, err := LocalPairs(context.Background(), db, nil)
+	if err != nil {
+		t.Fatalf("local pairs: %v", err)
+	}
+	want := []coworkerupstream.EffectivePair{
+		{Provider: "xai", Model: "grok-archived"},
+		{Provider: "anthropic", Model: "claude-both"},
+		{Provider: "openai", Model: "gpt-current"},
+		{Provider: "google", Model: "gemini-archived"},
+	}
+	if !slices.Equal(pairs, want) {
+		t.Fatalf("pairs = %v, want %v", pairs, want)
+	}
+}
+
+// archiveSettlementEvents moves the matching events to the local archive table unchanged.
+func archiveSettlementEvents(t *testing.T, db *gorm.DB, condition string, value any) {
+	t.Helper()
+	columns := entities.UsageEventStorageColumns
+	if err := db.Exec("INSERT INTO usage_events_archive ("+columns+") SELECT "+columns+" FROM usage_events WHERE "+condition, value).Error; err != nil {
+		t.Fatalf("copy events to the archive: %v", err)
+	}
+	if err := db.Exec("DELETE FROM usage_events WHERE "+condition, value).Error; err != nil {
+		t.Fatalf("remove archived events: %v", err)
 	}
 }

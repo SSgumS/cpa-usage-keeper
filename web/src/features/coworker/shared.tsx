@@ -1,17 +1,33 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../components/ui/Button';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
-import type { SyncFreshness } from '../../lib/types';
+import type { CoworkerSyncStatus, SyncFreshness } from '../../lib/types';
 import type { CoworkerResource } from './useCoworkerResource';
 import styles from './Coworker.module.scss';
 
+// Admin status of a coworker install mapped onto the shared banner shape. Tables
+// keep their error class only; raw error text never leaves the server.
+export function adminSyncFreshness(sync: CoworkerSyncStatus): SyncFreshness {
+  return {
+    state: sync.state,
+    stale: sync.stale,
+    source_available: sync.source_available,
+    last_attempt_at: sync.last_attempt_at,
+    lanes: sync.tables.map((table) => ({ source_table: table.name, last_success_at: table.last_success_at, stale: table.state === 'stale' })),
+    error: sync.last_error_class || undefined,
+    tables: sync.tables,
+    pricing: sync.pricing,
+  };
+}
+
 // Shared freshness banner: real last_success_at is always shown, even before
 // the stale threshold; stale and incomplete states are explicit, never hidden.
-export function SyncFreshnessBanner({ sync }: { sync?: SyncFreshness }) {
+export function SyncFreshnessBanner({ sync, detailed = false }: { sync?: SyncFreshness; detailed?: boolean }) {
   const { t } = useTranslation();
   if (!sync) return null;
+  if (detailed) return <AdminSyncBanner sync={sync} />;
   const lanes = sync.lanes ?? [];
   const awaiting = sync.state === 'awaiting_first_sync';
   return (
@@ -38,6 +54,66 @@ export function SyncFreshnessBanner({ sync }: { sync?: SyncFreshness }) {
       ))}
       {sync.error && <span className={styles.syncFreshnessLane}>{sync.error}</span>}
       {sync.stale && <strong className={styles.syncFreshnessWarning}>{t('coworker.sync.data_stale')}</strong>}
+    </div>
+  );
+}
+
+// Admin variant: one line when healthy; a warning names what failed; the details
+// list each copied table, the last attempt, the last error class and the price age.
+function AdminSyncBanner({ sync }: { sync: SyncFreshness }) {
+  const { t, i18n } = useTranslation();
+  const relative = new Intl.RelativeTimeFormat(i18n.language, { numeric: 'auto' });
+  // Relative times refresh every 30 s; the clock is never read during render.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const formatAge = (iso: string | null | undefined): string => {
+    if (!iso) return '';
+    const seconds = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
+    if (seconds < 60) return relative.format(-seconds, 'second');
+    if (seconds < 3600) return relative.format(-Math.round(seconds / 60), 'minute');
+    if (seconds < 86400) return relative.format(-Math.round(seconds / 3600), 'hour');
+    return relative.format(-Math.round(seconds / 86400), 'day');
+  };
+  const tables = sync.tables ?? [];
+  const failedTables = tables.filter((table) => table.error_class !== '');
+  const newestSuccess = tables.reduce<string | null>((newest, table) => (
+    table.last_success_at && (!newest || table.last_success_at > newest) ? table.last_success_at : newest
+  ), null);
+  const healthy = sync.state === 'fresh' && !sync.stale && sync.source_available !== false && failedTables.length === 0 && newestSuccess !== null;
+  const awaiting = sync.state === 'awaiting_first_sync';
+  return (
+    <div className={`${styles.syncFreshness} ${sync.stale ? styles.syncFreshnessStale : ''}`} role="status">
+      {healthy ? (
+        <span className={styles.syncFreshnessState}>{t('coworker.sync.admin_synced', { ago: formatAge(newestSuccess) })}</span>
+      ) : (
+        <>
+          {sync.state && <span className={styles.syncFreshnessState}>{t(`coworker.sync.state_${sync.state}`)}</span>}
+          {sync.source_available === false && <strong className={styles.syncFreshnessWarning}>{t('coworker.sync.source_unavailable')}</strong>}
+          {awaiting && <span className={styles.syncFreshnessLane}>{t('coworker.sync.awaiting_first_sync')}</span>}
+          {failedTables.length > 0 && <strong className={styles.syncFreshnessWarning}>{t('coworker.sync.tables_failed', { count: failedTables.length })}</strong>}
+          {sync.stale && <strong className={styles.syncFreshnessWarning}>{t('coworker.sync.data_stale')}</strong>}
+        </>
+      )}
+      <details data-sync-details>
+        <summary>{t('coworker.sync.sync_details')}</summary>
+        <span className={styles.syncFreshnessLane}>
+          {t('coworker.sync.last_attempt')}: {sync.last_attempt_at ? new Date(sync.last_attempt_at).toLocaleString() : t('coworker.sync.last_attempt_none')}
+        </span>
+        {sync.error && <span className={styles.syncFreshnessLane}>{t('coworker.sync.last_error')}: {sync.error}</span>}
+        {tables.map((table) => (
+          <span key={table.name} className={styles.syncFreshnessLane}>
+            {table.name}: {table.last_success_at ? new Date(table.last_success_at).toLocaleString() : t('coworker.sync.never')}
+            {' · '}{table.state}{table.error_class ? ` · ${table.error_class}` : ''}
+          </span>
+        ))}
+        <span className={styles.syncFreshnessLane}>
+          {sync.pricing?.fetched_at ? t('coworker.sync.price_fetched', { ago: formatAge(sync.pricing.fetched_at) }) : t('coworker.sync.price_never')}
+          {sync.pricing?.stale && <strong> ({t('coworker.sync.price_stale')})</strong>}
+        </span>
+      </details>
     </div>
   );
 }

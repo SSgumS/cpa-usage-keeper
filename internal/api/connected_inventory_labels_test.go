@@ -21,7 +21,7 @@ func TestKeylessCompatGroupContributesDefaultWeightShare(t *testing.T) {
 		},
 	)
 
-	backends := tierBackendsFor(t, buildConnectedInventorySnapshot(inventory, connectedRoutingStrategyCPANative), "low")
+	backends := tierBackendsFor(t, buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative), "low")
 
 	if len(backends) != 2 {
 		t.Fatalf("backends = %+v, want keyless compat and keyed claude", backends)
@@ -47,7 +47,7 @@ func TestDistinctCompatGroupsServingSameModelKeepSeparateLabels(t *testing.T) {
 		},
 	)
 
-	backends := tierBackendsFor(t, buildConnectedInventorySnapshot(inventory, connectedRoutingStrategyCPANative), "med")
+	backends := tierBackendsFor(t, buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative), "med")
 
 	if len(backends) != 2 {
 		t.Fatalf("backends = %+v, want two distinct compat providers", backends)
@@ -73,8 +73,8 @@ func TestUnsafeCompatNameFallsBackToStablePseudonym(t *testing.T) {
 		Type: connectedOpenAICompatibilityType, Name: "ops@example.invalid",
 	}}
 
-	first := providerGroupLabels(groups)
-	second := providerGroupLabels(groups)
+	first := keyedProviderGroupLabels(groups, testConnectedPseudonyms)
+	second := keyedProviderGroupLabels(groups, testConnectedPseudonyms)
 
 	if first[0] != second[0] {
 		t.Fatalf("label %q != %q, want stable pseudonym", first[0], second[0])
@@ -115,7 +115,7 @@ func TestMissingKeyIndicesCountWeightsAndGetDistinctPseudonyms(t *testing.T) {
 		cpa.InventoryProviderGroup{Type: connectedOpenAICompatibilityType, Name: "private", Models: []cpa.InventoryModelAlias{{Name: "model-a", Alias: "low"}}, Keys: []cpa.InventoryProviderKey{{Weight: intPointer(1)}, {Weight: intPointer(3)}}},
 		cpa.InventoryProviderGroup{Type: "claude", Models: []cpa.InventoryModelAlias{{Name: "model-b", Alias: "low"}}, Keys: []cpa.InventoryProviderKey{{AuthIndex: "other", Weight: intPointer(4)}}},
 	)
-	snapshot := buildConnectedInventorySnapshot(inventory, "")
+	snapshot := buildTestConnectedSnapshot(inventory, "")
 	if len(snapshot.entries) != 3 || snapshot.entries[0].Pseudonym == snapshot.entries[1].Pseudonym || snapshot.entries[0].AuthIndex != "" || snapshot.entries[1].AuthIndex != "" {
 		t.Fatalf("entries=%+v", snapshot.entries)
 	}
@@ -127,7 +127,7 @@ func TestMissingKeyIndicesCountWeightsAndGetDistinctPseudonyms(t *testing.T) {
 
 func TestKeylessGroupsWithoutIndicesHaveDistinctPseudonyms(t *testing.T) {
 	inventory := weightedInventory(cpa.InventoryProviderGroup{Type: "claude"}, cpa.InventoryProviderGroup{Type: "claude"})
-	snapshot := buildConnectedInventorySnapshot(inventory, "")
+	snapshot := buildTestConnectedSnapshot(inventory, "")
 	if snapshot.entries[0].Pseudonym == snapshot.entries[1].Pseudonym {
 		t.Fatalf("entries=%+v", snapshot.entries)
 	}
@@ -146,17 +146,17 @@ func TestCompatibleLabelDoesNotDependOnGroupName(t *testing.T) {
 
 func TestIndexedGroupAndKeyRemainStableWhenSiblingAdded(t *testing.T) {
 	group := cpa.InventoryProviderGroup{Type: connectedOpenAICompatibilityType, AuthIndex: "group-index", Keys: []cpa.InventoryProviderKey{{AuthIndex: "key-one"}}}
-	before := buildConnectedInventorySnapshot(weightedInventory(group), "")
+	before := buildTestConnectedSnapshot(weightedInventory(group), "")
 	group.Keys = append(group.Keys, cpa.InventoryProviderKey{AuthIndex: "key-two"})
-	after := buildConnectedInventorySnapshot(weightedInventory(group), "")
+	after := buildTestConnectedSnapshot(weightedInventory(group), "")
 	if before.entries[0].Provider != after.entries[0].Provider || before.entries[0].Pseudonym != after.entries[0].Pseudonym {
 		t.Fatalf("indexed group changed: %+v %+v", before.entries, after.entries)
 	}
 	group.AuthIndex = ""
 	group.Keys = group.Keys[:1]
-	before = buildConnectedInventorySnapshot(weightedInventory(group), "")
+	before = buildTestConnectedSnapshot(weightedInventory(group), "")
 	group.Keys = append(group.Keys, cpa.InventoryProviderKey{AuthIndex: "key-two"})
-	after = buildConnectedInventorySnapshot(weightedInventory(group), "")
+	after = buildTestConnectedSnapshot(weightedInventory(group), "")
 	if before.entries[0].Pseudonym != after.entries[0].Pseudonym {
 		t.Fatalf("indexed key changed: %+v %+v", before.entries, after.entries)
 	}

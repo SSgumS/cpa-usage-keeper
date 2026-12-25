@@ -33,6 +33,16 @@ func LoadUsageAggregationTargetEventID(ctx context.Context, db *gorm.DB) (int64,
 
 // LoadUsageAggregationEventPage 用固定投影从 Reader 加载 afterID 与 targetID 之间的一页事件。
 func LoadUsageAggregationEventPage(ctx context.Context, db *gorm.DB, afterID, targetID int64, limit int) ([]entities.UsageEvent, error) {
+	return loadUsageEventPageWithColumns(ctx, db, afterID, targetID, limit, entities.UsageAggregationEventProjectionColumns)
+}
+
+// LoadUsageAggregationEventPageWithSampleKey reads the aggregation page plus source_event_id, the key Latency samples use.
+// The shared projection stays unchanged because legacy migrations read it before that column exists.
+func LoadUsageAggregationEventPageWithSampleKey(ctx context.Context, db *gorm.DB, afterID, targetID int64, limit int) ([]entities.UsageEvent, error) {
+	return loadUsageEventPageWithColumns(ctx, db, afterID, targetID, limit, entities.UsageAggregationEventProjectionColumns+", source_event_id")
+}
+
+func loadUsageEventPageWithColumns(ctx context.Context, db *gorm.DB, afterID, targetID int64, limit int, columns string) ([]entities.UsageEvent, error) {
 	if db == nil {
 		return nil, fmt.Errorf("database is nil")
 	}
@@ -54,7 +64,7 @@ func LoadUsageAggregationEventPage(ctx context.Context, db *gorm.DB, afterID, ta
 	var events []entities.UsageEvent
 	if err := db.Clauses(dbresolver.Read).WithContext(ctx).
 		Model(&entities.UsageEvent{}).
-		Select(entities.UsageAggregationEventProjectionColumns).
+		Select(columns).
 		Where("id > ? AND id <= ?", afterID, targetID).
 		Order("id asc").
 		Limit(limit).

@@ -8,11 +8,16 @@ import quotaTokenIcon from '@/assets/icons/quota-token.svg'
 import styles from './CredentialQuota.module.scss'
 import { capitalize } from '../credentialMetrics'
 import type { UsageQuotaRow } from '@/lib/types'
-import type { CredentialRow, DisplayQuota } from '../credentialViewModels'
+import { formatCredentialTimestamp, type CredentialRow, type DisplayQuota } from '../credentialViewModels'
 import { overviewQuotaFacts } from './credentialQuotaFacts'
 import { credentialQuotaPanelItems, formatPluginQuotaErrorDisplay, formatQuotaErrorDisplay, formatQuotaResetDuration, formatQuotaResetLabel, formatQuotaWindowUsageAriaLabel, formatQuotaBillingUsageAriaLabel, formatQuotaBillingUsageText, quotaWindowUsageForMode, type AntigravityQuotaGroupItem } from './quotaPresentation'
 
 export type QuotaUsageMode = 'current' | 'estimated'
+
+export function QuotaObservedAt({ value }: { value: string }) {
+  const { t } = useTranslation()
+  return <small data-quota-observed-at="true">{t('usage_stats.credentials_quota_observed_at', { time: formatCredentialTimestamp(value) ?? value })}</small>
+}
 
 export function CredentialQuotaPanel({ row, quotaUsageMode, timeZone, variant = 'full', tooltipEnabled = true }: { row: CredentialRow; quotaUsageMode: QuotaUsageMode; timeZone?: string; variant?: 'full' | 'compact' | 'detail'; tooltipEnabled?: boolean }) {
   const { t } = useTranslation()

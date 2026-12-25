@@ -39,6 +39,8 @@ type ServiceOptions struct {
 type Service struct {
 	db       *gorm.DB
 	registry ProviderRegistry
+	// synced marks the read-only variant built by NewSyncedService.
+	synced bool
 	// quotaUpstreamResponsesEnabled 控制刷新任务是否把 CPA 转发的完整上游响应写入最新限额缓存。
 	quotaUpstreamResponsesEnabled bool
 
@@ -160,6 +162,30 @@ func NewServiceWithRegistry(db *gorm.DB, registry ProviderRegistry) *Service {
 
 // NewServiceWithRegistryAndOptions 配置额度后台任务与缓存生命周期，不读取当前模型价格。
 func NewServiceWithRegistryAndOptions(db *gorm.DB, registry ProviderRegistry, options ServiceOptions) *Service {
+	service := newService(db, registry, options)
+	go service.runUsageHeaderSnapshotWorker()
+	// history 拥有独立队列、timer 和稳定尾段，不能复用一分钟 cache worker 的 pending map。
+	go service.runCodexQuotaHistoryRunner()
+	return service
+}
+
+// NewSyncedService builds the coworker variant: quota tables are copied from
+// main, so it takes no upstream client, registers no provider and starts no
+// observation worker. Cards come from the copied cycles, and inspection is
+// reported as unavailable.
+func NewSyncedService(db *gorm.DB) *Service {
+	service := newService(db, NewProviderRegistry(nil), ServiceOptions{})
+	service.synced = true
+	// The workers never run, so their queues close here: observations are refused
+	// and StopRefreshTasks has nothing to wait for.
+	close(service.usageHeaderDoneCh)
+	close(service.codexQuotaHistoryDoneCh)
+	service.stopUsageHeaderSnapshotWorker()
+	service.stopCodexQuotaHistoryRunner()
+	return service
+}
+
+func newService(db *gorm.DB, registry ProviderRegistry, options ServiceOptions) *Service {
 	workerLimit := options.RefreshWorkerLimit
 	if workerLimit <= 0 {
 		workerLimit = RefreshWorkerLimit
@@ -187,7 +213,7 @@ func NewServiceWithRegistryAndOptions(db *gorm.DB, registry ProviderRegistry, op
 		codexHistoryQueueSize = codexQuotaHistoryQueueSize
 	}
 	refreshContext, refreshCancel := context.WithCancel(context.Background())
-	service := &Service{
+	return &Service{
 		db:                                 db,
 		registry:                           registry,
 		quotaUpstreamResponsesEnabled:      options.QuotaUpstreamResponsesEnabled,
@@ -220,10 +246,6 @@ func NewServiceWithRegistryAndOptions(db *gorm.DB, registry ProviderRegistry, op
 		codexQuotaHistoryListIdentities:    repository.ListActiveCredentialUsageIdentitiesByAuthIndexes,
 		quotaHistoryChangeNotifier:         options.QuotaHistoryChangeNotifier,
 	}
-	go service.runUsageHeaderSnapshotWorker()
-	// history 拥有独立队列、timer 和稳定尾段，不能复用一分钟 cache worker 的 pending map。
-	go service.runCodexQuotaHistoryRunner()
-	return service
 }
 
 func (s *Service) SetRefreshContext(ctx context.Context) {

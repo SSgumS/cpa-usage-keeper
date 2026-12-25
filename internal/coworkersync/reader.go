@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -40,6 +41,10 @@ type SourceReader struct {
 	// 缺失列用 NULL 字面量占位而不是让整个读取失败。
 	selectMu    sync.Mutex
 	selectCache map[string]string
+	// eventSchemaValidated is set only by a passing ValidateSourceSchema on this
+	// handle. Every read of Main event rows requires it, so no path can read a
+	// layout that the round has not checked.
+	eventSchemaValidated atomic.Bool
 }
 
 // OpenSourceReadOnly opens Main SQLite read-only. Normal incremental reads use
@@ -58,7 +63,7 @@ func OpenSourceReadOnly(path string) (*SourceReader, error) {
 	}
 	db.SetMaxOpenConns(1) // serialize source reads; the scheduler is the sole client
 	reader := &SourceReader{db: db, path: path}
-	if err := reader.ValidateSourceSchema(context.Background()); err != nil {
+	if err := reader.validateKeeperDatabase(context.Background()); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -147,38 +152,81 @@ var requiredSourceColumns = map[string][]string{
 		"total_tokens", "cost_usd", "cost_available", "source", "stream", "generate",
 		"reasoning_effort", "executor_type", "is_native_key",
 	},
-	"usage_identities": {"id", "name", "auth_type", "identity", "type", "provider", "lookup_key"},
 }
 
 // ValidateSourceSchema inspects sqlite_master and migration evidence; any
-// drift fails closed so the last complete coworker data is retained.
+// drift fails closed so the last complete coworker data is retained. The archive
+// shares the active table's layout, so it is checked whenever it exists. Only a
+// schema result moves the handle's flag; a query error leaves the flag as it was.
 func (r *SourceReader) ValidateSourceSchema(ctx context.Context) error {
-	for table, columns := range requiredSourceColumns {
+	err := r.checkEventSchema(ctx)
+	if err == nil || errors.Is(err, ErrUnknownSourceSchema) {
+		r.eventSchemaValidated.Store(err == nil)
+	}
+	return err
+}
+
+// checkEventSchema holds the schema checks. A query failure is returned unlabelled
+// so ValidateSourceSchema can tell a source fault from a schema result.
+func (r *SourceReader) checkEventSchema(ctx context.Context) error {
+	for _, table := range []string{"usage_events", archiveLane} {
 		exists, err := r.tableExists(ctx, table)
 		if err != nil {
 			return err
 		}
 		if !exists {
-			if table == "usage_events_archive" {
+			if table == archiveLane {
 				continue
 			}
 			return fmt.Errorf("%w: required table %s missing", ErrUnknownSourceSchema, table)
 		}
-		for _, column := range columns {
-			present, err := r.columnExists(ctx, table, column)
-			if err != nil {
-				return err
-			}
-			if !present {
-				return fmt.Errorf("%w: column %s.%s missing", ErrUnknownSourceSchema, table, column)
-			}
+		if err := r.requireColumns(ctx, table, requiredSourceColumns["usage_events"]); err != nil {
+			return err
 		}
 	}
-	// Migration evidence: the ledger must carry the pinned lineage. A foreign
-	// database with lookalike tables still fails closed here.
+	return r.validateKeeperDatabase(ctx)
+}
+
+// requireEventSchema is the gate on every read of Main event rows. Startup,
+// repair, relabel and staging all read through a handle, so none of them can
+// see a drifted layout unless the round's validation step already passed.
+func (r *SourceReader) requireEventSchema() error {
+	if !r.eventSchemaValidated.Load() {
+		return fmt.Errorf("%w: event schema not validated for this source handle", ErrUnknownSourceSchema)
+	}
+	return nil
+}
+
+// requireColumns fails closed with ErrUnknownSourceSchema when any listed column is absent from table.
+func (r *SourceReader) requireColumns(ctx context.Context, table string, columns []string) error {
+	for _, column := range columns {
+		present, err := r.columnExists(ctx, table, column)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("%w: column %s.%s missing", ErrUnknownSourceSchema, table, column)
+		}
+	}
+	return nil
+}
+
+// validateKeeperDatabase checks that main is a keeper database: its migration
+// ledger is readable and carries the pinned lineage, so a foreign database with
+// lookalike tables still fails closed. The opener runs only this check. A changed
+// event column is then reported by the event stage, and the copy lanes keep running.
+func (r *SourceReader) validateKeeperDatabase(ctx context.Context) error {
+	// An unopenable or unreadable file stays a source fault; only a readable file without the ledger is a schema fault.
+	exists, err := r.tableExists(ctx, "schema_migrations")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: migration ledger missing", ErrUnknownSourceSchema)
+	}
 	var ledgerCount int64
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&ledgerCount); err != nil {
-		return fmt.Errorf("%w: migration ledger unreadable: %v", ErrUnknownSourceSchema, err)
+		return fmt.Errorf("migration ledger unreadable: %w", err)
 	}
 	if ledgerCount < 77 {
 		return fmt.Errorf("%w: migration ledger carries %d versions, want at least 77 pinned migrations", ErrUnknownSourceSchema, ledgerCount)
@@ -326,6 +374,9 @@ func (r *SourceReader) selectListForTable(ctx context.Context, table string) (st
 // The union is deduplicated downstream by source_event_id; request_id/event_key
 // are never dedup keys because distinct source ids are always distinct events.
 func (r *SourceReader) ReadEventsAfter(ctx context.Context, table string, afterID int64, overlapSince time.Time, keysetTimestamp string, keysetID int64, pageSize int) ([]SourceEvent, error) {
+	if err := r.requireEventSchema(); err != nil {
+		return nil, err
+	}
 	if pageSize <= 0 {
 		return nil, fmt.Errorf("page size must be positive")
 	}
@@ -361,6 +412,15 @@ func (r *SourceReader) ReadEventsAfter(ctx context.Context, table string, afterI
 // ordering, which inversion can defeat. It carries no overlap predicate; the
 // overlap replay is a separate redundant scan in the scheduler.
 func (r *SourceReader) ReadEventsByIDAfter(ctx context.Context, table string, afterID int64, pageSize int) ([]SourceEvent, error) {
+	if err := r.requireEventSchema(); err != nil {
+		return nil, err
+	}
+	return r.eventsByIDAfter(ctx, table, afterID, pageSize)
+}
+
+// eventsByIDAfter reads without the validation gate. Only the continuity probe
+// calls it, and it checks the columns this read touches before calling.
+func (r *SourceReader) eventsByIDAfter(ctx context.Context, table string, afterID int64, pageSize int) ([]SourceEvent, error) {
 	if pageSize <= 0 {
 		return nil, fmt.Errorf("page size must be positive")
 	}
@@ -504,6 +564,9 @@ func parseSourceTime(raw string) time.Time {
 
 // countRows supports staged-copy validation during reconcile replacement.
 func (r *SourceReader) countRows(ctx context.Context, table string) (int64, error) {
+	if err := r.requireEventSchema(); err != nil {
+		return 0, err
+	}
 	var count int64
 	if err := r.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, table)).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count rows in %s: %w", table, err)
@@ -513,40 +576,20 @@ func (r *SourceReader) countRows(ctx context.Context, table string) (int64, erro
 
 // ReadMaxID supports cursor backstop initialization during backfill.
 func (r *SourceReader) ReadMaxID(ctx context.Context, table string) (int64, error) {
+	if err := r.requireEventSchema(); err != nil {
+		return 0, err
+	}
+	return r.readMaxID(ctx, table)
+}
+
+// readMaxID reads without the validation gate. Only the continuity probe calls
+// it, after checking that the id column exists on the table.
+func (r *SourceReader) readMaxID(ctx context.Context, table string) (int64, error) {
 	var maxID sql.NullInt64
 	if err := r.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT MAX(id) FROM %s`, table)).Scan(&maxID); err != nil {
 		return 0, fmt.Errorf("read max id from %s: %w", table, err)
 	}
 	return maxID.Int64, nil
-}
-
-// SourceIdentity is the small-table identity row refreshed fully each run so
-// deletions and renames never linger in the coworker copy.
-type SourceIdentity struct {
-	ID        int64
-	Name      string
-	AuthType  int64
-	Identity  string
-	Type      string
-	Provider  string
-	LookupKey string
-}
-
-func (r *SourceReader) ReadAllIdentities(ctx context.Context) ([]SourceIdentity, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, name, auth_type, identity, type, provider, lookup_key FROM usage_identities`)
-	if err != nil {
-		return nil, fmt.Errorf("read usage_identities: %w", err)
-	}
-	defer rows.Close()
-	var out []SourceIdentity
-	for rows.Next() {
-		var identity SourceIdentity
-		if err := rows.Scan(&identity.ID, &identity.Name, &identity.AuthType, &identity.Identity, &identity.Type, &identity.Provider, &identity.LookupKey); err != nil {
-			return nil, fmt.Errorf("scan identity: %w", err)
-		}
-		out = append(out, identity)
-	}
-	return out, rows.Err()
 }
 
 // ProviderModelPair is one distinct provider/model combination seen in the
@@ -565,6 +608,9 @@ type ProviderModelPair struct {
 // insertion-time pricing is immutable, so pairs discovered only after events
 // were copied would leave the entire first backfill unpriced forever.
 func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int) ([]ProviderModelPair, error) {
+	if err := r.requireEventSchema(); err != nil {
+		return nil, err
+	}
 	hasArchive, err := r.HasArchive(ctx)
 	if err != nil {
 		return nil, err
@@ -606,4 +652,35 @@ func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// ReadPresentHotEventIDs reports which of the given ids are still in main's hot table.
+func (r *SourceReader) ReadPresentHotEventIDs(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	if err := r.requireEventSchema(); err != nil {
+		return nil, err
+	}
+	present := make(map[int64]bool, len(ids))
+	if len(ids) == 0 {
+		return present, nil
+	}
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := r.db.QueryContext(ctx, fmt.Sprintf(`SELECT id FROM usage_events WHERE id IN (%s)`, placeholders(len(ids))), args...)
+	if err != nil {
+		return nil, fmt.Errorf("read usage_events ids for archive relabel: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan usage_events ids for archive relabel: %w", err)
+		}
+		present[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read usage_events ids for archive relabel: %w", err)
+	}
+	return present, nil
 }

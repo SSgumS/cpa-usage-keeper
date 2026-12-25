@@ -110,7 +110,9 @@ type RefreshTaskRecord struct {
 }
 
 func (s *Service) GetCachedQuota(ctx context.Context, request CacheRequest) (CacheResponse, error) {
-	_ = ctx
+	if s.synced {
+		return GetSyncedCachedQuota(ctx, s.db, request, time.Now())
+	}
 	// 缓存读取只返回已完成任务的结果，不触发新的 provider 请求。
 	if len(request.AuthIndexes) == 0 {
 		return CacheResponse{}, fmt.Errorf("%w: auth_indexes are required", ErrValidation)

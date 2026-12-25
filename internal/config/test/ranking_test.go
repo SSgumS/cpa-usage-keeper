@@ -47,3 +47,22 @@ func TestRankingForcedOffForCoworkerInstall(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestLogAccessForcedOffForCoworkerInstall(t *testing.T) {
+	for _, value := range []string{"", "true"} {
+		t.Run("CPA_REQUEST_LOG_ACCESS_ENABLED="+value, func(t *testing.T) {
+			file := writeAuthConfig(t, "AUTH_ENABLED=true\nLOGIN_PASSWORD=test-login-password\n")
+			t.Setenv("CPA_REQUEST_LOG_ACCESS_ENABLED", value)
+			t.Setenv("MAIN_SQLITE_PATH", "/srv/cpa-usage-keeper/data/main.db")
+			t.Setenv("CREDIT_MANAGER_BASE_URL", "http://127.0.0.1:8317")
+			t.Setenv("CREDIT_MANAGER_ADMIN_KEY", "test-credit-manager-admin-key")
+			cfg, err := config.Load(config.LoadOptions{EnvFile: file})
+			if err != nil {
+				t.Fatalf("Load returned error: %v", err)
+			}
+			if cfg.CPARequestLogAccessEnabled {
+				t.Fatalf("expected request log access off for coworker install with CPA_REQUEST_LOG_ACCESS_ENABLED=%q", value)
+			}
+		})
+	}
+}

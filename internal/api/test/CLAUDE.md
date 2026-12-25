@@ -9,7 +9,11 @@ API-level tests for admin, key-viewer, and coworker surfaces.
 | File | Contents (WHAT) | Read When (WHEN) |
 | --- | --- | --- |
 | `coworker_routes_test.go` | Coworker route access, 404 veil on admin/request-log surfaces | Verifying coworker authorization |
-| `coworker_redaction_test.go` | Response scanning for identifier/credential leaks | Verifying redaction guarantees |
+| `coworker_admin_readonly_test.go` | Every admin route of a coworker install classified as served or refused; quota cards from synced cycles, inspection unavailable, API key login refused | Adding an admin route or changing the read-only guard |
+| `coworker_admin_status_test.go` | Admin `/status` `coworker_sync`: healthy, first sync, source gone, broken table, stale price | Changing the admin sync status |
+| `coworker_identity_compositions_test.go` | Owner pseudonyms in comparisons and analysis compositions | Changing coworker compositions |
+| `coworker_redaction_test.go` | Response scanning for identifier/credential leaks across coworker GET routes | Verifying redaction guarantees |
+| `models_test.go` | Model catalog on main and coworker installs, Credit Manager prices | Changing model routes |
 | `coworker_usage_contract_test.go` | Cost status values, provisional/pending counters, freshness states | Changing coworker usage payloads |
 | `coworker_usage_scope_test.go`, `coworker_usage_shared_test.go` | Scoped reads, Admin parity, archive visibility and filter options | Checking owner-specific responses |
 | `coworker_session_cost_test.go`, `coworker_cost_coverage_test.go` | Session costs and range coverage | Verifying mixed pricing states and fractional boundaries |

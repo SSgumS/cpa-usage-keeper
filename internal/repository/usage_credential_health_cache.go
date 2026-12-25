@@ -294,3 +294,31 @@ func saturatingAddCredentialHealthTokens(total, value int64) int64 {
 	}
 	return total + value
 }
+
+// ReloadCredentialHealth rebuilds the 5h health buckets from the database. The previous
+// buckets stay in place when the load fails. Coworker sync writes bypass TryAppend, so the
+// coworker reloads them after each round.
+func (c *UsageRecentEventCache) ReloadCredentialHealth(db *gorm.DB) error {
+	if c == nil {
+		return fmt.Errorf("recent event cache is nil")
+	}
+	if db == nil {
+		return fmt.Errorf("database is nil")
+	}
+	now := timeutil.NormalizeStorageTime(c.now())
+	staging := &UsageRecentEventCache{
+		now:              c.now,
+		credentialHealth: credentialHealthCache{bucketsByCredential: make(map[credentialHealthKey]map[int64]credentialHealthBucketCounts)},
+	}
+	if err := loadCredentialHealthCacheRowsBatched(db, now.Add(-credentialHealthWindow), now, credentialHealthStartupBatchSize, func(rows []credentialHealthLoadRow) error {
+		staging.appendCredentialHealthRowsLocked(rows)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load credential health: %w", err)
+	}
+	staging.pruneCredentialHealthLocked(now, nil)
+	c.mu.Lock()
+	c.credentialHealth = staging.credentialHealth
+	c.mu.Unlock()
+	return nil
+}

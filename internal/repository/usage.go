@@ -1395,6 +1395,8 @@ type usageOverviewRealtimeTopAccumulator struct {
 	requests        int64
 	costUSD         float64
 	costAvailable   bool
+	// unattributed marks a row keyed by a raw source name because its event has no auth_index.
+	unattributed bool
 }
 
 type usageOverviewRealtimeEvent struct {
@@ -1725,12 +1727,25 @@ func usageOverviewRealtimeTopItem(totals map[string]*usageOverviewRealtimeTopAcc
 func applyUsageOverviewRealtimeIdentityRequest(realtimeEvent usageOverviewRealtimeEvent, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator, identityLookup analysisIdentityLookup) {
 	// 一条事件最多归属 Credential 或 AI Provider 其中一个身份维度。
 	credential, aiProvider := usageOverviewRealtimeIdentityTargets(realtimeEvent, identityLookup)
+	// Without auth_index the target is a fallback keyed by a raw source name; flag it so coworker views can hide the name.
+	unattributed := strings.TrimSpace(realtimeEvent.event.AuthIndex) == ""
 	if credential != nil {
 		applyUsageOverviewRealtimeRequestToTotals(credentialUsage, credential.identity, credential.label)
+		if unattributed {
+			markUsageOverviewRealtimeUnattributed(credentialUsage, credential.identity, credential.label)
+		}
 	}
 	if aiProvider != nil {
 		applyUsageOverviewRealtimeRequestToTotals(aiProviderUsage, aiProvider.identity, aiProvider.label)
+		if unattributed {
+			markUsageOverviewRealtimeUnattributed(aiProviderUsage, aiProvider.identity, aiProvider.label)
+		}
 	}
+}
+
+// markUsageOverviewRealtimeUnattributed only flags the row; its key and label stay as built, so Admin output is unchanged.
+func markUsageOverviewRealtimeUnattributed(totals map[string]*usageOverviewRealtimeTopAccumulator, key, label string) {
+	usageOverviewRealtimeTopItem(totals, key, label).unattributed = true
 }
 
 func applyUsageOverviewRealtimeIdentityTokenUsage(realtimeEvent usageOverviewRealtimeEvent, credentialUsage, aiProviderUsage map[string]*usageOverviewRealtimeTopAccumulator, identityLookup analysisIdentityLookup, cost float64, costAvailable bool) {
@@ -1991,6 +2006,7 @@ func finalizeUsageOverviewRealtimeTopItems(totals map[string]*usageOverviewRealt
 			Requests:        item.requests,
 			CostUSD:         usageOverviewRealtimeCostPtr(item.costUSD, item.costAvailable),
 			Share:           share,
+			Unattributed:    item.unattributed,
 		})
 	}
 	return result

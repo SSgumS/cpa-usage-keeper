@@ -54,6 +54,8 @@ interface CredentialDetailDrawerProps {
   requestLogDownloading?: boolean
   /** 认证文件订阅：编辑打开页面层编辑弹框，续订和撤销走与卡片相同的接口。 */
   onEditSubscription?: () => void
+  /** Hides every control that changes the credential; the details stay visible. */
+  readOnly?: boolean
   /** 撤销窗口内的续订，按 identity id 索引；与卡片共用，关闭抽屉后撤销入口仍在卡片上。 */
   subscriptionRenewals?: Readonly<Record<string, SubscriptionRenewal>>
   onRenewSubscription?: (identity: UsageIdentity) => Promise<SubscriptionRenewal | null>
@@ -123,6 +125,7 @@ export function CredentialDetailDrawer({
   onRequestLogDownload,
   requestLogDownloading = false,
   onEditSubscription,
+  readOnly = false,
   subscriptionRenewals,
   onRenewSubscription,
   onUndoSubscriptionRenewal,
@@ -607,7 +610,7 @@ export function CredentialDetailDrawer({
           <div className={styles.summaryToolbar}>
             <h3>{t('usage_stats.credentials_detail_cumulative')}</h3>
             {identity.stats_reset_at ? <span>{t('usage_stats.credentials_stats_since', { time: formatCredentialTimestamp(identity.stats_reset_at) ?? identity.stats_reset_at })}</span> : null}
-            {onResetStats ? (
+            {onResetStats && !readOnly ? (
               <Button type="button" variant="ghost" size="sm" elevation="flat" className={styles.statsResetButton} disabled={resettingStats} onClick={() => {
                 setStatsResetError('')
                 setResetTarget({ id: identityId, name: row.displayName })
@@ -661,9 +664,9 @@ export function CredentialDetailDrawer({
               <CredentialSubscriptionSection
                 billing={subscriptionBilling}
                 displayName={row.displayName}
-                readOnly={Boolean(identity.is_deleted)}
+                readOnly={readOnly || Boolean(identity.is_deleted)}
                 renewal={subscriptionRenewals?.[identity.id] ?? null}
-                onEdit={onEditSubscription}
+                onEdit={readOnly ? undefined : onEditSubscription}
                 onRenew={onRenewSubscription ? () => onRenewSubscription(identity) : undefined}
                 onUndo={onUndoSubscriptionRenewal ? (renewal) => onUndoSubscriptionRenewal(identity, renewal) : undefined}
               />
@@ -680,7 +683,7 @@ export function CredentialDetailDrawer({
           </section>
         ) : activeTab === 'quota-history' && hasQuotaHistory ? (
           <section key={activeTab} id={quotaHistoryPanelId} role="tabpanel" aria-labelledby={quotaHistoryTabId} className={`${styles.quotaHistoryPanel} ${styles.tabPanelEnter}`}>
-            <CodexQuotaHistoryPanel key={`${sourceFilter}:${quotaHistoryProvider}`} authIndex={sourceFilter} onAuthRequired={onAuthRequired} />
+            <CodexQuotaHistoryPanel key={`${sourceFilter}:${quotaHistoryProvider}`} authIndex={sourceFilter} onAuthRequired={onAuthRequired} readOnly={readOnly} />
           </section>
         ) : activeTab === 'requests' ? (
           <section key={activeTab} id={requestsPanelId} role="tabpanel" aria-labelledby={requestsTabId} className={`${styles.requestsPanel} ${styles.tabPanelEnter}`}>

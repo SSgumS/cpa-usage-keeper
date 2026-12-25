@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -34,6 +35,8 @@ func coworkerPersonalQuota(upstream *coworkerupstream.Client) gin.HandlerFunc {
 // ConnectedAccountsCache is the server-side snapshot cache; incomplete fetches
 // never replace the previous complete snapshot.
 type ConnectedAccountsCache struct {
+	// pseudonyms keys every browser-facing label of the cached snapshots; nil refuses the route.
+	pseudonyms *coworkerupstream.Pseudonymizer
 	mu         sync.RWMutex
 	snapshot   *coworkerupstream.ConnectedAccountsPage
 	complete   bool
@@ -50,6 +53,12 @@ type ConnectedAccountsCache struct {
 	inventoryAttempted           bool
 	inventoryLastAttemptAt       time.Time
 	inventoryLastAttemptComplete bool
+}
+
+// WithPseudonymizer installs the per-install key used for every label in the snapshots.
+func (c *ConnectedAccountsCache) WithPseudonymizer(pseudonyms *coworkerupstream.Pseudonymizer) *ConnectedAccountsCache {
+	c.pseudonyms = pseudonyms
+	return c
 }
 
 // NewConnectedAccountsCache 应用15分钟默认过期阈值；spec 要求阈值可配置，
@@ -139,11 +148,13 @@ type connectedAccountItem struct {
 	Kind     string   `json:"kind"`
 	Models   []string `json:"models"`
 	Disabled bool     `json:"disabled,omitempty"`
+	// authIndex keys the owner-scoped label in the handler; it is never serialized.
+	authIndex string
 }
 
 // composeConnectedAccountItems joins quota rows to inventory rows by auth
 // index. Quota rows without an inventory match are kept, never dropped.
-func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, inventory *connectedInventorySnapshot) ([]connectedAccountItem, bool) {
+func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, inventory *connectedInventorySnapshot, pseudonyms *coworkerupstream.Pseudonymizer) ([]connectedAccountItem, bool) {
 	if inventory == nil {
 		seen := make(map[string]bool)
 		ambiguous := false
@@ -155,8 +166,8 @@ func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, in
 				}
 				seen[quota.JoinAuthIndex] = true
 			}
-			quota.Provider = safeQuotaOnlyProvider(quota.Provider)
-			items = append(items, connectedAccountItem{ConnectedAccount: quota, Kind: connectedInventoryKindAuth, Models: []string{}})
+			quota.Provider = safeQuotaOnlyProvider(quota.Provider, pseudonyms)
+			items = append(items, connectedAccountItem{ConnectedAccount: quota, Kind: connectedInventoryKindAuth, Models: []string{}, authIndex: quota.JoinAuthIndex})
 		}
 		return items, ambiguous
 	}
@@ -192,7 +203,7 @@ func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, in
 	used := make([]bool, len(quotas))
 	items := make([]connectedAccountItem, 0, len(inventory.entries)+len(quotas))
 	for _, entry := range inventory.entries {
-		item := connectedAccountItem{Kind: entry.Kind, Models: entry.Models, Disabled: entry.Disabled}
+		item := connectedAccountItem{Kind: entry.Kind, Models: entry.Models, Disabled: entry.Disabled, authIndex: entry.AuthIndex}
 		if index, matched := quotaByIndex[entry.AuthIndex]; matched && quotaCounts[entry.AuthIndex] == 1 && inventoryCounts[entry.AuthIndex] == 1 && !used[index] {
 			used[index] = true
 			item.ConnectedAccount = quotas[index]
@@ -212,19 +223,30 @@ func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, in
 		if used[index] {
 			continue
 		}
-		quota.Provider = safeQuotaOnlyProvider(quota.Provider)
-		items = append(items, connectedAccountItem{ConnectedAccount: quota, Kind: connectedInventoryKindAuth, Models: []string{}})
+		quota.Provider = safeQuotaOnlyProvider(quota.Provider, pseudonyms)
+		items = append(items, connectedAccountItem{ConnectedAccount: quota, Kind: connectedInventoryKindAuth, Models: []string{}, authIndex: quota.JoinAuthIndex})
 	}
 	return items, ambiguous
 }
 
-func safeQuotaOnlyProvider(provider string) string {
-	switch provider {
-	case "claude", "anthropic", "codex", "openai", "gemini", "gemini-cli", "antigravity", "qwen", "iflow", "kimi", "kimi-ai", "kimi-code", "meta", "vertex", "vertex-ai", "openai-compatibility":
+// coworkerQuotaProviderTypes are the provider names shown as-is to coworkers. The
+// CPA built-in types come from the executor baseline (sdk/cliproxy/service_executors.go),
+// its dispatch cases, the constant package, and the OAuth file types the parser maps
+// natively. The last four names stay from the earlier allow list; CPA core has no
+// built-in executor for them.
+var coworkerQuotaProviderTypes = map[string]bool{
+	"codex": true, "claude": true, "gemini": true, "gemini-interactions": true, "google-ultra": true,
+	"vertex": true, "aistudio": true, "antigravity": true, "kimi": true, "kimi-ai": true, "kimi.ai": true,
+	"kimi.com": true, "xai": true, "copilot": true, "devin": true, "meta": true,
+	"openai-compatibility": true, "openai": true, "anthropic": true, "gemini-cli": true,
+	"qwen": true, "iflow": true, "kimi-code": true, "vertex-ai": true,
+}
+
+func safeQuotaOnlyProvider(provider string, pseudonyms *coworkerupstream.Pseudonymizer) string {
+	if coworkerQuotaProviderTypes[provider] {
 		return provider
-	default:
-		return coworkerupstream.PseudonymFor(provider, "quota-provider")
 	}
+	return pseudonyms.Label("provider", provider)
 }
 
 type connectedAccountsState struct {
@@ -257,6 +279,10 @@ func (c *ConnectedAccountsCache) current() connectedAccountsState {
 // (ref: DL-007)
 func coworkerConnectedAccounts(cache *ConnectedAccountsCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if cache.pseudonyms == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "connected accounts unavailable"})
+			return
+		}
 		state := cache.current()
 		inventoryState := cache.currentInventory()
 		refresh := gin.H{"attempted": state.attempted}
@@ -278,7 +304,14 @@ func coworkerConnectedAccounts(cache *ConnectedAccountsCache) gin.HandlerFunc {
 		if state.snapshot != nil {
 			quotas = state.snapshot.Items
 		}
-		items, ambiguous := composeConnectedAccountItems(quotas, inventoryState.snapshot)
+		items, ambiguous := composeConnectedAccountItems(quotas, inventoryState.snapshot, cache.pseudonyms)
+		owner, _ := coworkerOwnerFromContext(c.Request.Context())
+		for index := range items {
+			// Rows with an auth index take the same owner-scoped name as the event and session panels.
+			if items[index].authIndex != "" {
+				items[index].Pseudonym = cache.pseudonyms.Source(owner, items[index].authIndex)
+			}
+		}
 		response := gin.H{
 			"items":                items,
 			"total":                len(items),
@@ -347,6 +380,9 @@ func refreshConnectedAccountsOnce(ctx context.Context, upstream *coworkerupstrea
 // complete CPA round. The Credit Manager routing strategy is best-effort: its
 // failure omits routing-dependent output but keeps the inventory complete.
 func refreshConnectedInventoryOnce(ctx context.Context, source ConnectedInventorySource, upstream *coworkerupstream.Client, cache *ConnectedAccountsCache) error {
+	if cache.pseudonyms == nil {
+		return errors.New("connected inventory requires a pseudonym key")
+	}
 	inventory, err := source.FetchConnectedInventory(ctx)
 	if err != nil {
 		cache.recordFailedInventoryAttempt()
@@ -363,7 +399,7 @@ func refreshConnectedInventoryOnce(ctx context.Context, source ConnectedInventor
 			routingStrategy = strategy
 		}
 	}
-	snapshot := buildConnectedInventorySnapshot(inventory, routingStrategy)
+	snapshot := buildConnectedInventorySnapshot(inventory, routingStrategy, cache.pseudonyms)
 	snapshot.strategyIncomplete = strategyIncomplete
 	if strategyIncomplete {
 		snapshot.routingStrategy = "unknown"

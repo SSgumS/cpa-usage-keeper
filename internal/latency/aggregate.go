@@ -71,6 +71,11 @@ func BuildRows(events []entities.UsageEvent, now time.Time) ([]entities.UsageLat
 		}
 		timestamp := timeutil.NormalizeStorageTime(event.Timestamp)
 		apiGroupKey := activity.NormalizeAPIGroupKey(event.APIGroupKey)
+		// Sample by main's id: a coworker copy keeps main's id in source_event_id, so both sides keep the same requests.
+		sampleKey := event.ID
+		if event.SourceEventID != nil && *event.SourceEventID > 0 {
+			sampleKey = *event.SourceEventID
+		}
 		hourStart := localHourStart(timestamp)
 		dayStart := time.Date(timestamp.Year(), timestamp.Month(), timestamp.Day(), 0, 0, 0, 0, timestamp.Location())
 		for _, key := range []aggregateKey{
@@ -89,7 +94,7 @@ func BuildRows(events []entities.UsageEvent, now time.Time) ([]entities.UsageLat
 				builder = &aggregateRowBuilder{TTFTSketch: NewSketch(), LatencySketch: NewSketch(), SamplePoints: NewSampleSet()}
 				builders[key] = builder
 			}
-			if err := builder.add(event.ID, *event.TTFTMS, event.LatencyMS); err != nil {
+			if err := builder.add(sampleKey, *event.TTFTMS, event.LatencyMS); err != nil {
 				return nil, fmt.Errorf("build latency row for event %d: %w", event.ID, err)
 			}
 		}

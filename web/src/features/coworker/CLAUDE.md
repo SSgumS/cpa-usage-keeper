@@ -11,7 +11,7 @@
 | `accountsRouting.ts` | Pure routing-tier, strategy, and account-kind helpers | Changing how routing data is normalized |
 | `coworkerApi.ts` | Personal quota and connected-account requests | Changing personal page data |
 | `useCoworkerResource.ts` | Resource polling and cancellation | Changing refresh behavior |
-| `shared.tsx` | Shared display helpers and sync freshness | Changing status presentation |
+| `shared.tsx` | Shared display helpers, `SyncFreshnessBanner`, and its detailed admin variant fed by `adminSyncFreshness` (tables, last error class, price age) | Changing coworker or admin sync status presentation |
 | `README.md` | Ownership, freshness, quotas and configured routing shares | Checking view constraints |
 
 ## Subdirectories

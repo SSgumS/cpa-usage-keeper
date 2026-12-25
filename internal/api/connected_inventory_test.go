@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,24 @@ import (
 )
 
 func intPointer(value int) *int { return &value }
+
+var testConnectedPseudonyms = mustTestPseudonymizer()
+
+func mustTestPseudonymizer() *coworkerupstream.Pseudonymizer {
+	pseudonyms, err := coworkerupstream.NewPseudonymizer([]byte(strings.Repeat("t", 32)))
+	if err != nil {
+		panic(err)
+	}
+	return pseudonyms
+}
+
+func composeTestConnectedAccounts(quotas []coworkerupstream.ConnectedAccount, inventory *connectedInventorySnapshot) ([]connectedAccountItem, bool) {
+	return composeConnectedAccountItems(quotas, inventory, testConnectedPseudonyms)
+}
+
+func buildTestConnectedSnapshot(inventory cpa.ConnectedInventory, routingStrategy string) connectedInventorySnapshot {
+	return buildConnectedInventorySnapshot(inventory, routingStrategy, testConnectedPseudonyms)
+}
 
 func weightedInventory(groups ...cpa.InventoryProviderGroup) cpa.ConnectedInventory {
 	return cpa.ConnectedInventory{ProviderGroups: groups, CPAStrategy: connectedCPAWeightedRoundRobin}
@@ -43,7 +63,7 @@ func TestCompatibleCredentialWeightSplitsAcrossDistinctTargets(t *testing.T) {
 		Keys: []cpa.InventoryProviderKey{{AuthIndex: "k1", Weight: intPointer(10)}},
 	})
 
-	snapshot := buildConnectedInventorySnapshot(inventory, connectedRoutingStrategyCPANative)
+	snapshot := buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative)
 	backends := tierBackendsFor(t, snapshot, "low")
 
 	if len(backends) != 2 {
@@ -70,7 +90,7 @@ func TestLowerPriorityTargetsAreStandbyWithZeroShare(t *testing.T) {
 		},
 	)
 
-	backends := tierBackendsFor(t, buildConnectedInventorySnapshot(inventory, connectedRoutingStrategyCPANative), "med")
+	backends := tierBackendsFor(t, buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative), "med")
 
 	if len(backends) != 2 {
 		t.Fatalf("backends = %+v, want active and standby", backends)
@@ -97,7 +117,7 @@ func TestNegativePriorityGroupIsStillEligibleWhenHighest(t *testing.T) {
 		},
 	)
 
-	backends := tierBackendsFor(t, buildConnectedInventorySnapshot(inventory, connectedRoutingStrategyCPANative), "high")
+	backends := tierBackendsFor(t, buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative), "high")
 
 	if backends[0].Provider != "claude" || backends[0].Share != 1 || backends[0].Standby {
 		t.Fatalf("active = %+v, want claude at -3 as highest priority", backends[0])
@@ -111,7 +131,7 @@ func TestTiersComputedWhenRoutingStrategyIsNotCPANative(t *testing.T) {
 		Keys:   []cpa.InventoryProviderKey{{AuthIndex: "k1"}},
 	})
 
-	snapshot := buildConnectedInventorySnapshot(inventory, "round-robin")
+	snapshot := buildTestConnectedSnapshot(inventory, "round-robin")
 
 	if len(tierBackendsFor(t, snapshot, "low")) != 1 {
 		t.Fatalf("tiers = %+v, want configured shares", snapshot.tiers)
@@ -128,7 +148,7 @@ func TestOtherTiersSurviveUndeterminableAlias(t *testing.T) {
 		Keys: []cpa.InventoryProviderKey{{AuthIndex: "k1"}},
 	})
 
-	snapshot := buildConnectedInventorySnapshot(inventory, connectedRoutingStrategyCPANative)
+	snapshot := buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative)
 
 	if high := tierBackendsFor(t, snapshot, "high"); len(high) != 1 || high[0].Model != "" {
 		t.Fatalf("high = %+v, want unresolved target", high)
@@ -136,7 +156,7 @@ func TestOtherTiersSurviveUndeterminableAlias(t *testing.T) {
 }
 
 func TestAbsentProviderSectionsStillProduceEmptyTiers(t *testing.T) {
-	snapshot := buildConnectedInventorySnapshot(weightedInventory(), connectedRoutingStrategyCPANative)
+	snapshot := buildTestConnectedSnapshot(weightedInventory(), connectedRoutingStrategyCPANative)
 
 	if len(snapshot.tiers) != len(connectedTierAliases) {
 		t.Fatalf("tiers = %+v, want one entry per alias even with no providers", snapshot.tiers)
@@ -155,13 +175,13 @@ func TestQuotaRowsJoinByAuthIndexAndUnmatchedQuotasAreKept(t *testing.T) {
 			{ID: "a-2", AuthIndex: "idx-2", Provider: "codex", Status: "active", Disabled: true},
 		},
 	}
-	snapshot := buildConnectedInventorySnapshot(inventory, "")
+	snapshot := buildTestConnectedSnapshot(inventory, "")
 	quotas := []coworkerupstream.ConnectedAccount{
 		{Pseudonym: "acct-quota-1", Provider: "claude", Status: "ok", JoinAuthIndex: "idx-1"},
 		{Pseudonym: "acct-orphan", Provider: "gemini", Status: "ok", JoinAuthIndex: "idx-9"},
 	}
 
-	items, ambiguous := composeConnectedAccountItems(quotas, &snapshot)
+	items, ambiguous := composeTestConnectedAccounts(quotas, &snapshot)
 	if ambiguous {
 		t.Fatal("unexpected ambiguous join")
 	}
@@ -189,7 +209,7 @@ func TestOAuthAliasRegistrationAndUnresolvedTarget(t *testing.T) {
 			{Channel: "claude", Alias: "med", Name: "other"},
 		},
 	}
-	snapshot := buildConnectedInventorySnapshot(inventory, "")
+	snapshot := buildTestConnectedSnapshot(inventory, "")
 	low := tierBackendsFor(t, snapshot, "low")
 	high := tierBackendsFor(t, snapshot, "high")
 	if len(low) != 1 || low[0].Model != "sonnet" || len(high) != 1 || high[0].Model != "" || len(tierBackendsFor(t, snapshot, "med")) != 0 {
@@ -199,7 +219,7 @@ func TestOAuthAliasRegistrationAndUnresolvedTarget(t *testing.T) {
 
 func TestRegisteredAliasWithoutMappingIsUnresolved(t *testing.T) {
 	inventory := cpa.ConnectedInventory{Auths: []cpa.InventoryAuth{{ID: "id-one", Provider: "claude", Models: []string{"low", "devin/model-s"}}}}
-	low := tierBackendsFor(t, buildConnectedInventorySnapshot(inventory, ""), "low")
+	low := tierBackendsFor(t, buildTestConnectedSnapshot(inventory, ""), "low")
 	if len(low) != 1 || low[0].Model != "" {
 		t.Fatalf("low = %+v", low)
 	}
@@ -207,7 +227,7 @@ func TestRegisteredAliasWithoutMappingIsUnresolved(t *testing.T) {
 
 func TestInventoryLabelsRejectPrivateAndUnsafeValues(t *testing.T) {
 	inventory := cpa.ConnectedInventory{Auths: []cpa.InventoryAuth{{ID: "private-name", AuthIndex: "private-index", Name: "credential.json", Provider: "https://bad.example", Status: "error leaked", Models: []string{"private-name", "sk-secret", "user@example.com", "/etc/passwd", "org/model(medium)"}}}}
-	snapshot := buildConnectedInventorySnapshot(inventory, "https://secret")
+	snapshot := buildTestConnectedSnapshot(inventory, "https://secret")
 	entry := snapshot.entries[0]
 	if entry.Provider == "https://bad.example" || entry.Status != "unknown" || snapshot.routingStrategy != "unknown" || len(entry.Models) != 1 || entry.Models[0] != "org/model(medium)" {
 		t.Fatalf("unsafe projection: %+v", snapshot)
@@ -215,14 +235,14 @@ func TestInventoryLabelsRejectPrivateAndUnsafeValues(t *testing.T) {
 }
 
 func TestIncompleteModelsOmitShares(t *testing.T) {
-	snapshot := buildConnectedInventorySnapshot(cpa.ConnectedInventory{ModelsIncomplete: true}, "")
+	snapshot := buildTestConnectedSnapshot(cpa.ConnectedInventory{ModelsIncomplete: true}, "")
 	if snapshot.tiers != nil || !snapshot.modelsIncomplete {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
 }
 
 func TestIncompleteInventoryRetainsCompleteSnapshot(t *testing.T) {
-	cache := NewConnectedAccountsCache(time.Minute)
+	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
 	complete := connectedInventorySnapshot{fetchedAt: time.Now().Add(-2 * time.Minute), entries: []connectedInventoryEntry{{Provider: "original"}}}
 	partial := connectedInventorySnapshot{fetchedAt: time.Now(), modelsIncomplete: true, entries: []connectedInventoryEntry{{Provider: "partial"}}}
 	cache.replaceInventoryIfComplete(complete)
@@ -231,7 +251,7 @@ func TestIncompleteInventoryRetainsCompleteSnapshot(t *testing.T) {
 	if state.lastAttemptComplete || !state.stale || state.snapshot.entries[0].Provider != "original" {
 		t.Fatalf("state = %+v, snapshot = %+v", state, state.snapshot)
 	}
-	cold := NewConnectedAccountsCache(time.Minute)
+	cold := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
 	cold.replaceInventoryIfComplete(partial)
 	if state := cold.currentInventory(); state.snapshot == nil || state.lastAttemptComplete {
 		t.Fatalf("cold state = %+v", state)
@@ -249,7 +269,7 @@ func TestDuplicateJoinIndicesRemainUnjoined(t *testing.T) {
 		{"inventory", []connectedInventoryEntry{{Kind: connectedInventoryKindAuth, AuthIndex: "x", Pseudonym: "inventory1"}, {Kind: connectedInventoryKindAuth, AuthIndex: "x", Pseudonym: "inventory2"}}, []coworkerupstream.ConnectedAccount{{JoinAuthIndex: "x", Pseudonym: "quota"}}, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			items, ambiguous := composeConnectedAccountItems(tc.quotas, &connectedInventorySnapshot{entries: tc.entries})
+			items, ambiguous := composeTestConnectedAccounts(tc.quotas, &connectedInventorySnapshot{entries: tc.entries})
 			if !ambiguous || len(items) != tc.count || items[0].Pseudonym != tc.entries[0].Pseudonym {
 				t.Fatalf("items=%+v ambiguous=%v", items, ambiguous)
 			}
@@ -258,11 +278,12 @@ func TestDuplicateJoinIndicesRemainUnjoined(t *testing.T) {
 }
 
 func TestConnectedResponseReportsStaleInventoryAndAmbiguousJoin(t *testing.T) {
-	cache := NewConnectedAccountsCache(time.Minute)
+	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
 	cache.replaceIfComplete(coworkerupstream.ConnectedAccountsPage{FetchedAt: time.Now(), Items: []coworkerupstream.ConnectedAccount{{JoinAuthIndex: "x"}, {JoinAuthIndex: "x"}}})
 	cache.replaceInventoryIfComplete(connectedInventorySnapshot{fetchedAt: time.Now().Add(-2 * time.Minute), entries: []connectedInventoryEntry{{Kind: connectedInventoryKindAuth, AuthIndex: "x"}}, strategyIncomplete: true, routingStrategy: "unknown"})
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/v1/coworker/connected-accounts", nil)
 	coworkerConnectedAccounts(cache)(ctx)
 	var body map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
@@ -274,7 +295,7 @@ func TestConnectedResponseReportsStaleInventoryAndAmbiguousJoin(t *testing.T) {
 }
 
 func TestFailedStrategyKeepsPriorValueWithoutDiscardingCards(t *testing.T) {
-	cache := NewConnectedAccountsCache(time.Minute)
+	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
 	cache.replaceInventoryIfComplete(connectedInventorySnapshot{routingStrategy: "cpa-native"})
 	cache.replaceInventoryIfComplete(connectedInventorySnapshot{routingStrategy: "unknown", strategyIncomplete: true, entries: []connectedInventoryEntry{{Provider: "new"}}})
 	state := cache.currentInventory()
@@ -286,7 +307,7 @@ func TestFailedStrategyKeepsPriorValueWithoutDiscardingCards(t *testing.T) {
 func TestUniqueProviderQuotaJoinKeepsInventoryIdentity(t *testing.T) {
 	snapshot := connectedInventorySnapshot{entries: []connectedInventoryEntry{{Kind: connectedInventoryKindAIProvider, Provider: "openai-compatibility/acct-123", Pseudonym: "inventory", AuthIndex: "index", Models: []string{"model"}}}}
 	quotas := []coworkerupstream.ConnectedAccount{{Pseudonym: "quota", Provider: "private-name", JoinAuthIndex: "index", Windows: []coworkerupstream.ConnectedQuotaWindow{{ID: "window"}}}}
-	items, ambiguous := composeConnectedAccountItems(quotas, &snapshot)
+	items, ambiguous := composeTestConnectedAccounts(quotas, &snapshot)
 	if ambiguous || len(items) != 1 || items[0].Provider != snapshot.entries[0].Provider || items[0].Kind != connectedInventoryKindAIProvider || len(items[0].Windows) != 1 || items[0].Pseudonym != "quota" {
 		t.Fatalf("items=%+v ambiguous=%v", items, ambiguous)
 	}
@@ -295,7 +316,7 @@ func TestUniqueProviderQuotaJoinKeepsInventoryIdentity(t *testing.T) {
 func TestQuotaOnlyProviderDoesNotExposePrivateName(t *testing.T) {
 	quotas := []coworkerupstream.ConnectedAccount{{Provider: "private-name"}, {Provider: "gemini"}}
 	for _, snapshot := range []*connectedInventorySnapshot{nil, {}} {
-		items, ambiguous := composeConnectedAccountItems(quotas, snapshot)
+		items, ambiguous := composeTestConnectedAccounts(quotas, snapshot)
 		if ambiguous || len(items) != 2 || items[0].Provider == "private-name" || items[1].Provider != "gemini" {
 			t.Fatalf("items=%+v ambiguous=%v", items, ambiguous)
 		}

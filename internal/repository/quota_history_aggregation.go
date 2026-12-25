@@ -256,7 +256,7 @@ func AdvanceQuotaHistoryDirtyCursorWithDefer(ctx context.Context, db *gorm.DB, n
 		for start := 0; start < len(affectedCycleIDs); start += quotaCycleUpdateIDBatchSize {
 			end := min(start+quotaCycleUpdateIDBatchSize, len(affectedCycleIDs))
 			if err := tx.Model(&entities.QuotaCycle{}).
-				Where("id IN ?", affectedCycleIDs[start:end]).
+				Where("id IN ?", affectedCycleIDs[start:end]).Omit(quotaCycleStampOmit(ctx)...).
 				Updates(map[string]any{
 					"dirty":         true,
 					"dirty_version": gorm.Expr("dirty_version + 1"),
@@ -680,6 +680,26 @@ func addQuotaCycleUsageTotals(target *QuotaCycleUsageTotals, event codexQuotaEff
 	return nil
 }
 
+type quotaCycleStampSuppressedKey struct{}
+
+// WithQuotaCycleStampSuppressed marks quota writes on a coworker install. Its quota rows copy
+// main, and the mirror compares main's updated_at as the change signal, so local aggregation
+// must not move it.
+func WithQuotaCycleStampSuppressed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, quotaCycleStampSuppressedKey{}, true)
+}
+
+// quotaCycleStampOmit names updated_at for gorm Omit while stamps are suppressed.
+func quotaCycleStampOmit(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	if suppressed, _ := ctx.Value(quotaCycleStampSuppressedKey{}).(bool); suppressed {
+		return []string{"updated_at"}
+	}
+	return nil
+}
+
 // ApplyComputedQuotaCycleUsage 在短 Writer 事务内核对 boundary_version 后回写周期与下降段统计。
 // clearCostStale 为 false（日常任务）时绝不清除 cost_stale，仅当 dirty_version 未变时清除 dirty。
 func ApplyComputedQuotaCycleUsage(ctx context.Context, db *gorm.DB, computed QuotaCycleComputedUsage, now time.Time, clearCostStale bool) (bool, error) {
@@ -704,7 +724,7 @@ func ApplyComputedQuotaCycleUsage(ctx context.Context, db *gorm.DB, computed Quo
 				updates["dirty"] = gorm.Expr("CASE WHEN dirty_version = ? THEN 0 ELSE 1 END", computed.DirtyVersion)
 			}
 			res := tx.Model(&entities.QuotaCycle{}).
-				Where("id = ? AND boundary_version = ?", computed.CycleID, computed.BoundaryVersion).
+				Where("id = ? AND boundary_version = ?", computed.CycleID, computed.BoundaryVersion).Omit(quotaCycleStampOmit(ctx)...).
 				Updates(updates)
 			if res.Error != nil {
 				return fmt.Errorf("clear stale flag on beyond-retention quota cycle %d: %w", computed.CycleID, res.Error)
@@ -739,7 +759,7 @@ func ApplyComputedQuotaCycleUsage(ctx context.Context, db *gorm.DB, computed Quo
 		}
 
 		res := tx.Model(&entities.QuotaCycle{}).
-			Where("id = ? AND boundary_version = ?", computed.CycleID, computed.BoundaryVersion).
+			Where("id = ? AND boundary_version = ?", computed.CycleID, computed.BoundaryVersion).Omit(quotaCycleStampOmit(ctx)...).
 			Updates(updates)
 		if res.Error != nil {
 			return fmt.Errorf("update persisted quota cycle %d usage: %w", computed.CycleID, res.Error)
@@ -765,7 +785,7 @@ func ApplyComputedQuotaCycleUsage(ctx context.Context, db *gorm.DB, computed Quo
 				"updated_at":                        formattedNow,
 			}
 			if err := tx.Model(&entities.QuotaPercentSegment{}).
-				Where("id = ? AND cycle_id = ?", seg.SegmentID, computed.CycleID).
+				Where("id = ? AND cycle_id = ?", seg.SegmentID, computed.CycleID).Omit(quotaCycleStampOmit(ctx)...).
 				Updates(segUpdates).Error; err != nil {
 				return fmt.Errorf("update persisted quota segment %d usage: %w", seg.SegmentID, err)
 			}

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository"
+	"cpa-usage-keeper/internal/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -834,5 +836,69 @@ func TestCoworkerNoRawKeyInSQLiteAfterLogin(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// viewerKeyProviderStub answers the key lookup a viewer session needs. The coworker
+// renumbers keys, so an incumbent session pointing at id 42 must not resolve to a row.
+type viewerKeyProviderStub struct {
+	service.CPAAPIKeyProvider
+	row entities.CPAAPIKey
+}
+
+func (s viewerKeyProviderStub) FindActiveCPAAPIKeyByID(_ context.Context, id int64) (entities.CPAAPIKey, error) {
+	if id != s.row.ID {
+		return entities.CPAAPIKey{}, fmt.Errorf("unexpected key id %d", id)
+	}
+	return s.row, nil
+}
+
+func TestCoworkerInstallRefusesAPIKeyViewerSessions(t *testing.T) {
+	sessions := auth.NewSessionManager(time.Hour)
+	viewerToken, _, err := sessions.CreateAPIKeyViewer(42)
+	if err != nil {
+		t.Fatalf("create viewer session: %v", err)
+	}
+	adminToken, _, err := sessions.CreateWithSource(auth.SessionSourceStandard)
+	if err != nil {
+		t.Fatalf("create admin session: %v", err)
+	}
+	config := AuthConfig{Enabled: true, LoginPassword: "secret", SessionTTL: time.Hour, CoworkerInstall: true}
+	handler := newCoworkerTestHandler(config, sessions, &fakeCoworkerRevalidator{valid: true}, time.Minute)
+	handler.setCPAAPIKeyProvider(viewerKeyProviderStub{row: entities.CPAAPIKey{ID: 42, KeyAlias: "someone-else"}})
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	handler.registerRoutes(router.Group("/auth"))
+	router.GET("/viewer-probe", handler.apiKeyViewerMiddleware(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	cookieName := handler.config.standardCookieName()
+	viewerCookie := &http.Cookie{Name: cookieName, Value: viewerToken}
+	adminCookie := &http.Cookie{Name: cookieName, Value: adminToken}
+
+	session := serveCoworkerRequest(router, http.MethodGet, "/auth/session", "", viewerCookie)
+	var answer sessionResponse
+	if err := json.Unmarshal(session.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("decode session response %q: %v", session.Body.String(), err)
+	}
+	if answer.Authenticated || answer.APIKey != nil {
+		t.Fatalf("viewer session on coworker install answered as authenticated: %s", session.Body.String())
+	}
+	probe := serveCoworkerRequest(router, http.MethodGet, "/viewer-probe", "", viewerCookie)
+	if probe.Code != http.StatusUnauthorized {
+		t.Fatalf("viewer probe on coworker install = %d, want 401", probe.Code)
+	}
+	if _, ok := sessions.Get(viewerToken); ok {
+		t.Fatal("refused viewer session was not revoked")
+	}
+
+	admin := serveCoworkerRequest(router, http.MethodGet, "/auth/session", "", adminCookie)
+	var adminAnswer sessionResponse
+	if err := json.Unmarshal(admin.Body.Bytes(), &adminAnswer); err != nil {
+		t.Fatalf("decode admin session response %q: %v", admin.Body.String(), err)
+	}
+	if !adminAnswer.Authenticated {
+		t.Fatalf("admin session lost on coworker install: %s", admin.Body.String())
 	}
 }

@@ -109,7 +109,7 @@ export function useQuotaCache({ enabled, authIndexes, onAuthRequired }: UseQuota
           error: item.status === 'failed' ? quotaRefreshDisplayError(item.error) : undefined,
         } : {}
         if (item?.status === 'completed' && item.quota) {
-          quotas[authIndex] = item.quota
+          quotas[authIndex] = { ...item.quota, refreshed_at: item.refreshed_at }
         }
       }
       setSnapshot((current) => applyQuotaUpdates(current, states, quotas, 'cache'))

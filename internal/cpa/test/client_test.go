@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,9 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	"cpa-usage-keeper/internal/cpa/dto/apicall"
 )
@@ -522,22 +526,119 @@ func TestFetchModelsUsesExternalAPIKeyAndParsesOpenAICompatibleResponse(t *testi
 	}
 }
 
-func TestFetchModelsDoesNotUseProviderEndpointsWhenCPAManagementAPIKeysAreMissing(t *testing.T) {
+// CPA serves /v1/models without a key. Any unusable key list (empty, blank,
+// failed, or undecodable) must fall back to an unauthenticated catalog request
+// rather than failing the catalog.
+func TestFetchModelsWithoutUsableKeyListRequestsCatalogUnauthenticated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keyStatus int
+		keyBody   string
+	}{
+		{"empty key list", http.StatusOK, `[]`},
+		{"blank keys only", http.StatusOK, `["", "   "]`},
+		{"key list not found", http.StatusNotFound, `{"error":"not found"}`},
+		{"key list unavailable", http.StatusServiceUnavailable, `{"error":"unavailable"}`},
+		{"key list invalid JSON", http.StatusOK, `not-json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v8/management/config/access/api-keys":
+					w.WriteHeader(tc.keyStatus)
+					_, _ = w.Write([]byte(tc.keyBody))
+				case "/v1/models":
+					if got := r.Header.Get("Authorization"); got != "" {
+						t.Errorf("catalog request must carry no Authorization header, got %q", got)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"claude-sonnet","object":"model","owned_by":"anthropic"}]}`))
+				default:
+					t.Errorf("FetchModels should not request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "management-secret", 2*time.Second, false).WithKeylessModelsFallback(true)
+			result, err := client.FetchModels(context.Background())
+			if err != nil {
+				t.Fatalf("FetchModels returned error: %v", err)
+			}
+			if result.StatusCode != http.StatusOK || len(result.Payload.Data) != 1 {
+				t.Fatalf("unexpected catalog result: status=%d payload=%#v", result.StatusCode, result.Payload)
+			}
+		})
+	}
+}
+
+// A failed management key list still lets the catalog load anonymously, but the
+// reason must reach the log. The management key must never appear in the log.
+func TestFetchModelsLogsKeyListFailureWithoutSecrets(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v8/management/config/access/api-keys":
-			_, _ = w.Write([]byte(`[]`))
-		case "/v8/management/config/api-keys/claude", "/v8/management/config/api-keys/codex", "/v8/management/config/api-keys/openai-compatibility", "/v1/models":
-			t.Errorf("FetchModels should not request %s when CPA management API keys are missing", r.URL.Path)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "management-secret", 2*time.Second, false)
-	if _, err := client.FetchModels(context.Background()); err == nil {
-		t.Fatal("expected missing CPA management API keys error")
+	client := NewClient(server.URL, "management-secret", 2*time.Second, false).WithKeylessModelsFallback(true)
+	if _, err := client.FetchModels(context.Background()); err != nil {
+		t.Fatalf("FetchModels returned error: %v", err)
+	}
+	logged := false
+	for _, entry := range hook.AllEntries() {
+		rendered := entry.Message + " " + fmt.Sprint(entry.Data)
+		if strings.Contains(rendered, "management-secret") {
+			t.Fatalf("log leaks the management key: %s", rendered)
+		}
+		if entry.Level == logrus.WarnLevel && strings.Contains(fmt.Sprint(entry.Data["error"]), "status 503") {
+			logged = true
+		}
+	}
+	if !logged {
+		t.Fatalf("key list failure was not logged; entries=%d", len(hook.AllEntries()))
+	}
+}
+
+// On an incumbent install a key list that cannot be read, or holds no usable key, is
+// an error: the catalog request is not sent anonymously. The keyless fallback is
+// coworker-only.
+func TestFetchModelsKeyListFailureIsErrorOnIncumbent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keyStatus int
+		keyBody   string
+	}{
+		{"key list unavailable", http.StatusServiceUnavailable, `{"error":"unavailable"}`},
+		{"key list not found", http.StatusNotFound, `{"error":"not found"}`},
+		{"empty key list", http.StatusOK, `[]`},
+		{"blank keys only", http.StatusOK, `["", "   "]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v8/management/config/access/api-keys":
+					w.WriteHeader(tc.keyStatus)
+					_, _ = w.Write([]byte(tc.keyBody))
+				default:
+					t.Errorf("catalog must not be requested after a failed key list, got %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "management-secret", 2*time.Second, false)
+			if _, err := client.FetchModels(context.Background()); err == nil {
+				t.Fatal("FetchModels succeeded without a readable key list on an incumbent install")
+			}
+		})
 	}
 }
 
@@ -549,6 +650,7 @@ func TestFetchModelsRejectsInvalidResponses(t *testing.T) {
 	}{
 		{"bad gateway", http.StatusBadGateway, `{"error":"unavailable"}`},
 		{"redirect", http.StatusFound, `{"object":"list","data":[]}`},
+		{"rejected key", http.StatusUnauthorized, `{"error":"invalid api key"}`},
 		{"invalid JSON", http.StatusOK, `not-json`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

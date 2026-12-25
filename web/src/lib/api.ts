@@ -1,3 +1,4 @@
+import type { CoworkerModelsResponse } from './coworkerUsageApi'
 import { type AnalysisLatencyDiagnostics, type AnalysisResponse, type CredentialsManagementResponse, type AuthManagedSessionsResponse, type AuthSessionResponse, type CodexQuotaHistoryResponse, type QuotaCyclePlan, type CpaApiKeyDisplayItem, type CpaApiKeyOptionsResponse, type CpaApiKeySettingsResponse, type CpaApiKeysResponse, type ErrorEventsResponse, type OverviewRealtimeBlock, type OverviewRealtimeWindow, type PricingSyncSource, type QuotaAutoRefreshSettings, type StatusResponse, type SubscriptionQuotaAnalysisResponse, type UpdateCheckResponse, type UsageActivityRequest, type UsageActivityResponse, type UsageEventModelFilterOptionsResponse, type UsageEventRequestLogResponse, type UsageEventSourceFilterOptionsResponse, type UsageEventsImportResponse, type UsageRangeRequest, type UsageIdentitiesPageResponse, type UsageIdentitiesResponse, type UsageEventsResponse, type UsageSessionsResponse, type UsageIdentity, type UsageIdentityAuthType, type UsageOverviewComparisons, type UsageOverviewResponse, type UsageQuotaCacheResponse, type UsageQuotaInspectionStatusResponse, type UsageQuotaRefreshResponse, type UsageQuotaRefreshTaskResponse, type UsageQuotaResetCreditsResponse, type UsageQuotaResetResponse, type UsageQuotaResetSelection, type VersionResponse } from './types'
 import type { DeletePricingModelResponse, ModelPricingConfig, PricingErrorResponse, PricingFieldError, PricingModelOptionsResponse, PricingModelsResponse, PricingRecalculationOptions, PricingRecalculationTask, PricingSyncApplyRequest, PricingSyncApplyResponse, PricingSyncFetchResponse, SavePricingModelResponse, StartPricingRecalculationRequest, StartPricingRecalculationResponse, UsageIdentityModelsRange, UsageIdentityModelsResponse, UsageSubscriptionBillingInput, UsageSubscriptionBillingRenewResponse, UsageSubscriptionBillingSnapshot } from './types'
 import { isCPAMCEmbed } from '@/embed/cpamcEmbed'
@@ -1209,7 +1210,8 @@ export interface AvailableModel {
 }
 
 // 当前 CPA 目录与价格编辑器的历史模型候选分开读取。
-export async function fetchAvailableModels(signal?: AbortSignal): Promise<{ object: string; data: AvailableModel[] }> {
+// A coworker install adds `prices` (Credit Manager rates) to the same answer; main omits it.
+export async function fetchAvailableModels(signal?: AbortSignal): Promise<{ object: string; data: AvailableModel[]; prices?: CoworkerModelsResponse['prices'] }> {
   const response = await apiFetch(apiPath('/models'), { signal, cache: 'no-store' })
   if (!response.ok) await parseApiError(response, `Failed to load available models: ${response.status}`)
   return response.json()

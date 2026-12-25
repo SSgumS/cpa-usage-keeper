@@ -16,6 +16,8 @@ func TestAppWiredUsageAggregationRunnerCatchesUpExistingEventsAndStops(t *testin
 	// 准备：先用生产数据库入口写入一个尚未聚合的历史事件，再关闭连接模拟进程重启。
 	databasePath := filepath.Join(t.TempDir(), "app-usage-aggregation-startup.db")
 	cfg := databasePoolTestConfig(t, databasePath)
+	// Identity statistics are copied from main on a coworker install, so the catch-up job is checked on a main install.
+	cfg.MainSQLitePath, cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey = "", "", ""
 	seedDB, err := repository.OpenDatabase(cfg)
 	if err != nil {
 		t.Fatalf("open seed database: %v", err)

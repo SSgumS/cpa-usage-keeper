@@ -34,7 +34,7 @@ func TestForEachPhantomPageStreamsBoundedPages(t *testing.T) {
 			return err
 		}
 		defer tx.Exec(`DROP TABLE reconcile_staged_ids`)
-		return forEachPhantomPage(tx, "usage_events", func(page []entities.UsageEvent) error {
+		return forEachPhantomPage(tx, "usage_events", "usage_events", func(page []entities.UsageEvent) error {
 			pageSizes = append(pageSizes, len(page))
 			total += len(page)
 			return nil

@@ -63,6 +63,12 @@ type UsageAggregationRunnerOptions struct {
 	DebounceInterval           time.Duration
 	QuotaHistoryActiveThrottle time.Duration
 	NowFunc                    func() time.Time
+	// DisableIdentityStatistics stops the identity statistics job. A coworker
+	// copies main's identity statistics, so it must not recount them locally.
+	DisableIdentityStatistics bool
+	// ReadOnlyMirror marks a coworker install whose quota cycles are copies of main.
+	// Local quota aggregation must not stamp updated_at, the change signal the mirror compares.
+	ReadOnlyMirror bool
 }
 
 // UsageAggregationRunner 在一个 goroutine 内公平调度共享 rollups、Identity 与限额历史持久化。
@@ -71,6 +77,8 @@ type UsageAggregationRunner struct {
 	now                        func() time.Time
 	debounceInterval           time.Duration
 	quotaHistoryActiveThrottle time.Duration
+	identityStatisticsDisabled bool
+	readOnlyMirror             bool
 	// workGate 保护普通 turn 的完整 Reader 预读、计算、事务提交和内存状态更新。
 	workGate aggregationWorkGate
 
@@ -137,11 +145,13 @@ func NewUsageAggregationRunnerWithOptions(db *gorm.DB, options UsageAggregationR
 		now = time.Now
 	}
 	return &UsageAggregationRunner{
-		db:                         db,
-		now:                        now,
-		debounceInterval:           debounceInterval,
-		quotaHistoryActiveThrottle: quotaHistoryThrottle,
-		nextKind:                   UsageAggregationKindRollups,
+		db:                          db,
+		now:                         now,
+		debounceInterval:            debounceInterval,
+		quotaHistoryActiveThrottle:  quotaHistoryThrottle,
+		identityStatisticsDisabled:  options.DisableIdentityStatistics,
+		readOnlyMirror:              options.ReadOnlyMirror,
+		nextKind:                    UsageAggregationKindRollups,
 		identityTargetGeneration:    1, // 启动时必须覆盖一次进程启动前已经存在的 identities。
 		quotaHistoryLastComputedAt:  make(map[int64]time.Time),
 		quotaHistoryActiveReleaseAt: make(map[int64]time.Time),
@@ -452,6 +462,9 @@ func (r *UsageAggregationRunner) quotaHistoryRunnableLocked(now time.Time, ignor
 }
 
 func (r *UsageAggregationRunner) identityWorkPendingLocked() bool {
+	if r.identityStatisticsDisabled {
+		return false
+	}
 	return r.identityAfterID != 0 || r.identityScanGeneration < r.identityTargetGeneration
 }
 
@@ -604,6 +617,9 @@ func (r *UsageAggregationRunner) nextRunnableKindLocked(ignoreActiveThrottle boo
 }
 
 func (r *UsageAggregationRunner) runQuotaHistoryTurn(ctx context.Context, writeDB *gorm.DB, _ time.Time, ignoreActiveThrottle bool, observationGen uint64) (processed bool, deferred bool, stillPending bool, retryAfter time.Time, err error) {
+	if r.readOnlyMirror {
+		ctx = repository.WithQuotaCycleStampSuppressed(ctx)
+	}
 	// 1. 先按 usage_events.id 推进标脏游标一页；Reader 预读后、申请唯一 Writer 前先为 CPA inbox 让路。
 	scanRes, err := repository.AdvanceQuotaHistoryDirtyCursorWithDefer(ctx, r.db, r.now(), usageAggregationEventPageSize, func(checkCtx context.Context) (bool, error) {
 		return r.deferForInbox(checkCtx, writeDB)
@@ -764,7 +780,7 @@ func (r *UsageAggregationRunner) runRollupsTurn(ctx context.Context, writeDB *go
 }
 
 func (r *UsageAggregationRunner) runSharedRollupsPage(ctx context.Context, writeDB *gorm.DB, cursor, targetEventID int64, now time.Time) (bool, bool, bool, error) {
-	events, err := repository.LoadUsageAggregationEventPage(ctx, r.db, cursor, targetEventID, usageAggregationEventPageSize)
+	events, err := repository.LoadUsageAggregationEventPageWithSampleKey(ctx, r.db, cursor, targetEventID, usageAggregationEventPageSize)
 	if err != nil {
 		return false, false, false, err
 	}
@@ -883,7 +899,7 @@ func (r *UsageAggregationRunner) runFallbackRollupsPages(ctx context.Context, wr
 		}
 	}
 	if snapshot.LatencyCursor < targetEventID {
-		events, err := repository.LoadUsageAggregationEventPage(ctx, r.db, snapshot.LatencyCursor, targetEventID, usageAggregationEventPageSize)
+		events, err := repository.LoadUsageAggregationEventPageWithSampleKey(ctx, r.db, snapshot.LatencyCursor, targetEventID, usageAggregationEventPageSize)
 		if err != nil {
 			pageErrors = append(pageErrors, err)
 		} else if len(events) == 0 {

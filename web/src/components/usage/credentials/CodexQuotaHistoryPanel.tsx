@@ -79,6 +79,8 @@ const QUOTA_REMAINING_AREA_STOPS = {
 interface CodexQuotaHistoryPanelProps {
   authIndex: string
   onAuthRequired?: () => void
+  /** Hides the cycle plan and delete controls; the history itself stays visible. */
+  readOnly?: boolean
 }
 
 type QuotaHistoryTooltipController = {
@@ -94,12 +96,12 @@ type QuotaHistoryTooltipController = {
 
 const QuotaHistoryTooltipContext = createContext<QuotaHistoryTooltipController | null>(null)
 
-export function CodexQuotaHistoryPanel({ authIndex, onAuthRequired }: CodexQuotaHistoryPanelProps) {
+export function CodexQuotaHistoryPanel({ authIndex, onAuthRequired, readOnly = false }: CodexQuotaHistoryPanelProps) {
   // 账号切换立即隔离选择、展开和请求状态，不让旧周期在新账号下短暂出现。
-  return <QuotaHistoryPanel key={authIndex.trim()} authIndex={authIndex} onAuthRequired={onAuthRequired} />
+  return <QuotaHistoryPanel key={authIndex.trim()} authIndex={authIndex} onAuthRequired={onAuthRequired} readOnly={readOnly} />
 }
 
-function QuotaHistoryPanel({ authIndex, onAuthRequired }: CodexQuotaHistoryPanelProps) {
+function QuotaHistoryPanel({ authIndex, onAuthRequired, readOnly = false }: CodexQuotaHistoryPanelProps) {
   const { t, i18n } = useTranslation()
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme)
   const [history, setHistory] = useState<CodexQuotaHistoryResponse | null>(null)
@@ -342,7 +344,8 @@ function QuotaHistoryPanel({ authIndex, onAuthRequired }: CodexQuotaHistoryPanel
               onSelect={selectCycle}
               onReturnToChart={returnToChart}
               deleteDisabled={loading || deleting}
-              onDelete={openDelete} />
+              onDelete={openDelete}
+              readOnly={readOnly} />
           </QuotaCyclePlanEditor>
         </>
       ) : !error ? (
@@ -789,6 +792,7 @@ function CyclesList({
   selectedCycleId,
   onSelect,
   onReturnToChart,
+  readOnly = false,
 }: {
   cycles: CodexQuotaHistoryCycle[]
   groupLabel?: string
@@ -799,6 +803,7 @@ function CyclesList({
   selectedCycleId: number | null
   onSelect: (cycleId: number) => void
   onReturnToChart: () => void
+  readOnly?: boolean
 }) {
   const { t } = useTranslation()
   return (
@@ -810,7 +815,7 @@ function CyclesList({
           {cycles.map((cycle) => (
             <CycleCard key={cycle.id} cycle={cycle} groupLabel={groupLabel} formatTime={formatTime} summary={summaries.get(cycle.id) ?? null}
               selected={selectedCycleId === cycle.id} onSelect={onSelect} onReturnToChart={onReturnToChart}
-              onDelete={onDelete} deleteDisabled={deleteDisabled} />
+              onDelete={onDelete} deleteDisabled={deleteDisabled} readOnly={readOnly} />
           ))}
         </>
       )}
@@ -828,6 +833,7 @@ const CycleCard = memo(function CycleCard({
   selected,
   onSelect,
   onReturnToChart,
+  readOnly = false,
 }: {
   cycle: CodexQuotaHistoryCycle
   groupLabel?: string
@@ -838,6 +844,7 @@ const CycleCard = memo(function CycleCard({
   selected: boolean
   onSelect: (cycleId: number) => void
   onReturnToChart: () => void
+  readOnly?: boolean
 }) {
   const { t } = useTranslation()
   const tooltipCtx = useContext(QuotaHistoryTooltipContext)
@@ -872,7 +879,7 @@ const CycleCard = memo(function CycleCard({
               </strong>
             </button>
             <div className={styles.cycleHeaderMeta}>
-              <QuotaCyclePlanButton cycle={cycle} />
+              {!readOnly && <QuotaCyclePlanButton cycle={cycle} />}
               <small id={`${detailsId}-meta`}>
                 {formatCycleWindowLabel(cycle.window_seconds, t, groupLabel)}
                 {' · '}
@@ -908,6 +915,7 @@ const CycleCard = memo(function CycleCard({
         {selected ? <button type="button" className={styles.returnToChart} onClick={onReturnToChart}>
           {t('usage_stats.credentials_quota_history_return_to_chart')}
         </button> : null}
+        {!readOnly && (
         <IconButton
           variant="danger"
           size="sm"
@@ -922,6 +930,7 @@ const CycleCard = memo(function CycleCard({
         >
           <IconTrash2 size={15} aria-hidden="true" />
         </IconButton>
+        )}
       </div>
       <div id={detailsId} hidden={!expanded} className={styles.transitionSection}>
         {expanded ? <>

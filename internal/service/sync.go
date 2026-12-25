@@ -108,7 +108,7 @@ type SyncServiceOptions struct {
 	PricingCatalog        *pricing.Catalog
 	UsageRawRetentionDays int
 	// MirrorUsageEvents 为 coworker 镜像实例打开：本地不再独立归档 usage_events，
-	// 事件冷热 lane 完全跟随源库生命周期，避免同一 source_event_id 双行。
+	// 事件所在的表完全跟随源库，由同步轮次移动。
 	MirrorUsageEvents bool
 	// UsageAggregationNotifier 注入 App 唯一的单 writer runner。
 	UsageAggregationNotifier UsageAggregationNotifier

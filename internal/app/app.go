@@ -156,14 +156,40 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	costReadGate := service.NewCostReadGate()
 	usageEventsLive := service.NewUsageEventsNotifier()
 
+	// coworker 的 latency 样本必须按主库 id 重建一次，之后才允许聚合器开始追赶。
+	if cfg.MainSQLitePath != "" {
+		if err := resetCoworkerLatencySamples(context.Background(), db); err != nil {
+			recentUsageCache.Close()
+			return nil, fmt.Errorf("reset coworker latency samples: %w", err)
+		}
+		duplicates, err := repository.PrepareCoworkerEventLocations(context.Background(), db)
+		if err != nil {
+			recentUsageCache.Close()
+			return nil, fmt.Errorf("prepare coworker event tables: %w", err)
+		}
+		if duplicates > 0 {
+			logrus.WithField("events", duplicates).Error("copied events are stored in both local event tables and count twice in rebuilt totals; restore the database backup taken before the upgrade")
+		}
+	}
 	// 单 writer aggregation runner 维护 rollups、Identity 与限额历史持久化，并在 App.Run 时主动追平。
-	usageAggregationRunner := poller.NewUsageAggregationRunner(db)
-	cpaClient := cpa.NewClient(cfg.CPABaseURL, cfg.CPAManagementKey, cfg.RequestTimeout, cfg.TLSSkipVerify)
-	quotaService := quota.NewServiceWithOptions(db, cpaClient, quota.ServiceOptions{
-		RefreshWorkerLimit:            cfg.QuotaRefreshWorkerLimit,
-		QuotaUpstreamResponsesEnabled: cfg.QuotaUpstreamResponsesEnabled,
-		QuotaHistoryChangeNotifier:    usageAggregationRunner,
+	// coworker 的 identity 统计由主库复制而来，本地重算会按错误的事件 id 空间重复计数。
+	usageAggregationRunner := poller.NewUsageAggregationRunnerWithOptions(db, poller.UsageAggregationRunnerOptions{
+		DisableIdentityStatistics: cfg.MainSQLitePath != "",
+		ReadOnlyMirror:            cfg.MainSQLitePath != "",
 	})
+	// Only a coworker install may request the model catalog without a key after a failed key list.
+	cpaClient := cpa.NewClient(cfg.CPABaseURL, cfg.CPAManagementKey, cfg.RequestTimeout, cfg.TLSSkipVerify).WithKeylessModelsFallback(cfg.MainSQLitePath != "")
+	// coworker 的限额表由主库同步而来：只读服务不接收 CPA 客户端，也不启动任何观测 worker。
+	var quotaService *quota.Service
+	if cfg.MainSQLitePath != "" {
+		quotaService = quota.NewSyncedService(db)
+	} else {
+		quotaService = quota.NewServiceWithOptions(db, cpaClient, quota.ServiceOptions{
+			RefreshWorkerLimit:            cfg.QuotaRefreshWorkerLimit,
+			QuotaUpstreamResponsesEnabled: cfg.QuotaUpstreamResponsesEnabled,
+			QuotaHistoryChangeNotifier:    usageAggregationRunner,
+		})
+	}
 	prepared := false
 	defer func() {
 		if !prepared {
@@ -181,8 +207,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		Client:                cpaClient,
 		PricingCatalog:        pricingCatalog,
 		UsageRawRetentionDays: cfg.UsageRawRetentionDays,
-		// coworker 镜像实例关闭本地归档：事件冷热 lane 跟随源库生命周期，
-		// 否则源仍热本地已冷的同一事件会在重放时双写并重复聚合。
+		// coworker 镜像实例关闭本地按时间归档：事件所在的表跟随源库，由同步轮次移动。
 		MirrorUsageEvents:   cfg.MainSQLitePath != "",
 		CredentialMetadata:  credentialMetadata,
 		OnCredentialsSynced: quotaService.ReconcilePluginQuotas,
@@ -241,11 +266,8 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		backupMaintenance = NewDatabaseBackupRunner(backupStore, backupStore, cfg.BackupInterval, cfg.BackupRetentionDays)
 	}
 
-	// coworker 镜像的同步写入不追加最近事件缓存，缓存只反映启动时的库存；读取必须回退数据库。
+	// coworker 同步不经追加路径写入，每轮结束后 refreshCoworkerReadState 重载该缓存。
 	usageReadRecentCache := recentUsageCache
-	if coworkerMode {
-		usageReadRecentCache = nil
-	}
 	// 所有服务统一接收同一个 DB；Query/Row 走 reader，Create/Update/Delete 和默认事务走 writer。
 	usageService := service.NewUsageServiceWithOptions(db, service.UsageServiceOptions{
 		RecentUsage:    usageReadRecentCache,
@@ -254,13 +276,20 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	requestLogService := service.NewRequestLogService(db, cpaClient)
 	usageIdentityService := service.NewUsageIdentityServiceWithOptions(db, usageReadRecentCache, service.UsageIdentityServiceOptions{
 		OnDisplayNameChanged: quotaService.UpdateUsageIdentityDisplayNameSnapshot,
+		ReadOnlyMirror:       coworkerMode,
 	})
 	cpaAPIKeyService := service.NewCPAAPIKeyService(db)
-	// 单条凭证开关成功后立即与 CPA 对齐；runner 自带合并窗口和 nil 保护。
-	credentialMutationLocks := &service.CredentialMutationLocks{}
-	credentialsManagementService := service.NewCredentialsManagementService(cpaClient, metadataSyncRunner, credentialMutationLocks, credentialMetadata)
-	credentialStatusService := service.NewCredentialStatusService(db, cpaClient, metadataSyncRunner, credentialMutationLocks, credentialMetadata)
-	credentialPriorityService := service.NewCredentialPriorityService(db, cpaClient, metadataSyncRunner, credentialMutationLocks, credentialMetadata)
+	// 凭证写服务会修改 CPA，coworker 不构造它们；路由仍注册，由只读守卫拒绝。
+	var credentialsManagementService service.CredentialsManagementProvider
+	var credentialStatusService service.CredentialStatusProvider
+	var credentialPriorityService service.CredentialPriorityProvider
+	if !coworkerMode {
+		// 单条凭证开关成功后立即与 CPA 对齐；runner 自带合并窗口和 nil 保护。
+		credentialMutationLocks := &service.CredentialMutationLocks{}
+		credentialsManagementService = service.NewCredentialsManagementService(cpaClient, metadataSyncRunner, credentialMutationLocks, credentialMetadata)
+		credentialStatusService = service.NewCredentialStatusService(db, cpaClient, metadataSyncRunner, credentialMutationLocks, credentialMetadata)
+		credentialPriorityService = service.NewCredentialPriorityService(db, cpaClient, metadataSyncRunner, credentialMutationLocks, credentialMetadata)
+	}
 	if cfg.TLSSkipVerify {
 		logrus.WithField("cpa_base_url", cfg.CPABaseURL).Warn("TLS certificate verification is disabled for CPA and Redis queue connections")
 	}
@@ -291,7 +320,11 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		}
 	}()
 	if cfg.MainSQLitePath != "" {
-		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify)
+		pseudonyms, err := loadCoworkerPseudonymizer(context.Background(), db)
+		if err != nil {
+			return nil, err
+		}
+		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify).WithPseudonymizer(pseudonyms)
 		coworkerUpstreamClient = upstreamClient
 		pricingSnapshotStore := coworkerpricing.NewSnapshotStore(db)
 		pricingSync := coworkerpricing.NewSyncRunner(upstreamClient, pricingSnapshotStore, cfg.SyncInterval)
@@ -303,13 +336,28 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			Gate:       usageAggregationRunner,
 			StaleAfter: cfg.PricingStaleAfter,
 		})
-		pricingSync.SetSettlement(settler.Run)
+		// Rounds and settlements run on separate goroutines. One reload at a time keeps
+		// an older read from replacing a newer one.
+		var readStateMu sync.Mutex
+		refreshReadState := func() {
+			readStateMu.Lock()
+			defer readStateMu.Unlock()
+			logCoworkerReadStateRefresh(refreshCoworkerReadState(db, recentUsageCache, usageEventsLive))
+		}
+		pricingSync.SetSettlement(func(ctx context.Context) error {
+			if err := settler.Run(ctx); err != nil {
+				return err
+			}
+			refreshReadState()
+			return nil
+		})
 		// 主库在启动期可能缺席：打开器只创建惰性连接，同步调度器每轮重试；
 		// 路由装配与本地读取完全不依赖主库连接。
 		scheduler := coworkersync.NewSchedulerWithOpener(func(ctx context.Context) (*coworkersync.SourceReader, error) {
 			return coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
 		}, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
 			WarmupPricing:      func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
+			AfterRound:         refreshReadState,
 			Interval:           cfg.SyncInterval,
 			ReadOverlap:        cfg.SyncReadOverlap,
 			StaleAfter:         cfg.SyncStaleAfter,
@@ -335,7 +383,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		// 路由读取与后台刷新必须共享同一个快照缓存；否则后台任务写入的完整
 		// auth-quotas 快照永远不会到达 coworker API。刷新节奏沿用同步间隔，
 		// 15 分钟 stale 阈值只是展示语义，不是抓取节奏。
-		accountsCache := api.NewConnectedAccountsCache(cfg.SyncStaleAfter)
+		accountsCache := api.NewConnectedAccountsCache(cfg.SyncStaleAfter).WithPseudonymizer(pseudonyms)
 		coworkerProviders = &api.CoworkerProviders{
 			DB:             db,
 			SyncState:      coworkersync.NewSyncStateStore(db),
@@ -348,9 +396,15 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 					LastAttemptAt:      status.LastAttemptAt,
 					SourceAvailable:    status.SourceAvailable,
 					FirstSyncCompleted: status.FirstSyncCompleted,
+					LastErrorClass:     status.LastErrorClass,
+					EventErrorClass:    status.EventErrorClass,
+					Lanes:              status.Lanes,
 				}
 			},
+			Pricing:             pricingSnapshotStore,
+			PricingStaleAfter:   cfg.PricingStaleAfter,
 			RevalidateInterval:  cfg.CoworkerRevalidateInterval,
+			Pseudonyms:          pseudonyms,
 			AccountsCache:       accountsCache,
 			AccountsPageSize:    cfg.ConnectedAccountsPageSize,
 			AccountsMaxPages:    cfg.ConnectedAccountsMaxPages,
@@ -374,6 +428,11 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	policy := auth.OIDCSessionPolicy{Enabled: cfg.AuthEnabled && cfg.OIDC.Enabled, Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, AllowedSubjects: cfg.OIDC.AllowedSubjects}
 	if _, err := sessionStore.RevokeInvalidOIDCSessions(policy); err != nil {
 		return nil, fmt.Errorf("revoke invalid OIDC sessions: %w", err)
+	}
+	if cfg.MainSQLitePath != "" {
+		if err := revokeCoworkerAPIKeyViewerSessions(sessionStore); err != nil {
+			return nil, err
+		}
 	}
 	sessionManager := auth.NewSessionManager(cfg.AuthSessionTTL)
 	if cfg.AuthEnabled {
@@ -626,14 +685,14 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 			}
 		})
 	}
-	if a.Ranking != nil {
+	if a.Ranking != nil && !a.coworkerMode() {
 		a.startBackgroundTask(func() {
 			if err := a.Ranking.Run(ctx); err != nil {
 				logrus.WithError(err).Error("ranking worker stopped")
 			}
 		})
 	}
-	if a.PluginAPIKeys != nil {
+	if a.PluginAPIKeys != nil && !a.coworkerMode() {
 		// Close 先取消并等待 runner，再关闭共享数据库；不为排空内存队列延迟退出。
 		a.startBackgroundTask(func() {
 			if err := a.PluginAPIKeys.Run(ctx); err != nil {
@@ -648,7 +707,7 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 			}
 		})
 	}
-	if a.MetadataSync != nil {
+	if a.MetadataSync != nil && !a.coworkerMode() {
 		a.startBackgroundTask(func() {
 			if err := a.MetadataSync.Run(ctx); err != nil {
 				logrus.Errorf("metadata sync stopped: %v", err)
@@ -658,7 +717,7 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 	if a.QuotaService != nil {
 		a.QuotaService.SetRefreshContext(ctx)
 	}
-	if a.QuotaAutoRefresh != nil {
+	if a.QuotaAutoRefresh != nil && !a.coworkerMode() {
 		a.startBackgroundTask(func() {
 			// quota 自动刷新和手动刷新共用队列，但作为独立后台任务跟随 App 生命周期启动和停止。
 			if err := a.QuotaAutoRefresh.StartAutoRefresh(ctx); err != nil {

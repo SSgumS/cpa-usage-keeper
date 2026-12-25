@@ -6,6 +6,8 @@ import type { SubscriptionRenewal } from './CredentialSubscriptionTimer'
 export interface CredentialViewProps {
   rows: CredentialRow[]
   timeZone?: string
+  /** Coworker installs: every control that changes a credential or calls the provider is hidden. */
+  readOnly?: boolean
   quotaUsageMode: QuotaUsageMode
   onRefreshQuotaForAuthIndex: (authIndex: string) => Promise<void>
   onResetQuotaForAuthIndex: (authIndex: string, selection?: UsageQuotaResetSelection) => Promise<UsageQuotaResetResponse | void>
@@ -21,6 +23,7 @@ export interface CredentialViewProps {
 }
 export interface AiProviderViewProps {
   rows: AiProviderCredentialRow[]
+  readOnly?: boolean
   onEdit?: (row: AiProviderCredentialRow) => void
   onOpenDetails?: (row: AiProviderCredentialRow) => void
   statusPendingIdentityIds?: ReadonlySet<string>

@@ -17,10 +17,10 @@ import { RequestMetric, TonePercent, cacheReadRateTone, formatCredentialNumber, 
 import { CredentialStatusToggle } from '../CredentialStatusToggle'
 import { useCredentialExpiryTooltip } from '../CredentialBadges'
 import { QuotaResetAction } from '../quota/QuotaResetAction'
-import { CredentialQuotaPanel } from '../quota/CredentialQuotaPanel'
+import { CredentialQuotaPanel, QuotaObservedAt } from '../quota/CredentialQuotaPanel'
 import { credentialResetCapabilities, isRowRefreshing } from '../quota/credentialQuotaCapabilities'
 
-export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQuotaForAuthIndex, onResetQuotaForAuthIndex, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority, subscriptionRenewals, onRenewSubscription, onUndoSubscriptionRenewal }: CredentialViewProps) {
+export function CredentialCardsView({ rows, readOnly = false, timeZone, quotaUsageMode, onRefreshQuotaForAuthIndex, onResetQuotaForAuthIndex, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority, subscriptionRenewals, onRenewSubscription, onUndoSubscriptionRenewal }: CredentialViewProps) {
   const { t } = useTranslation()
   const { badges, portal } = useCredentialExpiryTooltip(rows)
   return <>
@@ -47,7 +47,7 @@ export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQ
                   displayName={row.displayName}
                   disabled={row.identity.disabled}
                   pending={statusPendingIdentityIds?.has(row.identity.id || row.identity.identity) ?? false}
-                  readOnly={row.identity.is_deleted}
+                  readOnly={readOnly || row.identity.is_deleted}
                   onToggle={(disabled) => onToggleStatus?.(row.identity.id || row.identity.identity, row.identity.identity, disabled)}
                 />
               )
@@ -61,7 +61,7 @@ export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQ
                 onOpenDetails={openDetails}
               />
             )}
-            badges={badges(row, onSavePriority)}
+            badges={badges(row, readOnly ? undefined : onSavePriority)}
             metricsTitle={row.identity.stats_reset_at ? t('usage_stats.credentials_stats_since', { time: formatCredentialTimestamp(row.identity.stats_reset_at) ?? row.identity.stats_reset_at }) : undefined}
             metrics={(
               <>
@@ -72,7 +72,12 @@ export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQ
               </>
             )}
             health={<CredentialHealthPanel variant="compact" showCompactMeta displayName={row.displayName} health={row.credentialHealth} lastUsedAt={row.identity.last_used_at} windowCacheReadRate={row.windowCacheReadRate} />}
-            quota={row.identity.plugin_quota_supported !== false && <CredentialQuotaPanel variant="compact" row={row} quotaUsageMode={quotaUsageMode} timeZone={timeZone} />}
+            quota={row.identity.plugin_quota_supported !== false && (
+              <>
+                <CredentialQuotaPanel variant="compact" row={row} quotaUsageMode={quotaUsageMode} timeZone={timeZone} />
+                {readOnly && row.quotaObservedAt && <QuotaObservedAt value={row.quotaObservedAt} />}
+              </>
+            )}
             footerLeft={(siwcState || subscriptionBilling) && (
               // 底栏左侧是状态区：SIWC 与订阅到期并排，不占用右侧操作按钮的位置。
               <span className={cardStyles.credentialCardFooterMeta}>
@@ -81,7 +86,7 @@ export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQ
                   <CredentialSubscriptionTimer
                     billing={subscriptionBilling}
                     displayName={row.displayName}
-                    readOnly={row.identity.is_deleted}
+                    readOnly={readOnly || row.identity.is_deleted}
                     renewal={subscriptionRenewals?.[row.identity.id] ?? null}
                     onRenew={onRenewSubscription ? () => onRenewSubscription(row) : undefined}
                     onUndo={onUndoSubscriptionRenewal ? (renewal) => onUndoSubscriptionRenewal(row, renewal) : undefined}
@@ -91,9 +96,9 @@ export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQ
             )}
             actions={(
               <>
-                  {onEdit && <CredentialEditButton identityId={row.identity.id} disabled={row.identity.is_deleted} onEdit={() => onEdit(row)} cardTooltip />}
+                  {onEdit && !readOnly && <CredentialEditButton identityId={row.identity.id} disabled={row.identity.is_deleted} onEdit={() => onEdit(row)} cardTooltip />}
                   {/* 刷新固定在最右侧：重置只在有可用次数时出现，放在刷新左边不会改变刷新的位置。 */}
-                  {resetCredits > 0 && (
+                  {resetCredits > 0 && !readOnly && (
                     <QuotaResetAction
                       authIndex={row.identity.identity}
                       resetCredits={resetCredits}
@@ -104,7 +109,7 @@ export function CredentialCardsView({ rows, timeZone, quotaUsageMode, onRefreshQ
                       onConfirm={(selection) => onResetQuotaForAuthIndex(row.identity.identity, selection)}
                     />
                   )}
-                  {row.identity.plugin_quota_supported !== false && <CredentialCardActionTooltip label={t('usage_stats.credentials_quota_refresh_action')}>
+                  {!readOnly && row.identity.plugin_quota_supported !== false && <CredentialCardActionTooltip label={t('usage_stats.credentials_quota_refresh_action')}>
                     {(tooltipId) => <button
                       type="button"
                       className={`${styles.credentialRowRefreshButton} ${styles.credentialCardActionButton} ${rowRefreshing ? styles.credentialRowRefreshButtonLoading : ''}`.trim()}

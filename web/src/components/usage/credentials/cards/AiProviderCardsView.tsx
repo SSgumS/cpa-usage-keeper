@@ -10,7 +10,7 @@ import { RequestMetric, TonePercent, cacheReadRateTone, formatCredentialNumber, 
 import { CredentialPriorityEditor } from '../CredentialPriorityEditor'
 import { CredentialStatusToggle, CredentialStatusUnsupportedIcon, isCredentialStatusToggleSupported } from '../CredentialStatusToggle'
 
-export function AiProviderCardsView({ rows, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority }: AiProviderViewProps) {
+export function AiProviderCardsView({ rows, readOnly = false, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority }: AiProviderViewProps) {
   const { t } = useTranslation()
   return (
       <CredentialCardGrid>
@@ -27,7 +27,7 @@ export function AiProviderCardsView({ rows, onEdit, onOpenDetails, statusPending
               displayName={row.displayName}
               disabled={row.identity.disabled}
               pending={statusPendingIdentityIds?.has(row.identity.id || row.identity.identity) ?? false}
-              readOnly={row.identity.is_deleted}
+              readOnly={readOnly || row.identity.is_deleted}
               onToggle={(disabled) => onToggleStatus?.(row.identity.id || row.identity.identity, row.identity.identity, disabled)}
             />
           ) : (
@@ -48,7 +48,7 @@ export function AiProviderCardsView({ rows, onEdit, onOpenDetails, statusPending
               <CredentialPriorityEditor
                 priority={row.identity.priority}
                 displayName={row.displayName}
-                readOnly={row.identity.is_deleted}
+                readOnly={readOnly || row.identity.is_deleted}
                 openAIShared={row.identity.type.trim().toLowerCase() === 'openai'}
                 onSave={onSavePriority ? (priority) => onSavePriority(row.identity.id || row.identity.identity, row.identity.identity, priority) : undefined}
               />
@@ -64,7 +64,7 @@ export function AiProviderCardsView({ rows, onEdit, onOpenDetails, statusPending
             </>
           )}
           health={<CredentialHealthPanel variant="compact" showCompactMeta displayName={row.displayName} health={row.credentialHealth} lastUsedAt={row.lastUsedText} windowCacheReadRate={row.windowCacheReadRate} />}
-          actions={onEdit && <CredentialEditButton identityId={row.identity.id} disabled={row.identity.is_deleted} onEdit={() => onEdit(row)} cardTooltip />}
+          actions={onEdit && !readOnly && <CredentialEditButton identityId={row.identity.id} disabled={row.identity.is_deleted} onEdit={() => onEdit(row)} cardTooltip />}
         />
       })}
       </CredentialCardGrid>

@@ -34,6 +34,7 @@ export function QuotaInspectionModal({
   onStart,
   onRefreshStatus,
   onAfterInvalidAccountAction,
+  readOnly = false,
 }: {
   open: boolean
   status: UsageQuotaInspectionStatusResponse | null
@@ -44,6 +45,8 @@ export function QuotaInspectionModal({
   onStart: () => Promise<void>
   onRefreshStatus: () => Promise<void>
   onAfterInvalidAccountAction?: () => Promise<void>
+  /** Coworker installs have no inspection here; the note points to the main keeper instead. */
+  readOnly?: boolean
 }) {
   const { t } = useTranslation()
   const [resultStatusFilter, setResultStatusFilter] = useState<InspectionResultStatusFilterState>(null)
@@ -133,6 +136,9 @@ export function QuotaInspectionModal({
       className={styles.credentialInspectionModal}
       closeDisabled={inspectionCloseDisabled}
     >
+      {readOnly ? (
+        <p role="note" className={shared.credentialEmptyState}>{t('coworker.sync.inspection_on_main')}</p>
+      ) : (
       <div ref={panelRef} className={styles.credentialInspectionPanel}>
         <div className={styles.credentialInspectionTitleBar}>
           <button
@@ -249,7 +255,8 @@ export function QuotaInspectionModal({
           )}
         </div>
       </div>
-      {invalidSession && (
+      )}
+      {!readOnly && invalidSession && (
         <InvalidInspectionAccountsModal
           session={invalidSession}
           onClose={() => closeInvalidAccountAction(invalidSession.action)}
@@ -257,7 +264,7 @@ export function QuotaInspectionModal({
           onAfterInvalidAccountAction={onAfterInvalidAccountAction}
         />
       )}
-      <QuotaAutoRefreshSettingsModal open={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} />
+      {!readOnly && <QuotaAutoRefreshSettingsModal open={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} />}
     </Modal>
   )
 }

@@ -72,6 +72,28 @@ func usageCursorID(t *testing.T, db *gorm.DB) int64 {
 	return cursor.LastProcessedID
 }
 
+func TestSchemaQueryErrorKeepsValidatedFlagAndIsNotSchemaDrift(t *testing.T) {
+	sourcePath, _ := createSourceDB(t, false)
+	reader, err := OpenSourceReadOnly(sourcePath)
+	if err != nil {
+		t.Fatalf("open source: %v", err)
+	}
+	validateSourceForTest(t, reader)
+	if err := reader.db.Close(); err != nil {
+		t.Fatalf("close handle database: %v", err)
+	}
+	err = reader.ValidateSourceSchema(context.Background())
+	if err == nil {
+		t.Fatal("validation on a closed handle passed")
+	}
+	if errors.Is(err, ErrUnknownSourceSchema) {
+		t.Fatalf("query error labelled as unknown schema: %v", err)
+	}
+	if err := reader.requireEventSchema(); err != nil {
+		t.Fatalf("query error cleared a passing schema validation: %v", err)
+	}
+}
+
 func TestUnchangedSourceRestartPassesContinuityProbe(t *testing.T) {
 	sourcePath, sourceDB := createSourceDB(t, true)
 	seedSourceEvents(t, sourceDB, []seededEvent{

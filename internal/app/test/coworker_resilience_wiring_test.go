@@ -1,6 +1,7 @@
 package test
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -9,8 +10,16 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	keeperapp "cpa-usage-keeper/internal/app"
+	"cpa-usage-keeper/internal/config"
+	"cpa-usage-keeper/internal/coworkerpricing"
+	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/quota"
+	"cpa-usage-keeper/internal/repository"
 )
 
 const resilienceTestKID = "aaaaaaaaaaaaaaaa"
@@ -242,6 +251,11 @@ func TestCoworkerModeBootsWithMissingMainAndRecovers(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	if err := coworkerpricing.NewSnapshotStore(app.DB).Replace("rev-1", []byte(`{"items":[]}`), time.Now()); err != nil {
+		t.Fatalf("seed price snapshot: %v", err)
+	}
+	assertAdminStatusFromScheduler(t, baseURL)
+
 	// Recovered events land exactly once and belong to the source owner (no
 	// owner group key here means coworker routes see no foreign rows); verify
 	// the local mirror directly for duplicate-free recovery.
@@ -254,5 +268,343 @@ func TestCoworkerModeBootsWithMissingMainAndRecovers(t *testing.T) {
 	}
 	if count != 3 || distinctSources != 3 {
 		t.Fatalf("recovered events count=%d distinct source ids=%d, want 3/3", count, distinctSources)
+	}
+}
+
+// assertAdminStatusFromScheduler proves the app hands scheduler, table and price
+// state to the admin status route.
+func assertAdminStatusFromScheduler(t *testing.T, baseURL string) {
+	t.Helper()
+	login, err := http.NewRequest(http.MethodPost, baseURL+"/api/v1/auth/login", strings.NewReader(`{"password":"admin-password"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login.Header.Set("Content-Type", "application/json")
+	login.Header.Set("X-CPA-Usage-Keeper-Request", "fetch")
+	response, err := (&http.Client{Timeout: 3 * time.Second}).Do(login)
+	if err != nil {
+		t.Fatalf("admin login: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNoContent || len(response.Cookies()) == 0 {
+		t.Fatalf("admin login status %d with %d cookies", response.StatusCode, len(response.Cookies()))
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, body, _ := resilienceJSONRequest(t, http.MethodGet, baseURL+"/api/v1/status", response.Cookies()[0])
+		if status != http.StatusOK {
+			t.Fatalf("admin status: %d %s", status, body)
+		}
+		var decoded struct {
+			Running      bool `json:"running"`
+			ReadOnly     bool `json:"read_only"`
+			CoworkerSync struct {
+				State           string `json:"state"`
+				SourceAvailable bool   `json:"source_available"`
+				Tables          []struct {
+					Name       string `json:"name"`
+					State      string `json:"state"`
+					ErrorClass string `json:"error_class"`
+				} `json:"tables"`
+				Pricing struct {
+					FetchedAt *time.Time `json:"fetched_at"`
+					Stale     bool       `json:"stale"`
+				} `json:"pricing"`
+			} `json:"coworker_sync"`
+		}
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			t.Fatalf("decode admin status: %v", err)
+		}
+		sync := decoded.CoworkerSync
+		states := make(map[string]string, len(sync.Tables))
+		for _, table := range sync.Tables {
+			states[table.Name] = table.State + "/" + table.ErrorClass
+		}
+		// This source has no cpa_api_keys table, so that one table fails.
+		if decoded.Running && decoded.ReadOnly && sync.State == "fresh" && sync.SourceAvailable &&
+			states["usage_events"] == "fresh/" && states["cpa_api_keys"] == "failed/source_schema" &&
+			sync.Pricing.FetchedAt != nil && !sync.Pricing.Stale {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("admin status never reported the scheduler state: %s", body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// countingCPA is a fake CPA that records every request it receives.
+type countingCPA struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func newCountingCPA(t *testing.T) (*countingCPA, string) {
+	t.Helper()
+	fake := &countingCPA{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := r.Method + " " + r.URL.Path
+		if r.URL.RawQuery != "" {
+			call += "?" + r.URL.RawQuery
+		}
+		fake.mu.Lock()
+		fake.calls = append(fake.calls, call)
+		fake.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/observability/usage/queue") {
+			_, _ = io.WriteString(w, `[]`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(server.Close)
+	return fake, server.URL
+}
+
+// isInventoryCall reports the read-only calls of the connected accounts
+// inventory, the only background CPA reader of a coworker install. The metadata
+// sync reads the credentials list without a page query.
+func isInventoryCall(call string) bool {
+	path, paged := strings.CutPrefix(call, "GET /v8/management/")
+	if !paged {
+		return false
+	}
+	for _, exact := range []string{"config/api-keys", "config/oauth/model-alias", "config/routing/strategy"} {
+		if path == exact {
+			return true
+		}
+	}
+	return strings.HasPrefix(path, "credentials?") || strings.HasPrefix(path, "credentials/models?")
+}
+
+func (f *countingCPA) count(match func(string) bool) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total := 0
+	for _, call := range f.calls {
+		if match(call) {
+			total++
+		}
+	}
+	return total
+}
+
+func (f *countingCPA) unexpected() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, call := range f.calls {
+		if !isInventoryCall(call) {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+func (f *countingCPA) waitFor(t *testing.T, what string, match func(string) bool, count int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for f.count(match) < count {
+		if time.Now().After(deadline) {
+			t.Fatalf("CPA received fewer than %d %s calls", count, what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// seedAutoRefreshState writes one Codex account with an open quota cycle and
+// turns quota auto refresh on, as a database once used by a main keeper holds.
+func seedAutoRefreshState(t *testing.T, cfg config.Config) {
+	t.Helper()
+	db, err := repository.OpenDatabase(cfg)
+	if err != nil {
+		t.Fatalf("open seed database: %v", err)
+	}
+	observedAt := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	resetAt := observedAt.Add(time.Hour)
+	cycle := entities.QuotaCycle{Provider: "codex", AuthIndex: "auth-codex", QuotaKey: "rate_limit.primary_window", WindowSeconds: 18000,
+		ResetAtSource: entities.QuotaResetAtSourceAbsolute, WindowStartedAt: resetAt.Add(-5 * time.Hour), ResetAt: resetAt,
+		FirstObservedAt: observedAt, LastObservedAt: observedAt, CreatedAt: observedAt, UpdatedAt: observedAt}
+	enabled, schedule := "true", `{"unit":"minute","value":1}`
+	for _, row := range []any{
+		&entities.UsageIdentity{Name: "codex", AuthType: entities.UsageIdentityAuthTypeCredential, Identity: "auth-codex", Type: "codex", Provider: "codex"},
+		&cycle,
+		&entities.AppSetting{SettingKey: "quota.auto_refresh.enabled", Value: &enabled, ValueType: entities.AppSettingValueTypeBool},
+		&entities.AppSetting{SettingKey: "quota.auto_refresh.schedule", Value: &schedule, ValueType: entities.AppSettingValueTypeJSON},
+	} {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatalf("seed %T: %v", row, err)
+		}
+	}
+	if err := db.Create(&entities.QuotaPercentSegment{CycleID: cycle.ID, RemainingPercent: 30, FirstObservedAt: observedAt, LastObservedAt: observedAt,
+		ObservationCount: 1, CreatedAt: observedAt, UpdatedAt: observedAt}).Error; err != nil {
+		t.Fatalf("seed segment: %v", err)
+	}
+	closeDatabasePoolTestDB(t, db)
+}
+
+// quotaJobs are the quota entry points background jobs use.
+type quotaJobs interface {
+	RunAutoRefresh(context.Context) error
+	WaitRefreshTasks()
+	TryAppendUsageHeaderSnapshots([]*quota.UsageHeaderSnapshot) bool
+}
+
+func quotaJobsOf(t *testing.T, app *keeperapp.App) quotaJobs {
+	t.Helper()
+	jobs, ok := app.QuotaService.(quotaJobs)
+	if !ok {
+		t.Fatalf("quota service %T lacks the background entry points", app.QuotaService)
+	}
+	return jobs
+}
+
+func coworkerResilienceConfig(t *testing.T, upstreamURL string) config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := pricingRuntimeConfig(t)
+	cfg.MainSQLitePath = filepath.Join(dir, "main-missing.db")
+	cfg.WorkDir = dir
+	cfg.CreditManagerBaseURL = upstreamURL
+	cfg.CreditManagerAdminKey = "secret"
+	cfg.SyncInterval = 50 * time.Millisecond
+	cfg.SyncReadOverlap = 30 * time.Minute
+	cfg.SyncStaleAfter = 15 * time.Minute
+	cfg.PricingStaleAfter = 180 * time.Second
+	return cfg
+}
+
+func TestCoworkerAppMakesNoMetadataQuotaOrCredentialCall(t *testing.T) {
+	fake, cpaURL := newCountingCPA(t)
+	cfg := coworkerResilienceConfig(t, resilienceUpstream(t).URL)
+	cfg.CPABaseURL = cpaURL
+	seedAutoRefreshState(t, cfg)
+	cfg.AppPort = freeLoopbackPort(t)
+	app, baseURL, _ := startPricingRuntime(t, cfg)
+	waitPricingRuntimePhase(t, baseURL, "ready")
+
+	jobs := quotaJobsOf(t, app)
+	if jobs.TryAppendUsageHeaderSnapshots([]*quota.UsageHeaderSnapshot{{AuthIndex: "auth-codex", ObservedAt: time.Now()}}) {
+		t.Fatal("coworker quota service accepted a header observation")
+	}
+	if err := jobs.RunAutoRefresh(context.Background()); err != nil {
+		t.Fatalf("run auto refresh: %v", err)
+	}
+	app.MetadataSync.NotifyIngestConnected()
+
+	status, body := pricingRuntimeRequest(t, http.MethodPost, baseURL+"/api/v1/quota/cache", []byte(`{"auth_indexes":["auth-codex"]}`))
+	if status != http.StatusOK || !strings.Contains(string(body), `"usedPercent":70`) {
+		t.Fatalf("quota cache = %d %s, want the card from quota_cycles", status, body)
+	}
+	const refused = `{"error":"this instance shows the main keeper read-only","code":"read_only_mirror"}`
+	for _, route := range []string{
+		"PATCH /api/v1/credentials/status",
+		"DELETE /api/v1/credentials",
+		"PATCH /api/v1/credentials/auth-codex/status",
+		"PATCH /api/v1/credentials/auth-codex/priority",
+		"PATCH /api/v1/ai-providers/auth-codex/status",
+		"PATCH /api/v1/ai-providers/auth-codex/priority",
+		"POST /api/v1/quota/refresh",
+		"POST /api/v1/quota/reset",
+		"GET /api/v1/quota/reset-credits/auth-codex",
+		"GET /api/v1/quota/claude-reset-grants/auth-codex",
+	} {
+		method, path, _ := strings.Cut(route, " ")
+		payload := []byte(`{"names":["a.json"],"disabled":true,"priority":1,"auth_index":"auth-codex","auth_indexes":["auth-codex"]}`)
+		status, body := pricingRuntimeRequest(t, method, baseURL+path, payload)
+		if status != http.StatusForbidden || string(body) != refused {
+			t.Errorf("%s = %d %s, want 403 %s", route, status, body, refused)
+		}
+	}
+
+	fake.waitFor(t, "inventory", isInventoryCall, 10)
+	jobs.WaitRefreshTasks()
+	if calls := fake.unexpected(); len(calls) != 0 {
+		t.Fatalf("coworker app called CPA for more than the inventory: %v", calls)
+	}
+}
+
+func TestMainAppKeepsEveryBackgroundJob(t *testing.T) {
+	fake, cpaURL := newCountingCPA(t)
+	cfg := pricingRuntimeConfig(t)
+	cfg.CPABaseURL = cpaURL
+	seedAutoRefreshState(t, cfg)
+	cfg.AppPort = freeLoopbackPort(t)
+	app, baseURL, _ := startPricingRuntime(t, cfg)
+	waitPricingRuntimePhase(t, baseURL, "ready")
+
+	for name, runner := range map[string]any{
+		"redis ingest": app.RedisIngest, "redis process": app.RedisProcess, "CPA errors": app.CPAErrors,
+		"usage aggregation": app.UsageAggregation, "plugin API keys": app.PluginAPIKeys, "quota auto refresh": app.QuotaAutoRefresh,
+	} {
+		if runner == nil {
+			t.Errorf("main app has no %s job", name)
+		}
+	}
+	if app.MetadataSync == nil || app.Maintenance == nil {
+		t.Error("main app has no metadata sync or maintenance job")
+	}
+	if app.CoworkerSync != nil || app.CoworkerPricingSync != nil {
+		t.Error("main app must not run coworker jobs")
+	}
+
+	jobs := quotaJobsOf(t, app)
+	if !jobs.TryAppendUsageHeaderSnapshots([]*quota.UsageHeaderSnapshot{{AuthIndex: "auth-codex", ObservedAt: time.Now()}}) {
+		t.Fatal("main quota service refused a header observation")
+	}
+	if err := jobs.RunAutoRefresh(context.Background()); err != nil {
+		t.Fatalf("run auto refresh: %v", err)
+	}
+	fake.waitFor(t, "quota", func(call string) bool { return call == "POST /v8/management/requests/api-call" }, 1)
+	app.MetadataSync.NotifyIngestConnected()
+	fake.waitFor(t, "metadata", func(call string) bool { return call == "GET /v8/management/config/access/api-keys" }, 1)
+	if status, body := pricingRuntimeRequest(t, http.MethodPatch, baseURL+"/api/v1/credentials/status", []byte(`{"names":["a.json"],"disabled":true}`)); strings.Contains(string(body), "read_only_mirror") {
+		t.Fatalf("main app refused a credential write: %d %s", status, body)
+	}
+	fake.waitFor(t, "credential", func(call string) bool { return strings.HasPrefix(call, "PATCH /v8/management/credentials") }, 1)
+}
+
+// Main is missing here, so no sync round succeeds: only the settlement that
+// follows a price refresh can bring the settled cost into the recent cache.
+func TestCoworkerSettlementReloadsRecentCache(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/credit-manager/pricing/effective") {
+			_, _ = io.WriteString(w, `{"revision":"sha256:settle","items":[{"provider":"anthropic","model":"claude-settle","status":"priced","allowed":true,"rule_id":"rule-1","price":{"input":4000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := coworkerResilienceConfig(t, upstream.URL)
+	cfg.SyncInterval = time.Hour
+
+	db, err := repository.OpenDatabase(cfg)
+	if err != nil {
+		t.Fatalf("open seed database: %v", err)
+	}
+	zero, unavailable, pending := 0.0, false, coworkerpricing.CostStatusPending
+	eventTime := time.Now().Add(-5 * time.Minute)
+	if err := db.Create(&entities.UsageEvent{EventKey: "settle-1", APIGroupKey: "key-a", Provider: "anthropic", Model: "claude-settle", AuthType: "oauth", AuthIndex: "idx-1",
+		Timestamp: eventTime, InputTokens: 1_000_000, TotalTokens: 1_000_000, CostUSD: &zero, CostAvailable: &unavailable, CostStatus: &pending}).Error; err != nil {
+		t.Fatalf("seed pending event: %v", err)
+	}
+	closeDatabasePoolTestDB(t, db)
+	cfg.AppPort = freeLoopbackPort(t)
+
+	app, baseURL, _ := startPricingRuntime(t, cfg)
+	waitPricingRuntimePhase(t, baseURL, "ready")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		events, cached := app.RecentUsageCache.EventsSince(eventTime.Add(-time.Minute), "")
+		if cached && len(events) == 1 && events[0].CostUSD != nil && *events[0].CostUSD == 4 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recent cache never showed the settled cost: cached=%v events=%d", cached, len(events))
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

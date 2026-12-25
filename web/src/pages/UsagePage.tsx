@@ -3,7 +3,7 @@ import { CredentialFirstRevealContext, useFirstRevealGate, useFirstRevealRegistr
 import { CredentialEditModal } from '@/components/usage/credentials/CredentialEditModal';
 import type { SubscriptionRenewal } from '@/components/usage/credentials/CredentialSubscriptionTimer';
 import { UsageComparisonCharts } from '@/components/usage/UsageComparisonCharts';
-import { SyncFreshnessBanner } from '@/features/coworker/shared';
+import { SyncFreshnessBanner, adminSyncFreshness } from '@/features/coworker/shared';
 import { summarizeCostCoverage } from '@/components/usage/coworkerCostCoverage';
 import type { ModelSpeedRefreshSignal } from '@/components/usage/model-speed/modelSpeedAnimation';
 import { useState, useMemo, useCallback, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
@@ -127,6 +127,11 @@ const loadCoworkerTimeRange = (): LoadedUsageRangeState => ({
 const OVERVIEW_AUTO_REFRESH_INTERVAL_MS = 10_000;
 // The server does not cache the models catalog or its rates, so the coworker models tab polls far less often than the overview.
 const COWORKER_MODELS_POLL_MS = 3 * 60_000;
+// Admin status on a coworker install carries the sync state; the banner stays within a minute of the scheduler.
+const COWORKER_SYNC_STATUS_POLL_MS = 60_000;
+// A failed status read is retried with doubling delay, from one second up to 30 seconds.
+const STATUS_RETRY_BASE_MS = 1_000;
+const STATUS_RETRY_MAX_MS = 30_000;
 const CPA_MANAGEMENT_PAGE = 'management.html';
 const ABSOLUTE_HTTP_URL_PATTERN = /^https?:\/\//i;
 const EXPLICIT_URL_SCHEME_PATTERN = /^[a-z][a-z\d+.-]*:/i;
@@ -760,7 +765,6 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
     transport,
     pollIntervalMs: coworker ? COWORKER_MODELS_POLL_MS : undefined,
   });
-  const modelPricing = useModelPricingData({ enabled: activeTab === 'models' && !coworker, onAuthRequired });
   const pricingSettingsRef = useRef<PricingSettingsHandle | null>(null);
   const modelCatalogRef = useRef<ModelCatalogHandle | null>(null);
   const [loadedTimeRange] = useState(coworker ? loadCoworkerTimeRange : loadTimeRange);
@@ -983,8 +987,14 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
   const [requestLogError, setRequestLogError] = useState('');
   const [requestLogLoadingEventId, setRequestLogLoadingEventId] = useState<string | null>(null);
   const [requestLogDownloading, setRequestLogDownloading] = useState(false);
+  const [statusRetryAttempt, setStatusRetryAttempt] = useState(0);
   const requestLogAccessEnabled = status?.cpa_request_log_access_enabled === true;
   const coworkerInstall = status?.coworker_install === true;
+  // Controls stay hidden until the first status answer, so a coworker install never flashes them.
+  const readOnly = Boolean(coworker) || status === null || status.read_only === true;
+  // Prices come from Credit Manager on a coworker install, so the local price list is not read or shown.
+  // Waits for the first status answer, so a coworker install never requests the local price list.
+  const modelPricing = useModelPricingData({ enabled: activeTab === 'models' && !coworker && status !== null && !coworkerInstall, onAuthRequired });
   const requestLogDownloadGenerationRef = useRef(0);
   const eventsFilterOptionsRequestControllerRef = useRef<AbortController | null>(null);
   const requestLogControllerRef = useRef<AbortController | null>(null);
@@ -1453,6 +1463,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
     if (coworker) return () => {
       requestController.abort();
     };
+    let retryTimer: number | undefined;
     void fetchStatus(requestController.signal)
       .then((nextStatus) => {
         if (requestController.signal.aborted) return;
@@ -1463,12 +1474,29 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
         if (requestController.signal.aborted) return;
         if (error instanceof ApiError && error.status === 401) {
           onAuthRequired?.();
+          return;
         }
+        // Controls stay hidden until a status answer arrives, so a failed read is retried
+        // with backoff instead of leaving them hidden until the page reloads.
+        const delayMs = Math.min(STATUS_RETRY_BASE_MS * 2 ** statusRetryAttempt, STATUS_RETRY_MAX_MS);
+        retryTimer = window.setTimeout(() => setStatusRetryAttempt((attempt) => attempt + 1), delayMs);
       });
     return () => {
       requestController.abort();
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     };
-  }, [coworker, onAuthRequired]);
+  }, [coworker, onAuthRequired, statusRetryAttempt]);
+
+  // A coworker install's sync state changes between rounds, so the admin status is re-read while the page is visible.
+  useEffect(() => {
+    if (coworker || !coworkerInstall) return undefined;
+    const refreshSyncStatus = () => {
+      if (document.visibilityState !== 'visible') return;
+      void fetchStatus().then(setStatus).catch(() => undefined);
+    };
+    const timer = window.setInterval(refreshSyncStatus, COWORKER_SYNC_STATUS_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [coworker, coworkerInstall]);
 
   useEffect(() => {
     const requestController = new AbortController();
@@ -2201,6 +2229,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
   const pageChildren = (
     <>
     {coworker?.renderToolbar(toolbarRangeControls)}
+    {!coworker && coworkerInstall && status?.coworker_sync && <SyncFreshnessBanner sync={adminSyncFreshness(status.coworker_sync)} detailed />}
     {coworker && <SyncFreshnessBanner sync={coworker.status?.sync} />}
     {coworker && activeTab === 'overview' && coworkerCostCoverage?.key === coworkerCostCoverageKey && (() => {
       const summary = summarizeCostCoverage(coworkerCostCoverage.data);
@@ -2381,7 +2410,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
                   onWindowChange={setActivityWindow}
                 />
                 <ChartLifecycleProvider queryKey={JSON.stringify([usageRangeQuery, requestApiKeyId])} source={overviewComparisons} refreshSignal={comparisonChartRefresh}>
-                  <UsageComparisonCharts keyViewer={Boolean(coworker)} isDark={resolvedTheme === 'dark'} isMobile={isMobile} comparisons={overviewComparisons ?? undefined} loading={comparisonsLoading} enterReady={overviewEnterReady} />
+                  <UsageComparisonCharts isDark={resolvedTheme === 'dark'} isMobile={isMobile} comparisons={overviewComparisons ?? undefined} loading={comparisonsLoading} enterReady={overviewEnterReady} />
                 </ChartLifecycleProvider>
               </>
             )}
@@ -2482,7 +2511,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
                   onModelFilterChange={handleEventsModelFilterChange}
                   onSourceFilterChange={handleEventsSourceFilterChange}
                   onResultFilterChange={handleEventsResultFilterChange}
-                  onImportOpen={coworker || coworkerInstall ? undefined : handleEventsImportOpen}
+                  onImportOpen={readOnly || coworkerInstall ? undefined : handleEventsImportOpen}
                   onExport={coworker ? undefined : handleEventsExport}
                   hideBulkExport={Boolean(coworker)}
                   importExportDisabled={import.meta.env.MODE === 'demo'}
@@ -2554,6 +2583,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
                       onRefreshInspectionStatus={credentialsData.refreshQuotaInspectionStatus}
                       onStartInspection={credentialsData.startQuotaInspection}
                       onAfterInvalidAccountAction={credentialsData.refresh}
+                      readOnly={readOnly}
                     />
                     </CredentialFirstRevealContext.Provider>
                   )}
@@ -2580,6 +2610,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
                       onPageSizeChange={credentialsData.setAiProviderPageSize}
                       onActiveOnlyChange={credentialsData.setAiProviderActiveOnly}
                       onSortChange={credentialsData.setAiProviderSort}
+                      readOnly={readOnly}
                     />
                     </CredentialFirstRevealContext.Provider>
                   )}
@@ -2591,7 +2622,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
             {activeTab === 'models' && (
               <div className={styles.settingsSections}>
                 <ModelCatalog ref={modelCatalogRef} catalog={modelCatalog} coworker={Boolean(coworker)} />
-                {!coworker && <PricingSettings ref={pricingSettingsRef} pricing={modelPricing} timezone={statusTimeZone} onAuthRequired={onAuthRequired}
+                {!coworker && status !== null && !coworkerInstall && <PricingSettings ref={pricingSettingsRef} pricing={modelPricing} timezone={statusTimeZone} onAuthRequired={onAuthRequired}
                   onRecalculationSettled={() => { void credentialsData.refreshAfterRecalculation() }} />}
               </div>
             )}
@@ -2613,6 +2644,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
                   savingId={apiKeySettingsSavingId}
                   onSaveAlias={handleSaveApiKeyAlias}
                   onNotice={showTopNotice}
+                  readOnly={readOnly}
                 />
               </div>
             )}
@@ -2631,7 +2663,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
         {pageChildren}
       </PageShell>
     )}
-      {credentialEditSelection && <CredentialEditModal
+      {credentialEditSelection && !readOnly && <CredentialEditModal
         key={`${credentialEditSelection.kind}:${credentialEditSelection.row.identity.id}`}
         selection={credentialEditSelection}
         fallbackFocusRef={credentialEditFallbackRef}
@@ -2663,6 +2695,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
         onRenewSubscription={handleCredentialDetailSubscriptionRenew}
         onUndoSubscriptionRenewal={handleCredentialDetailSubscriptionUndo}
         onClose={handleCredentialDetailClose}
+        readOnly={readOnly}
       />
       <RequestEventsImportModal
         open={eventsImportModalOpen}

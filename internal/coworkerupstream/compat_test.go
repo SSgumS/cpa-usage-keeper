@@ -21,7 +21,7 @@ func serveBody(t *testing.T, body string) *Client {
 		_, _ = io.WriteString(w, body)
 	}))
 	t.Cleanup(server.Close)
-	return NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	return NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 }
 
 func assertNoMarker(t *testing.T, label string, value any) {
@@ -325,7 +325,7 @@ func TestFetchAuthQuotasMidWalkMalformedPageStaysIncomplete(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":"x"}`)
 	}))
 	t.Cleanup(server.Close)
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	page, err := client.FetchAuthQuotas(context.Background(), 1, 84, 2000)
 	if err == nil || !page.Incomplete {
 		t.Fatalf("a malformed later page must mark the whole result incomplete: %v %+v", err, page)
@@ -363,7 +363,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor(body.Items, revision))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		response, err := client.FetchEffectivePricingBatched(context.Background(), pairs)
 		if err != nil {
 			t.Fatalf("batched fetch: %v", err)
@@ -391,7 +391,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor(body.Items, current))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		response, err := client.FetchEffectivePricingBatched(context.Background(), pairs)
 		if err != nil {
 			t.Fatalf("drift retry must succeed: %v", err)
@@ -410,7 +410,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor(body.Items, revision))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		response, err := client.FetchEffectivePricingBatched(context.Background(), nil)
 		if err != nil {
 			t.Fatalf("revision-only request with no items must succeed: %v", err)
@@ -425,7 +425,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor([]EffectivePair{{Provider: "anthropic", Model: "extra"}}, revision))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		if _, err := client.FetchEffectivePricingBatched(context.Background(), nil); err == nil {
 			t.Fatalf("unexpected item on a revision-only request must fail the round")
 		}
@@ -441,7 +441,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor(items, revision))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		if _, err := client.FetchEffectivePricingBatched(context.Background(), []EffectivePair{{Model: "a"}}); err == nil {
 			t.Fatalf("unexpected item must fail the round")
 		}
@@ -456,7 +456,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor(body.Items[1:], revision))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		if _, err := client.FetchEffectivePricingBatched(context.Background(), []EffectivePair{{Model: "a"}, {Model: "b"}}); err == nil {
 			t.Fatalf("missing pair must fail the round")
 		}
@@ -472,7 +472,7 @@ func TestFetchEffectivePricingBatchedContract(t *testing.T) {
 			_, _ = io.WriteString(w, responseFor(items, revision))
 		}))
 		t.Cleanup(server.Close)
-		client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+		client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 		if _, err := client.FetchEffectivePricingBatched(context.Background(), []EffectivePair{{Model: "a"}}); err == nil {
 			t.Fatalf("duplicate pair must fail the round")
 		}

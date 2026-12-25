@@ -479,6 +479,46 @@ unresolved entries, and the app root is retained.
   touch the incumbent installation (ref: DL-010). On Windows the recovery
   point keeps the retiring binary plus a WAL-consistent database set.
 
+## Admin mirror
+
+The coworker copies main's usage events, API keys, usage identities with their
+statistics, quota observations and error events into its own database every
+`SYNC_INTERVAL`. Admin pages read that copy and can lag main by about one round.
+
+- **Differences from main.** Costs and Models page prices come from Credit
+  Manager. Quota totals are recomputed locally with that cost. Quota cards show
+  the last copied observation, and inspection results are available only on main.
+- **Read-only admin.** Admin writes return 403 with code `read_only_mirror`; make
+  the change on main and the next round copies it. A local edit would be
+  overwritten, and a write to CPA would change main's live system. Ending login
+  sessions of this instance and the Credit Manager price-rule routes stay
+  available.
+- **Sync state.** The admin header and `/status` (`coworker_sync`) show the
+  overall state, each copied table and the price age. One failing table keeps its
+  last copy and does not stop the others.
+- **Sensitive data.** The coworker database and its backups hold main's account
+  names and any native API keys. Protect them like main's database.
+- **Upgrade from beta09.** In place, with no full event re-import. The first start
+  rebuilds the latency statistics once.
+- **Rollback rule.** Roll back only to a build that copies the tables above, never
+  to `v2.2.3-coworker-beta09`: it has live admin writes to CPA, corrupts the
+  copied identity statistics and exposes account names to coworkers. The guided
+  controller offers no upgrade or rollback while no tested pair is recorded. A
+  direct upgrade with `Upgrade-CoworkerKeeper.ps1` that fails its gates rolls back
+  to the generation it captured, which can be beta09; the scripts do not check
+  this rule, so the operator must upgrade again before using that instance.
+- **Rollback after archive moves.** Once this build has moved archived events into
+  its local `usage_events_archive`, an older build does not read that table. Its
+  normal rounds still work, but a full reconcile there would insert those events a
+  second time. Go back to an older build only together with the database set
+  captured before the upgrade: `Rollback-CoworkerKeeper.ps1 -RestoreDatabase`.
+  Plain `Rollback-CoworkerKeeper.ps1` (without `-RestoreDatabase`) restores the
+  binary and scripts only and leaves the moved rows in the database. The
+  pre-upgrade snapshot is taken by `Upgrade-CoworkerKeeper.ps1` as `app.db.backup`
+  with its WAL and SHM sidecars whenever `app.db` exists, and `-RestoreDatabase`
+  restores that set. Rolling back without restoring the database accepts the
+  duplicate-insert risk knowingly.
+
 ## Cost states and settlement
 
 Each coworker event carries `cost_status` beside `cost_available`:

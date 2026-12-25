@@ -228,7 +228,10 @@ func TestCoworkerRollupsKeepArchivedRowsWhenRepairingSameBucket(t *testing.T) {
 	requireOwnerRollupTotals(t, "key-a before archive", readOwnerRollupTotals(t, db, svc, "key-a", readStart, readEnd),
 		ownerRollupTotals{Overview: 2, ActivityShort: 2, ActivityDaily: 2, LatencyPoints: 2})
 
-	archiveCoworkerEvent(t, db, 1)
+	moveSourceEventToArchive(t, sourceDB, 1)
+	if err := scheduler.syncOnce(ctx); err != nil {
+		t.Fatalf("sync after the archive move: %v", err)
+	}
 	if _, err := sourceDB.Exec(`UPDATE usage_events SET api_group_key = 'key-b' WHERE id = 2`); err != nil {
 		t.Fatalf("move owner of event 2: %v", err)
 	}
@@ -256,19 +259,6 @@ func TestCoworkerRollupsKeepArchivedRowsWhenRepairingSameBucket(t *testing.T) {
 		if cost != want {
 			t.Fatalf("overview cost for %s = %v, want %v", owner, cost, want)
 		}
-	}
-}
-
-// archiveCoworkerEvent moves one hot coworker row into the local archive with its ID intact,
-// the same shape the retention archive produces for rows every aggregation has already counted.
-func archiveCoworkerEvent(t *testing.T, db *gorm.DB, id int64) {
-	t.Helper()
-	columns := entities.UsageEventStorageColumns
-	if err := db.Exec(fmt.Sprintf(`INSERT INTO usage_events_archive (%[1]s) SELECT %[1]s FROM usage_events WHERE id = ?`, columns), id).Error; err != nil {
-		t.Fatalf("copy event %d to local archive: %v", id, err)
-	}
-	if err := db.Exec(`DELETE FROM usage_events WHERE id = ?`, id).Error; err != nil {
-		t.Fatalf("remove event %d from local hot lane: %v", id, err)
 	}
 }
 

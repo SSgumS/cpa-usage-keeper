@@ -80,3 +80,23 @@ func TestCoworkerSourcePseudonymsCoverOAuthAndAPIKey(t *testing.T) {
 		}
 	}
 }
+
+// A failed owner option lookup must answer with a generic internal error, never
+// the database error text.
+func TestCoworkerSourceFilterHidesDatabaseErrorText(t *testing.T) {
+	stub := newCoworkerUpstreamStub()
+	h := newCoworkerHarness(t, stub, 15*time.Minute)
+	h.seedSyncSuccess(t)
+	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+	if err := h.db.Exec(`DROP TABLE usage_events`).Error; err != nil {
+		t.Fatalf("drop usage_events: %v", err)
+	}
+
+	resp := coworkerGet(t, h.router, "/api/v1/coworker/usage/events?range=7d&source=anything", cookie)
+	if resp.Code != http.StatusInternalServerError {
+		t.Fatalf("source filter with failing lookup status %d, want 500: %s", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(resp.Body.String(), "no such table") {
+		t.Fatalf("database error text leaked to coworker: %s", resp.Body.String())
+	}
+}

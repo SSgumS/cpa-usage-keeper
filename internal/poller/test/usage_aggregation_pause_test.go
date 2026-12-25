@@ -94,7 +94,7 @@ func TestAggregationPauseWaitsForReaderPageAndBlocksRunOnce(t *testing.T) {
 	var blockOnce sync.Once
 	const callback = "test:block_aggregation_page"
 	if err := db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
-		if tx.Statement.Table == "usage_events" && len(tx.Statement.Selects) == 1 && tx.Statement.Selects[0] == entities.UsageAggregationEventProjectionColumns {
+		if tx.Statement.Table == "usage_events" && len(tx.Statement.Selects) == 1 && isAggregationEventPageSelect(tx.Statement.Selects[0]) {
 			blockOnce.Do(func() { close(pageStarted); <-releasePage })
 		}
 	}); err != nil {
@@ -168,7 +168,7 @@ func TestAggregationPauseCancellationWhilePageActiveRestoresRunner(t *testing.T)
 	var once sync.Once
 	const callback = "test:cancel_active_aggregation_page"
 	if err := db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
-		if tx.Statement.Table == "usage_events" && len(tx.Statement.Selects) == 1 && tx.Statement.Selects[0] == entities.UsageAggregationEventProjectionColumns {
+		if tx.Statement.Table == "usage_events" && len(tx.Statement.Selects) == 1 && isAggregationEventPageSelect(tx.Statement.Selects[0]) {
 			once.Do(func() { close(pageStarted); <-releasePage })
 		}
 	}); err != nil {

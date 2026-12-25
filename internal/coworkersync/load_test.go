@@ -183,7 +183,7 @@ func newLoadTestEnv(t *testing.T, events int) *loadTestEnv {
 	}
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = pool.Close() })
-	if err := coworkerDB.AutoMigrate(&entities.UsageEvent{}, &CoworkerSyncState{}, &entities.CoworkerUsageIdentity{}, &entities.QuotaCycle{}, &entities.QuotaPercentSegment{}); err != nil {
+	if err := coworkerDB.AutoMigrate(&entities.UsageEvent{}, &entities.UsageEventArchive{}, &entities.UsageAggregationCheckpoint{}, &CoworkerSyncState{}, &entities.CoworkerUsageIdentity{}, &entities.QuotaCycle{}, &entities.QuotaPercentSegment{}); err != nil {
 		t.Fatalf("migrate coworker test db: %v", err)
 	}
 	// ON CONFLICT upsert needs the unique identity index; migrations create it
@@ -206,7 +206,9 @@ func newLoadTestEnv(t *testing.T, events int) *loadTestEnv {
 	}
 
 	committer := &loadTestCommitter{}
-	scheduler := NewScheduler(&SourceReader{db: sourceDB}, coworkerDB, loadTestCost{}, committer, SchedulerOptions{
+	source := &SourceReader{db: sourceDB}
+	validateSourceForTest(t, source)
+	scheduler := NewScheduler(source, coworkerDB, loadTestCost{}, committer, SchedulerOptions{
 		Interval:    time.Second,
 		ReadOverlap: 30 * time.Minute,
 		StaleAfter:  15 * time.Minute,

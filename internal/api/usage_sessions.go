@@ -123,7 +123,28 @@ func parseUsageSessionsQuery(req *http.Request, now time.Time) (servicedto.Usage
 	return result, cursor, nil
 }
 
-func registerUsageSessionsRoute(router gin.IRoutes, usage service.UsageProvider, identities service.UsageIdentityProvider, keys service.CPAAPIKeyProvider) {
+// usageSessionRelabel lets the coworker view replace identifiers that the Admin builder
+// derives from raw data. A zero value keeps Admin's output.
+type usageSessionRelabel struct {
+	sessionID  func(apiGroupKey, rootSessionID string) string
+	sourceType func(sourceType string) string
+}
+
+func (r usageSessionRelabel) sessionIDFor(apiGroupKey, rootSessionID string) string {
+	if r.sessionID != nil {
+		return r.sessionID(apiGroupKey, rootSessionID)
+	}
+	return usageSessionOpaqueID(apiGroupKey + "\x00" + rootSessionID)
+}
+
+func (r usageSessionRelabel) sourceTypeFor(sourceType string) string {
+	if r.sourceType != nil {
+		return r.sourceType(sourceType)
+	}
+	return sourceType
+}
+
+func registerUsageSessionsRoute(router gin.IRoutes, usage service.UsageProvider, identities service.UsageIdentityProvider, keys service.CPAAPIKeyProvider, relabel usageSessionRelabel) {
 	router.GET("/usage/sessions", func(c *gin.Context) {
 		filter, cursor, err := parseUsageSessionsQuery(c.Request, timeutil.NormalizeStorageTime(time.Now()))
 		if err != nil {
@@ -158,14 +179,14 @@ func registerUsageSessionsRoute(router gin.IRoutes, usage service.UsageProvider,
 			if !row.FirstActivity.IsZero() {
 				firstActivity = timeutil.FormatStorageTime(row.FirstActivity)
 			}
-			item := usageSessionPayload{ID: usageSessionOpaqueID(row.APIGroupKey + "\x00" + row.RootSessionID), RootSessionID: row.RootSessionID, FirstActivity: firstActivity, LastActivity: timeutil.FormatStorageTime(row.LatestActivity), APIKey: usageEventAPIKeyLabel(row.APIGroupKey, keyInfos), SubagentCount: row.SubagentCount, TotalCount: row.TotalCount, SuccessCount: row.SuccessCount, FailedCount: row.FailedCount, LatencyAvgMS: row.LatencyAvgMS, TTFTAvgMS: row.TTFTAvgMS, Tokens: usageEventTokenPayload{InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, ReasoningTokens: row.ReasoningTokens, CacheReadTokens: row.CacheReadTokens, CacheCreationTokens: row.CacheCreationTokens, TotalTokens: row.TotalTokens}, CacheReadRate: row.CacheReadRate, KnownCostUSD: row.KnownCostUSD, UnpricedCount: row.UnpricedCount, ProvisionalCostCount: row.ProvisionalCostCount, PendingCostCount: row.PendingCostCount, Sources: make([]usageSessionSourcePayload, 0, len(row.Sources)), Models: make([]usageSessionModelPayload, 0, len(row.Models))}
+			item := usageSessionPayload{ID: relabel.sessionIDFor(row.APIGroupKey, row.RootSessionID), RootSessionID: row.RootSessionID, FirstActivity: firstActivity, LastActivity: timeutil.FormatStorageTime(row.LatestActivity), APIKey: usageEventAPIKeyLabel(row.APIGroupKey, keyInfos), SubagentCount: row.SubagentCount, TotalCount: row.TotalCount, SuccessCount: row.SuccessCount, FailedCount: row.FailedCount, LatencyAvgMS: row.LatencyAvgMS, TTFTAvgMS: row.TTFTAvgMS, Tokens: usageEventTokenPayload{InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, ReasoningTokens: row.ReasoningTokens, CacheReadTokens: row.CacheReadTokens, CacheCreationTokens: row.CacheCreationTokens, TotalTokens: row.TotalTokens}, CacheReadRate: row.CacheReadRate, KnownCostUSD: row.KnownCostUSD, UnpricedCount: row.UnpricedCount, ProvisionalCostCount: row.ProvisionalCostCount, PendingCostCount: row.PendingCostCount, Sources: make([]usageSessionSourcePayload, 0, len(row.Sources)), Models: make([]usageSessionModelPayload, 0, len(row.Models))}
 			if row.ClientID != "" {
 				item.Client = &usageSessionClientPayload{ID: row.ClientID, Name: row.ClientName}
 			}
 			for _, source := range row.Sources {
 				identity, matched := resolver.resolveByAuthIndex(source.AuthIndex)
 				name, _ := usageEventPublicSource(servicedto.UsageEventRecord{AuthType: source.AuthType, AuthIndex: source.AuthIndex, Provider: source.Provider, Source: source.Source}, identity, matched)
-				sourceType := usageEventSourceType(source.AuthType, source.Provider, identity)
+				sourceType := relabel.sourceTypeFor(usageEventSourceType(source.AuthType, source.Provider, identity))
 				item.Sources = append(item.Sources, usageSessionSourcePayload{ID: usageSessionOpaqueID(source.IdentityKey), Source: name, SourceType: sourceType, TotalTokens: source.TotalTokens, RecordCount: source.RecordCount})
 			}
 			for _, model := range row.Models {

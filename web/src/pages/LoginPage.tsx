@@ -27,6 +27,8 @@ type LoginErrors = {
 
 interface LoginPageProps extends LoginErrors {
   loading?: boolean;
+  /** False on a coworker install, where the API key login is always refused. */
+  apiKeyLoginEnabled?: boolean;
   oidcEnabled?: boolean;
   onOIDCLogin?: () => Promise<void>;
   onPasswordSubmit: (password: string) => Promise<void>;
@@ -60,7 +62,7 @@ export function LoginBackdrop() {
   );
 }
 
-export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, adminError = '', apiKeyError = '', onPasswordSubmit, onAPIKeySubmit, onCoworkerKeySubmit }: LoginPageProps) {
+export function LoginPage({ loading = false, apiKeyLoginEnabled = true, oidcEnabled = false, onOIDCLogin, adminError = '', apiKeyError = '', onPasswordSubmit, onAPIKeySubmit, onCoworkerKeySubmit }: LoginPageProps) {
   const { t } = useTranslation();
   const theme = useThemeStore((state) => state.theme);
   const setTheme = useThemeStore((state) => state.setTheme);
@@ -135,6 +137,7 @@ export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, a
             >
               {t('auth.admin_tab')}
             </button>
+            {apiKeyLoginEnabled && (
             <button
               type="button"
               role="tab"
@@ -145,6 +148,7 @@ export function LoginPage({ loading = false, oidcEnabled = false, onOIDCLogin, a
             >
               {t('auth.api_key_tab')}
             </button>
+            )}
             <button
               type="button"
               role="tab"

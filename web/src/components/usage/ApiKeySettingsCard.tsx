@@ -94,6 +94,8 @@ export interface ApiKeySettingsCardProps {
   hideApiKeyPlaintext?: boolean;
   loading?: boolean;
   savingId?: string | null;
+  /** Coworker installs show the keys read-only; the alias is changed on the main keeper. */
+  readOnly?: boolean;
   onSaveAlias: (id: string, keyAlias: string) => void | Promise<void>;
   onNotice?: (kind: 'success' | 'info' | 'error', message: string) => void;
 }
@@ -148,7 +150,7 @@ function ApiKeyAliasModal({ item, displayName, onSaveAlias, onClose }: {
   );
 }
 
-function ApiKeyIdentityCard({ item, hideApiKeyPlaintext, saving, copied, onCopy, onSaveAlias, renderSourceText }: {
+function ApiKeyIdentityCard({ item, hideApiKeyPlaintext, saving, copied, readOnly, onCopy, onSaveAlias, renderSourceText }: {
   item: CpaApiKeySettingsItem;
   hideApiKeyPlaintext: boolean;
   saving: boolean;
@@ -156,6 +158,7 @@ function ApiKeyIdentityCard({ item, hideApiKeyPlaintext, saving, copied, onCopy,
   onCopy: (id: string, apiKey: string) => Promise<void>;
   onSaveAlias: ApiKeySettingsCardProps['onSaveAlias'];
   renderSourceText: (value: string) => ReactNode;
+  readOnly: boolean;
 }) {
   const { t } = useTranslation();
   const [revealed, setRevealed] = useState(false);
@@ -186,7 +189,7 @@ function ApiKeyIdentityCard({ item, hideApiKeyPlaintext, saving, copied, onCopy,
       <div className={styles.apiKeySettingsName}>
         {/* 保存期间保留编辑按钮节点供弹窗回焦，且不重复打开弹窗。 */}
         <CredentialAliasEditor identityId={item.id} displayName={<span className={styles.apiKeySettingsText} tabIndex={0}>{name}</span>}
-          onEdit={() => { if (!saving) setEditing(true); }} />
+          onEdit={readOnly ? undefined : () => { if (!saving) setEditing(true); }} />
       </div>
       <div className={styles.apiKeySettingsMeta}>
         <div className={styles.apiKeySettingsKeySpace}>
@@ -206,7 +209,7 @@ function ApiKeyIdentityCard({ item, hideApiKeyPlaintext, saving, copied, onCopy,
   );
 }
 
-export function ApiKeySettingsCard({ apiKeys, hideApiKeyPlaintext = false, loading = false, savingId = null, onSaveAlias, onNotice }: ApiKeySettingsCardProps) {
+export function ApiKeySettingsCard({ apiKeys, hideApiKeyPlaintext = false, loading = false, savingId = null, readOnly = false, onSaveAlias, onNotice }: ApiKeySettingsCardProps) {
   const { t } = useTranslation();
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -250,7 +253,7 @@ export function ApiKeySettingsCard({ apiKeys, hideApiKeyPlaintext = false, loadi
         ) : (
           <div className={styles.apiKeySettingsList}>
             {apiKeys.map((item) => <ApiKeyIdentityCard key={item.id} item={item} hideApiKeyPlaintext={hideApiKeyPlaintext}
-              saving={savingId === item.id} copied={copiedId === item.id} onCopy={handleCopyApiKey} onSaveAlias={onSaveAlias} renderSourceText={renderSourceText} />)}
+              saving={savingId === item.id} copied={copiedId === item.id} readOnly={readOnly} onCopy={handleCopyApiKey} onSaveAlias={onSaveAlias} renderSourceText={renderSourceText} />)}
           </div>
         )}
       </div>

@@ -482,6 +482,7 @@ func mapRealtimeUsageTopItems(items []repodto.RealtimeUsageTopItemRecord) []serv
 			Requests:        item.Requests,
 			CostUSD:         item.CostUSD,
 			Share:           item.Share,
+			Unattributed:    item.Unattributed,
 		})
 	}
 	return result

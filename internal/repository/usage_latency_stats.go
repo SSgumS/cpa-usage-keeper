@@ -46,7 +46,7 @@ func AggregateUsageLatencyStatsBatch(ctx context.Context, db *gorm.DB, now time.
 	if err != nil {
 		return 0, err
 	}
-	events, err := LoadUsageAggregationEventPage(ctx, db, snapshot.LatencyCursor, targetEventID, usageLatencyAggregationBatchSize)
+	events, err := LoadUsageAggregationEventPageWithSampleKey(ctx, db, snapshot.LatencyCursor, targetEventID, usageLatencyAggregationBatchSize)
 	if err != nil {
 		return 0, err
 	}

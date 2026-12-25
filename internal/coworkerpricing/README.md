@@ -43,10 +43,12 @@ interprets raw pricing rules (ref: DL-005).
 
 The pricing engine is wired before the source sync scheduler starts, so every
 event inserted by backfill or incremental sync is priced at insertion (ref:
-DL-011). Pairs to quote come from one `GROUP BY provider, model` pass over
-local `usage_events`: a pair with any pending or provisional row leads, then
-the rest, each group ordered by most recent event id (`MAX(id)` descending,
-provider and model as stable ties). The list is unioned with Main's distinct
+DL-011). Pairs to quote come from one `GROUP BY provider, model` query over
+local `usage_events` and `usage_events_archive`: a pair with any pending or
+provisional row leads, then the rest. In each group, pairs with a current event
+come before pairs found only in the archive, because after a first copy the
+archive holds the highest ids; then `MAX(id)` descending, provider and model as
+stable ties. The list is unioned with Main's distinct
 pairs when Main is readable; a Main
 failure is logged and ignored (ref: DL-005). Every refresh also requests the
 pairs of the current snapshot, so a round that runs before backfill or Main
@@ -59,8 +61,9 @@ DL-003):
 
 1. Pause ordinary aggregation and catch overview buckets up to the current
    maximum event id (the target).
-2. Page `provisional`/`pending` rows with id at or below the target, 1000 per
-   page, and re-evaluate them against the fresh snapshot.
+2. Page `provisional`/`pending` rows, 1000 per page, and re-evaluate them
+   against the fresh snapshot: current rows with id at or below the target, then
+   all archived rows, which are counted before they move.
 3. Apply each page in one writer transaction: only rows still
    `provisional`/`pending` are updated, and only those rows add their
    old-to-new cost and unavailable-count deltas to the hourly/daily overview

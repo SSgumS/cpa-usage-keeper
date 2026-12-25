@@ -13,6 +13,8 @@ export interface AuthSessionResponse {
   authenticated: boolean
   oidc_login_enabled?: boolean
   ranking_enabled?: boolean
+  /** Only an explicit false hides the API key login tab; a missing field keeps main's login unchanged. */
+  api_key_login_enabled?: boolean
   role?: AuthRole
   api_key?: AuthSessionAPIKeySummary
 }
@@ -49,6 +51,8 @@ export interface StatusResponse {
   cpa_public_url?: string
   cpa_request_log_access_enabled?: boolean
   coworker_install?: boolean
+  read_only?: boolean
+  coworker_sync?: CoworkerSyncStatus
   last_error?: string
   last_warning?: string
   last_status?: string
@@ -687,6 +691,8 @@ export interface UsageQuotaCheckResponse {
   subscription?: UsageSubscriptionInfo
   rateLimitResetCreditsAvailableCount?: number | null
   claudeResetGrants?: ClaudeResetGrantStatus
+  /** Client-side: the cache item's refreshed_at, when the quota was read from the cache. */
+  refreshed_at?: string
 }
 
 export interface ClaudeResetGrant {
@@ -1332,4 +1338,30 @@ export interface SyncFreshness {
   lanes: SyncFreshnessLane[];
   stale: boolean;
   error?: string;
+  /** Admin-only detail from the main-keeper status; coworker payloads never carry it. */
+  tables?: CoworkerSyncTableStatus[];
+  pricing?: CoworkerSyncPricingStatus;
+}
+
+// Admin status for a coworker install: error classes only, never raw error text.
+export interface CoworkerSyncTableStatus {
+  name: string;
+  last_success_at: string | null;
+  state: string;
+  error_class: string;
+}
+
+export interface CoworkerSyncPricingStatus {
+  fetched_at: string | null;
+  stale: boolean;
+}
+
+export interface CoworkerSyncStatus {
+  state?: SyncFreshnessState;
+  stale: boolean;
+  source_available: boolean;
+  last_attempt_at: string | null;
+  last_error_class?: string;
+  tables: CoworkerSyncTableStatus[];
+  pricing?: CoworkerSyncPricingStatus;
 }

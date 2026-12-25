@@ -153,6 +153,8 @@ export const ModelCatalog = forwardRef<ModelCatalogHandle, { catalog: ModelCatal
   )
 
   const ratesNotice = prices && prices.state !== 'ok' ? <p role="status">{t('usage_stats.models_rates_unavailable')}</p> : null
+  // Admin on a coworker install: the rates come from Credit Manager, not from the local price list.
+  const priceSourceNotice = prices && !coworker ? <p>{t('usage_stats.models_prices_source')}</p> : null
   const copyNoticeNode = copyNotice ? <span className={styles.copyNotice} role="status">{copyNotice}</span> : null
 
   return <section className={styles.catalog} aria-label={t('usage_stats.models_catalog_title')}>
@@ -172,6 +174,7 @@ export const ModelCatalog = forwardRef<ModelCatalogHandle, { catalog: ModelCatal
       <Button variant="secondary" appearance="action" disabled={loading} onClick={() => void refresh()}>{t('common.retry')}</Button>
     </div> : null}
     {ratesNotice}
+    {priceSourceNotice}
     <div ref={listViewport} className={styles.listViewport} aria-busy={loading}
       role="region" aria-label={t('usage_stats.models_list_label')} tabIndex={0}>
       {loading && !loaded ? <div className={styles.grid} aria-label={t('common.loading')}>

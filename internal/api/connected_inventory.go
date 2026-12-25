@@ -63,7 +63,7 @@ type connectedInventorySnapshot struct {
 
 // buildConnectedInventorySnapshot derives inventory rows and configured tier
 // shares. routingStrategy is the Credit Manager strategy ("" when unknown).
-func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingStrategy string) connectedInventorySnapshot {
+func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingStrategy string, pseudonyms *coworkerupstream.Pseudonymizer) connectedInventorySnapshot {
 	snapshot := connectedInventorySnapshot{
 		routingStrategy:  routingStrategy,
 		cpaStrategy:      inventory.CPAStrategy,
@@ -73,7 +73,7 @@ func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingSt
 	for _, auth := range inventory.Auths {
 		snapshot.entries = append(snapshot.entries, connectedInventoryEntry{
 			Kind:      connectedInventoryKindAuth,
-			Pseudonym: coworkerupstream.PseudonymFor(auth.ID, auth.AuthIndex),
+			Pseudonym: pseudonyms.Account(auth.ID, auth.AuthIndex),
 			AuthIndex: auth.AuthIndex,
 			Provider:  auth.Provider,
 			Status:    auth.Status,
@@ -81,7 +81,7 @@ func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingSt
 			Models:    authDisplayModels(auth, inventory.OAuthAliases),
 		})
 	}
-	labels := providerGroupLabels(inventory.ProviderGroups)
+	labels := keyedProviderGroupLabels(inventory.ProviderGroups, pseudonyms)
 	for index, group := range inventory.ProviderGroups {
 		status := "active"
 		if group.Disabled {
@@ -95,7 +95,7 @@ func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingSt
 			}
 			snapshot.entries = append(snapshot.entries, connectedInventoryEntry{
 				Kind:      connectedInventoryKindAIProvider,
-				Pseudonym: coworkerupstream.PseudonymFor(labels[index], identity),
+				Pseudonym: pseudonyms.Label("provider-group", labels[index]+"\x00"+identity),
 				AuthIndex: group.AuthIndex,
 				Provider:  labels[index],
 				Status:    status,
@@ -111,7 +111,7 @@ func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingSt
 			}
 			snapshot.entries = append(snapshot.entries, connectedInventoryEntry{
 				Kind:      connectedInventoryKindAIProvider,
-				Pseudonym: coworkerupstream.PseudonymFor("provider-key:"+group.Type, identity),
+				Pseudonym: pseudonyms.Label("provider-key", group.Type+"\x00"+identity),
 				AuthIndex: key.AuthIndex,
 				Provider:  labels[index],
 				Status:    status,
@@ -125,7 +125,7 @@ func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingSt
 			snapshot.tiers = tiers
 		}
 	}
-	protectInventoryLabels(&snapshot, inventory)
+	protectInventoryLabels(&snapshot, inventory, pseudonyms)
 	return snapshot
 }
 
@@ -302,7 +302,24 @@ func groupMembers(group cpa.InventoryProviderGroup, groupIndex int) []groupMembe
 	return members
 }
 
+// providerGroupLabels names each group for the tier computation. The label is
+// internal only: it carries the raw identity, so it is never returned to a browser.
+// keyedProviderGroupLabels is the browser-facing form.
 func providerGroupLabels(groups []cpa.InventoryProviderGroup) []string {
+	return groupLabels(groups, func(_ cpa.InventoryProviderGroup, identity string) string {
+		return identity
+	})
+}
+
+// keyedProviderGroupLabels is the browser-facing group name: an openai-compatible
+// group is named by a keyed pseudonym of its configured name and identity.
+func keyedProviderGroupLabels(groups []cpa.InventoryProviderGroup, pseudonyms *coworkerupstream.Pseudonymizer) []string {
+	return groupLabels(groups, func(group cpa.InventoryProviderGroup, identity string) string {
+		return pseudonyms.Label("openai-compatibility", group.Type+"\x00"+identity)
+	})
+}
+
+func groupLabels(groups []cpa.InventoryProviderGroup, compatibilityIdentity func(cpa.InventoryProviderGroup, string) string) []string {
 	labels := make([]string, len(groups))
 	for index, group := range groups {
 		if group.Type != connectedOpenAICompatibilityType {
@@ -323,7 +340,7 @@ func providerGroupLabels(groups []cpa.InventoryProviderGroup) []string {
 		if identity == "" {
 			identity = groupFallbackIdentity(group, index, -1)
 		}
-		labels[index] = connectedOpenAICompatibilityType + "/" + coworkerupstream.PseudonymFor(group.Type, identity)
+		labels[index] = connectedOpenAICompatibilityType + "/" + compatibilityIdentity(group, identity)
 	}
 	return labels
 }
@@ -450,7 +467,7 @@ func credentialKey(authIndex, authID string) string {
 	return "id:" + authID
 }
 
-func protectInventoryLabels(snapshot *connectedInventorySnapshot, inventory cpa.ConnectedInventory) {
+func protectInventoryLabels(snapshot *connectedInventorySnapshot, inventory cpa.ConnectedInventory, pseudonyms *coworkerupstream.Pseudonymizer) {
 	private := make(map[string]bool)
 	for _, auth := range inventory.Auths {
 		for _, value := range []string{auth.ID, auth.AuthIndex, auth.Name} {
@@ -484,7 +501,7 @@ func protectInventoryLabels(snapshot *connectedInventorySnapshot, inventory cpa.
 		if result := safe(value); result != "" {
 			return result
 		}
-		return coworkerupstream.PseudonymFor(value, "provider")
+		return pseudonyms.Label("provider", value)
 	}
 	for index := range snapshot.entries {
 		entry := &snapshot.entries[index]
@@ -511,10 +528,23 @@ func protectInventoryLabels(snapshot *connectedInventorySnapshot, inventory cpa.
 		}
 		entry.Models = models
 	}
+	// Tier backends name openai-compatible groups by the internal label; map it to the keyed name first.
+	keyedByInternal := make(map[string]string)
+	internal := providerGroupLabels(inventory.ProviderGroups)
+	keyed := keyedProviderGroupLabels(inventory.ProviderGroups, pseudonyms)
+	for index := range internal {
+		if internal[index] != keyed[index] {
+			keyedByInternal[internal[index]] = keyed[index]
+		}
+	}
 	for i := range snapshot.tiers {
 		for j := range snapshot.tiers[i].Backends {
 			backend := &snapshot.tiers[i].Backends[j]
-			backend.Provider = provider(backend.Provider)
+			name := backend.Provider
+			if mapped, ok := keyedByInternal[name]; ok {
+				name = mapped
+			}
+			backend.Provider = provider(name)
 			backend.Model = safe(backend.Model)
 		}
 	}

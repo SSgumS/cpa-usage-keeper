@@ -87,7 +87,7 @@ func newCoworkerTestDB(t *testing.T) *gorm.DB {
 	}
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = pool.Close() })
-	if err := db.AutoMigrate(&entities.UsageEvent{}, &coworkersync.CoworkerSyncState{}); err != nil {
+	if err := db.AutoMigrate(&entities.UsageEvent{}, &entities.UsageEventArchive{}, &coworkersync.CoworkerSyncState{}); err != nil {
 		t.Fatalf("migrate coworker test db: %v", err)
 	}
 	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS uniq_usage_events_source_event_id ON usage_events(source_event_id)`).Error; err != nil {

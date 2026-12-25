@@ -5,8 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"cpa-usage-keeper/internal/entities"
-	"gorm.io/gorm"
+	"cpa-usage-keeper/internal/repository"
 )
 
 // ErrContinuityLost reports that a freshly opened Main source no longer
@@ -31,6 +30,34 @@ func laneAvailable(ctx context.Context, src *SourceReader, lane string) (bool, e
 	return src.HasArchive(ctx)
 }
 
+// anchorIdentityColumns are the columns the cursor-anchor comparison reads.
+var anchorIdentityColumns = []string{"id", "timestamp", "request_id"}
+
+// eventLanesHaveColumns reports whether every event lane present in src carries
+// all of columns. A check reads a lane only when this holds, so a drifted layout
+// skips that check instead of failing the probe.
+func eventLanesHaveColumns(ctx context.Context, src *SourceReader, columns []string) (bool, error) {
+	for _, lane := range eventLanes {
+		present, err := laneAvailable(ctx, src, lane)
+		if err != nil {
+			return false, err
+		}
+		if !present {
+			continue
+		}
+		for _, column := range columns {
+			exists, err := src.columnExists(ctx, lane, column)
+			if err != nil {
+				return false, err
+			}
+			if !exists {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 // ensureSourceContinuity probes each source handle once, before any cursor is
 // trusted. Replacement, restoration from an older copy, and id reuse all fail
 // here instead of silently resuming from stale ids. Moves between active and
@@ -51,6 +78,9 @@ func (s *Scheduler) ensureSourceContinuity(ctx context.Context, src *SourceReade
 	return nil
 }
 
+// verifySourceContinuity runs each check whose columns exist in every present
+// event lane. An intact schema runs them all; a drifted one still gets the checks
+// its columns allow, so a replaced source cannot pass merely by drifting.
 func (s *Scheduler) verifySourceContinuity(ctx context.Context, src *SourceReader) error {
 	anchors, storedMax, err := s.storedCursorAnchors()
 	if err != nil {
@@ -59,12 +89,25 @@ func (s *Scheduler) verifySourceContinuity(ctx context.Context, src *SourceReade
 	if len(anchors) == 0 {
 		return nil
 	}
-	sourceMax, err := sourceMaxEventID(ctx, src)
+	idsReadable, err := eventLanesHaveColumns(ctx, src, []string{"id"})
 	if err != nil {
 		return err
 	}
-	if sourceMax < storedMax {
-		return fmt.Errorf("%w: source max id %d is below stored cursor %d", ErrContinuityLost, sourceMax, storedMax)
+	if idsReadable {
+		sourceMax, err := sourceMaxEventID(ctx, src)
+		if err != nil {
+			return err
+		}
+		if sourceMax < storedMax {
+			return fmt.Errorf("%w: source max id %d is below stored cursor %d", ErrContinuityLost, sourceMax, storedMax)
+		}
+	}
+	identityReadable, err := eventLanesHaveColumns(ctx, src, anchorIdentityColumns)
+	if err != nil {
+		return err
+	}
+	if !identityReadable {
+		return nil
 	}
 	for _, anchorID := range anchors {
 		if err := s.verifyAnchorIdentity(ctx, src, anchorID); err != nil {
@@ -109,7 +152,7 @@ func sourceMaxEventID(ctx context.Context, src *SourceReader) (int64, error) {
 		if !present {
 			continue
 		}
-		laneMax, err := src.ReadMaxID(ctx, lane)
+		laneMax, err := src.readMaxID(ctx, lane)
 		if err != nil {
 			return 0, err
 		}
@@ -124,13 +167,12 @@ func sourceMaxEventID(ctx context.Context, src *SourceReader) (int64, error) {
 // the source row carrying that id. A missing source row is not contrary evidence,
 // because retention may prune rows; a present row with a different identity is.
 func (s *Scheduler) verifyAnchorIdentity(ctx context.Context, src *SourceReader, anchorID int64) error {
-	var stored entities.UsageEvent
-	err := s.db.WithContext(ctx).Where("source_event_id = ?", anchorID).First(&stored).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil
-	}
+	stored, copied, err := repository.FindCoworkerEventBySourceID(ctx, s.db, anchorID)
 	if err != nil {
-		return fmt.Errorf("load coworker anchor event %d: %w", anchorID, err)
+		return fmt.Errorf("load coworker anchor event: %w", err)
+	}
+	if !copied {
+		return nil
 	}
 	sourceEvent, found, err := readSourceEventByID(ctx, src, anchorID)
 	if err != nil {
@@ -154,7 +196,7 @@ func readSourceEventByID(ctx context.Context, src *SourceReader, id int64) (Sour
 		if !present {
 			continue
 		}
-		events, err := src.ReadEventsByIDAfter(ctx, lane, id-1, 1)
+		events, err := src.eventsByIDAfter(ctx, lane, id-1, 1)
 		if err != nil {
 			return SourceEvent{}, false, err
 		}

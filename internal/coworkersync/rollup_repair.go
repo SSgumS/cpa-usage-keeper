@@ -36,14 +36,19 @@ func collectRollupChanges(db *gorm.DB, table string, batch []SourceEvent, set *r
 		for _, source := range chunk {
 			ids = append(ids, source.ID)
 		}
-		var existing []entities.UsageEvent
-		if err := db.Select(rollupProjectionColumns).Where("source_event_id IN ?", ids).Find(&existing).Error; err != nil {
-			return fmt.Errorf("load existing rows for rollup change check: %w", err)
-		}
-		previous := make(map[int64]entities.UsageEvent, len(existing))
-		for _, row := range existing {
-			if row.SourceEventID != nil {
-				previous[*row.SourceEventID] = row
+		previous := make(map[int64]entities.UsageEvent, len(chunk))
+		for _, localTable := range repository.CoworkerEventTables {
+			var existing []entities.UsageEvent
+			if err := db.Table(localTable).Select(rollupProjectionColumns).Where("source_event_id IN ?", ids).Find(&existing).Error; err != nil {
+				return fmt.Errorf("load existing %s rows for rollup change check: %w", localTable, err)
+			}
+			for _, row := range existing {
+				if row.SourceEventID == nil {
+					continue
+				}
+				if _, found := previous[*row.SourceEventID]; !found {
+					previous[*row.SourceEventID] = row
+				}
 			}
 		}
 		for _, source := range chunk {
@@ -66,18 +71,19 @@ func collectRollupChanges(db *gorm.DB, table string, batch []SourceEvent, set *r
 	return nil
 }
 
-// forEachPhantomPage streams the rows a replacement is about to delete in keyset pages, so
+// forEachPhantomPage streams the rows of one local table that came from sourceTable and that a
+// replacement is about to delete, in keyset pages, so
 // the phantom set never has to fit in memory at once. Each page is handed to visit before
 // the next one is read; the caller must finish visiting before deleting these rows.
-func forEachPhantomPage(tx *gorm.DB, table string, visit func(phantoms []entities.UsageEvent) error) error {
+func forEachPhantomPage(tx *gorm.DB, localTable, sourceTable string, visit func(phantoms []entities.UsageEvent) error) error {
 	var afterID int64
 	for {
 		var page []entities.UsageEvent
-		if err := tx.Select("id, timestamp").
-			Where("source_table = ? AND id > ? AND source_event_id NOT IN (SELECT id FROM reconcile_staged_ids)", table, afterID).
+		if err := tx.Table(localTable).Select("id, timestamp").
+			Where("source_table = ? AND id > ? AND source_event_id NOT IN (SELECT id FROM reconcile_staged_ids)", sourceTable, afterID).
 			Order("id ASC").Limit(rollupPhantomPageSize).
 			Find(&page).Error; err != nil {
-			return fmt.Errorf("stream phantom rows in %s: %w", table, err)
+			return fmt.Errorf("stream phantom rows of %s in %s: %w", sourceTable, localTable, err)
 		}
 		if len(page) == 0 {
 			return nil
@@ -135,6 +141,10 @@ func (s *Scheduler) commitBatch(ctx context.Context, table string, batch []Sourc
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(committed) > 0 {
+		s.roundCommitted = true
+		s.archiveMoveDue = s.archiveMoveDue || table == archiveLane
 	}
 	return committed, nil
 }

@@ -70,8 +70,11 @@ type authHandler struct {
 
 	// coworkerUpstream 是 revalidation 唯一通道；coworkerKeys 只在有界内存
 	// TTL 中持有用户密钥，绝不进 SQLite/备份/浏览器/日志。
-	coworkerUpstream           coworkerupstream.KeyRevalidator
-	coworkerKeys               *coworkerKeyStore
+	coworkerUpstream coworkerupstream.KeyRevalidator
+	coworkerKeys     *coworkerKeyStore
+	// coworkerMirror refuses API key login: copied native keys would otherwise
+	// open a second login path that bypasses Credit Manager.
+	coworkerMirror             bool
 	coworkerAuthority          *coworkerauth.Authority
 	coworkerRevalidateInterval time.Duration
 }
@@ -90,6 +93,8 @@ type sessionResponse struct {
 	Role             auth.Role              `json:"role,omitempty"`
 	APIKey           *sessionAPIKeyResponse `json:"api_key,omitempty"`
 	OIDCLoginEnabled bool                   `json:"oidc_login_enabled"`
+	// APIKeyLoginEnabled is set only on a coworker install, where API key login is refused.
+	APIKeyLoginEnabled *bool `json:"api_key_login_enabled,omitempty"`
 }
 
 type sessionAPIKeyResponse struct {
@@ -154,7 +159,11 @@ func (h *authHandler) setCPAAPIKeyProvider(provider service.CPAAPIKeyProvider) {
 // 这里固定，因为登录与中间件拒绝在未接线时服务——500 快速失败，绝不静默放行。
 // (ref: DL-004)
 func (h *authHandler) setCoworkerAuth(upstream coworkerupstream.KeyRevalidator, revalidateInterval time.Duration) {
-	if h == nil || upstream == nil {
+	if h == nil {
+		return
+	}
+	h.coworkerMirror = true
+	if upstream == nil {
 		return
 	}
 	h.coworkerUpstream = upstream
@@ -309,6 +318,15 @@ func (h *authHandler) resolveValidSession(c *gin.Context) (resolvedSessionToken,
 			}
 			continue
 		}
+		// API key viewer sessions hold main's CPA key ids, which the coworker renumbers.
+		// On a coworker install such a session would show another key's alias and usage.
+		if h.coworkerMirror && session.Role == auth.RoleAPIKeyViewer {
+			h.deleteSession(resolved.Token)
+			if resolved.Transport == sessionTokenTransportCookie {
+				clearSessionCookie(c, h.config.BasePath, resolved.CookieKind, h.config.standardCookieName())
+			}
+			continue
+		}
 		return resolved, session, true
 	}
 	return resolveSessionToken(c, h.config.standardCookieName()), auth.Session{}, false
@@ -319,6 +337,10 @@ func (h *authHandler) getSession(c *gin.Context) {
 	response := sessionResponse{
 		RankingEnabled:   h != nil && h.config.RankingEnabled,
 		OIDCLoginEnabled: h != nil && h.config.Enabled && h.config.OIDC != nil && !isOIDCEmbedRequest(c),
+	}
+	if h != nil && h.coworkerMirror {
+		apiKeyLoginEnabled := false
+		response.APIKeyLoginEnabled = &apiKeyLoginEnabled
 	}
 	if h == nil || !h.config.Enabled {
 		response.Authenticated, response.Role = true, auth.RoleAdmin
@@ -398,7 +420,7 @@ func (h *authHandler) apiKeyLogin(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
-	if h.sessions == nil || h.cpaAPIKeyProvider == nil {
+	if h.coworkerMirror || h.sessions == nil || h.cpaAPIKeyProvider == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}

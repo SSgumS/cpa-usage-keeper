@@ -665,7 +665,7 @@ func countUsageAggregationEventPages(t *testing.T, db *gorm.DB) *atomic.Int64 {
 	const callbackName = "test:count_usage_event_pages"
 	if err := db.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
 		// 固定投影只出现在共享/回退事件页，不计 MAX(id) 与 Identity 查询。
-		if tx.Statement.Table == "usage_events" && len(tx.Statement.Selects) == 1 && tx.Statement.Selects[0] == entities.UsageAggregationEventProjectionColumns {
+		if tx.Statement.Table == "usage_events" && len(tx.Statement.Selects) == 1 && isAggregationEventPageSelect(tx.Statement.Selects[0]) {
 			count.Add(1)
 		}
 	}); err != nil {
@@ -694,4 +694,10 @@ func startUsageAggregationTestRunner(t *testing.T, runner *poller.UsageAggregati
 	}
 	t.Cleanup(stop)
 	return stop
+}
+
+// isAggregationEventPageSelect matches the shared aggregation page and the Latency page, which
+// adds source_event_id to the shared projection.
+func isAggregationEventPageSelect(columns string) bool {
+	return columns == entities.UsageAggregationEventProjectionColumns || columns == entities.UsageAggregationEventProjectionColumns+", source_event_id"
 }

@@ -61,6 +61,9 @@ type UsageIdentityProvider interface {
 type UsageIdentityServiceOptions struct {
 	OnDisplayNameChanged func(entities.UsageIdentity)
 	Now                  func() time.Time
+	// ReadOnlyMirror marks a coworker install, whose identity rows are copies of main.
+	// Reads must not write, so reads skip subscription roll-forward.
+	ReadOnlyMirror bool
 }
 
 // UsageIdentityStatsResetter 是管理员对本地统计基线的写入能力。
@@ -82,6 +85,7 @@ type usageIdentityService struct {
 	recentUsage          *repository.UsageRecentEventCache
 	now                  func() time.Time
 	onDisplayNameChanged func(entities.UsageIdentity)
+	readOnlyMirror       bool
 }
 
 func NewUsageIdentityService(db *gorm.DB) UsageIdentityProvider {
@@ -97,7 +101,7 @@ func NewUsageIdentityServiceWithOptions(db *gorm.DB, recentUsage *repository.Usa
 	if now == nil {
 		now = time.Now
 	}
-	return &usageIdentityService{db: db, recentUsage: recentUsage, now: now, onDisplayNameChanged: options.OnDisplayNameChanged}
+	return &usageIdentityService{db: db, recentUsage: recentUsage, now: now, onDisplayNameChanged: options.OnDisplayNameChanged, readOnlyMirror: options.ReadOnlyMirror}
 }
 
 func (s *usageIdentityService) ListUsageIdentities(ctx context.Context) ([]entities.UsageIdentity, error) {
@@ -125,7 +129,8 @@ func (s *usageIdentityService) GetUsageIdentity(ctx context.Context, id int64) (
 }
 
 func (s *usageIdentityService) ListActiveUsageIdentitiesPage(ctx context.Context, request ListUsageIdentitiesRequest) (ListUsageIdentitiesResponse, error) {
-	if request.Sort == repository.UsageIdentityPageSortSubscriptionPeriodEnd {
+	// 只读镜像上的排序以主库存储的订阅周期为准，不做滚动写入。
+	if !s.readOnlyMirror && request.Sort == repository.UsageIdentityPageSortSubscriptionPeriodEnd {
 		if err := s.rollForwardAutoRenewSubscriptions(ctx); err != nil {
 			return ListUsageIdentitiesResponse{}, err
 		}

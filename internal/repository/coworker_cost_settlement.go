@@ -39,6 +39,8 @@ func ApplyCoworkerCostSettlementBatch(ctx context.Context, writer *gorm.DB, item
 	if len(items) == 0 {
 		return nil
 	}
+	// Coworker quota rows are copies of main; settlement marks them cost_stale without moving updated_at.
+	ctx = WithQuotaCycleStampSuppressed(ctx)
 	return writer.Clauses(dbresolver.Write).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		oldRows, err := loadCoworkerSettlementRows(tx, items)
 		if err != nil {
@@ -67,7 +69,7 @@ func ApplyCoworkerCostSettlementBatch(ctx context.Context, writer *gorm.DB, item
 			if old.CostStatus != nil && *old.CostStatus == item.CostStatus && *old.CostUSD == item.CostUSD && *old.CostAvailable == item.CostAvailable {
 				continue
 			}
-			result := tx.Model(&entities.UsageEvent{}).
+			result := tx.Table(old.table).
 				Where("id = ?", item.EventID).
 				Where("COALESCE(cost_status, '') IN ?", []string{"provisional", "pending"}).
 				UpdateColumns(map[string]any{
@@ -130,7 +132,13 @@ func ApplyCoworkerCostSettlementBatch(ctx context.Context, writer *gorm.DB, item
 	})
 }
 
-func loadCoworkerSettlementRows(tx *gorm.DB, items []CoworkerCostSettlement) (map[int64]entities.UsageEvent, error) {
+// coworkerSettlementRow is a stored event with the local table that holds it.
+type coworkerSettlementRow struct {
+	entities.UsageEvent
+	table string
+}
+
+func loadCoworkerSettlementRows(tx *gorm.DB, items []CoworkerCostSettlement) (map[int64]coworkerSettlementRow, error) {
 	ids := make([]int64, 0, len(items))
 	seen := make(map[int64]struct{}, len(items))
 	for _, item := range items {
@@ -140,18 +148,22 @@ func loadCoworkerSettlementRows(tx *gorm.DB, items []CoworkerCostSettlement) (ma
 		seen[item.EventID] = struct{}{}
 		ids = append(ids, item.EventID)
 	}
-	rows := make(map[int64]entities.UsageEvent, len(ids))
+	rows := make(map[int64]coworkerSettlementRow, len(ids))
 	for start := 0; start < len(ids); start += usageCostRecalculationIDChunk {
 		end := min(start+usageCostRecalculationIDChunk, len(ids))
-		var batch []entities.UsageEvent
-		if err := tx.Model(&entities.UsageEvent{}).
-			Select("id, timestamp, api_group_key, model, auth_index, service_tier, reasoning_effort, cost_usd, cost_available, cost_status").
-			Where("id IN ?", ids[start:end]).
-			Find(&batch).Error; err != nil {
-			return nil, fmt.Errorf("read coworker cost settlement rows: %w", err)
-		}
-		for _, row := range batch {
-			rows[row.ID] = row
+		for _, table := range CoworkerEventTables {
+			var batch []entities.UsageEvent
+			if err := tx.Table(table).
+				Select("id, timestamp, api_group_key, model, auth_index, service_tier, reasoning_effort, cost_usd, cost_available, cost_status").
+				Where("id IN ?", ids[start:end]).
+				Find(&batch).Error; err != nil {
+				return nil, fmt.Errorf("read coworker cost settlement rows from %s: %w", table, err)
+			}
+			for _, row := range batch {
+				if _, found := rows[row.ID]; !found {
+					rows[row.ID] = coworkerSettlementRow{UsageEvent: row, table: table}
+				}
+			}
 		}
 	}
 	return rows, nil

@@ -23,6 +23,9 @@ const (
 )
 
 type InspectionStatus struct {
+	// Available is false when inspection results exist only on the main keeper;
+	// an instance that runs its own inspections omits it.
+	Available *bool `json:"available,omitempty"`
 	// Total 来自当前仍有效且未禁用的 Credentials 身份数量，不来自刷新缓存。
 	Total int `json:"total"`
 	// Cached 表示已经能从共享刷新缓存里解析出巡检结果的数量。
@@ -44,6 +47,12 @@ type InspectionStatus struct {
 	Results []InspectionResult `json:"results"`
 }
 
+// unavailableInspectionStatus answers for an instance whose main keeper holds
+// the inspection results in memory only.
+func unavailableInspectionStatus() InspectionStatus {
+	return InspectionStatus{Available: boolPtr(false), Results: []InspectionResult{}}
+}
+
 type InspectionResult struct {
 	AuthIndex      string                 `json:"auth_index"`
 	Name           string                 `json:"name"`
@@ -59,6 +68,9 @@ func (s *Service) StartInspection(ctx context.Context) (InspectionStatus, error)
 	// service 或数据库未初始化时直接返回空状态，保持 API 层的空安全语义。
 	if s == nil || s.db == nil {
 		return InspectionStatus{}, nil
+	}
+	if s.synced {
+		return unavailableInspectionStatus(), nil
 	}
 	// now 作为本轮启动时间，后续清理过期任务和扫描 Credentials 都复用同一时间点。
 	now := time.Now()
@@ -102,6 +114,9 @@ func (s *Service) GetInspectionStatus(ctx context.Context) (InspectionStatus, er
 	// service 或数据库未初始化时保持空状态，不让调用方额外判断 nil。
 	if s == nil || s.db == nil {
 		return InspectionStatus{}, nil
+	}
+	if s.synced {
+		return unavailableInspectionStatus(), nil
 	}
 	// total 必须来自 UsageIdentity 中仍有效的 Credentials，不能从刷新缓存反推。
 	identities, err := s.listAutoRefreshCredentials(ctx)

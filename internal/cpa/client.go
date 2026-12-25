@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
 	"cpa-usage-keeper/internal/cpa/dto/apicall"
 	"cpa-usage-keeper/internal/cpa/dto/providerconfig"
 	"cpa-usage-keeper/internal/cpa/dto/response"
@@ -28,6 +30,9 @@ type Client struct {
 	httpClient        *http.Client
 	streamHTTPClient  *http.Client
 	streamIdleTimeout time.Duration
+	// keylessModelsFallback lets a failed management key list send the catalog request
+	// without a key. Only coworker installs set it; elsewhere the failure is an error.
+	keylessModelsFallback bool
 }
 
 type RequestLogResult struct {
@@ -444,26 +449,56 @@ func (c *Client) FetchUsageQueue(ctx context.Context, count int) (*response.Usag
 	return result, nil
 }
 
+// WithKeylessModelsFallback enables the anonymous catalog request after a failed
+// management key list. Coworker installs turn it on; the incumbent keeps the failure.
+func (c *Client) WithKeylessModelsFallback(enabled bool) *Client {
+	c.keylessModelsFallback = enabled
+	return c
+}
+
+// FetchModels reads the model catalog with the first CPA client key. CPA serves
+// /v1/models anonymously only when no access provider requires auth. The keyless
+// fallback is coworker-only: elsewhere an empty or unreadable key list is an error,
+// and the request is never sent without a key.
 func (c *Client) FetchModels(ctx context.Context) (*response.ModelsResult, error) {
-	apiKeys, err := c.FetchManagementAPIKeys(ctx)
+	result := &response.ModelsResult{}
+	apiKey, err := c.modelsRequestAPIKey(ctx)
 	if err != nil {
-		return &response.ModelsResult{}, err
+		return result, err
 	}
-	apiKey := firstNonEmptyString(apiKeys.Payload.APIKeys)
-	if apiKey == "" {
-		return &response.ModelsResult{}, fmt.Errorf("cpa api keys are required")
+	var configure func(*http.Request)
+	if apiKey != "" {
+		configure = func(req *http.Request) {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 	}
 
-	result := &response.ModelsResult{}
-	statusCode, body, err := c.doJSONRequest(ctx, cpaModelsEndpoint, &result.Payload, "models", func(req *http.Request) {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	})
+	statusCode, body, err := c.doJSONRequest(ctx, cpaModelsEndpoint, &result.Payload, "models", configure)
 	result.StatusCode = statusCode
 	result.Body = body
 	if err != nil {
 		return result, err
 	}
 	return result, nil
+}
+
+// modelsRequestAPIKey returns the first CPA client key. An empty or unreadable key
+// list is an error unless the keyless fallback is enabled; the fallback sends the
+// catalog request without a key and logs the reason.
+func (c *Client) modelsRequestAPIKey(ctx context.Context) (string, error) {
+	apiKeys, err := c.FetchManagementAPIKeys(ctx)
+	if err != nil {
+		if !c.keylessModelsFallback {
+			return "", fmt.Errorf("list CPA API keys for models request: %w", err)
+		}
+		logrus.WithError(err).Warn("CPA management key list unavailable; requesting models without a key")
+		return "", nil
+	}
+	apiKey := firstNonEmptyString(apiKeys.Payload.APIKeys)
+	if apiKey == "" && !c.keylessModelsFallback {
+		return "", fmt.Errorf("cpa api keys are required")
+	}
+	return apiKey, nil
 }
 
 func (c *Client) FetchCredentials(ctx context.Context) (*response.CredentialsResult, error) {

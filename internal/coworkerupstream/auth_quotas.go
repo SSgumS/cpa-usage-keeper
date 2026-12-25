@@ -2,8 +2,6 @@ package coworkerupstream
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -149,6 +147,9 @@ type authQuotasResponse struct {
 // replaces the previous complete snapshot downstream.
 // (ref: DL-007)
 func (c *Client) FetchAuthQuotas(ctx context.Context, pageSize, maxPages, maxAccounts int) (ConnectedAccountsPage, error) {
+	if c.pseudonyms == nil {
+		return ConnectedAccountsPage{Items: []ConnectedAccount{}, Incomplete: true, FetchedAt: time.Now()}, fmt.Errorf("connected accounts require a pseudonym key")
+	}
 	if pageSize <= 0 {
 		pageSize = 24
 	}
@@ -186,7 +187,7 @@ func (c *Client) FetchAuthQuotas(ctx context.Context, pageSize, maxPages, maxAcc
 				result.Incomplete = true
 				break
 			}
-			result.Items = append(result.Items, pseudonymize(item))
+			result.Items = append(result.Items, pseudonymize(item, c.pseudonyms))
 		}
 		result.Page = decoded.Page
 		result.TotalPages = decoded.TotalPages
@@ -227,19 +228,11 @@ func validateAuthQuotasEnvelope(decoded authQuotasResponse, requestedPage, reque
 	return nil
 }
 
-// PseudonymFor derives the stable, non-reversible browser-facing account id
-// from an upstream identity pair; neither input is recoverable from the output.
-func PseudonymFor(authID, authIndex string) string {
-	sum := sha256.Sum256([]byte(authID + "|" + authIndex))
-	return "acct-" + hex.EncodeToString(sum[:])[:10]
-}
-
-// pseudonymize derives a stable pseudonym from the upstream identity without
-// exposing any part of it; the hash is not reversible and carries no index,
-// name, email, or path information.
-func pseudonymize(item authQuotasItem) ConnectedAccount {
+// pseudonymize labels one upstream account with the keyed pseudonym, so the
+// label cannot be confirmed from a guessed auth id or auth index.
+func pseudonymize(item authQuotasItem, pseudonyms *Pseudonymizer) ConnectedAccount {
 	out := ConnectedAccount{
-		Pseudonym:     PseudonymFor(item.AuthID, item.AuthIndex),
+		Pseudonym:     pseudonyms.Account(item.AuthID, item.AuthIndex),
 		Provider:      item.Provider,
 		Status:        item.Status,
 		Plan:          item.Plan,

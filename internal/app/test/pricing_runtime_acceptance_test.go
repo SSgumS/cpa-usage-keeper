@@ -92,15 +92,23 @@ func pricingRuntimeConfig(t *testing.T) config.Config {
 	cfg.CPABaseURL, cfg.CPAManagementKey = cpa.URL, "test-only"
 	cfg.RequestTimeout, cfg.MetadataSyncInterval = 200*time.Millisecond, time.Hour
 	cfg.BackupEnabled = false
+	cfg.AppPort = freeLoopbackPort(t)
+	return cfg
+}
+
+// freeLoopbackPort releases the port before the app binds it, so slow setup
+// belongs before this call.
+func freeLoopbackPort(t *testing.T) string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.AppPort = fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+	port := fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return cfg
+	return port
 }
 
 func startPricingRuntime(t *testing.T, cfg config.Config) (*keeperapp.App, string, context.CancelFunc) {

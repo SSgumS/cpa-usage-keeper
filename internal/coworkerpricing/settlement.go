@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 
 	"cpa-usage-keeper/internal/coworkerupstream"
@@ -13,7 +14,10 @@ import (
 	"gorm.io/plugin/dbresolver"
 )
 
-const settlementPageSize = 1000
+const (
+	settlementPageSize = 1000
+	currentEventTable  = "usage_events"
+)
 
 // AggregationGate is the pause/catch-up seam owned by the poller; settlement
 // pauses ordinary rollup turns and catches overview buckets to the fixed event
@@ -55,8 +59,8 @@ func NewSettler(options SettlerOptions) *Settler {
 }
 
 // Run settles rows only when a fresh snapshot exists; it pauses aggregation,
-// catches overview up to the target event id, pages provisional/pending hot
-// rows at or below that target, then recomputes cost_stale quota cycles.
+// catches overview up to the target event id, pages the provisional/pending
+// rows, then recomputes cost_stale quota cycles.
 // (ref: DL-003)
 func (s *Settler) Run(ctx context.Context) error {
 	if s == nil || s.store == nil || s.db == nil {
@@ -98,40 +102,54 @@ func (s *Settler) Run(ctx context.Context) error {
 	if err := s.gate.CatchUpOverviewTo(ctx, target); err != nil {
 		return err
 	}
-	if err := s.settlePages(ctx, snapshot, items, target, now); err != nil {
-		return err
+	// usage_events comes first: a sync round can archive a row meanwhile, and the second pass still
+	// finds it. Archived rows are already counted and can have ids above the target.
+	for _, table := range repository.CoworkerEventTables {
+		limit := target
+		if table != currentEventTable {
+			limit = math.MaxInt64
+		}
+		if err := s.settlePages(ctx, table, snapshot, items, limit, now); err != nil {
+			return err
+		}
 	}
-	if _, err := repository.RecomputeCostStaleQuotaCycles(ctx, s.db, now, target); err != nil {
+	if _, err := repository.RecomputeCostStaleQuotaCycles(repository.WithQuotaCycleStampSuppressed(ctx), s.db, now, target); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (s *Settler) hasCandidateRows(ctx context.Context) (bool, error) {
-	var id int64
-	err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Model(&entities.UsageEvent{}).
-		Select("id").
-		Where("COALESCE(cost_status, '') IN ?", []string{CostStatusProvisional, CostStatusPending}).
-		Order("id ASC").Limit(1).Scan(&id).Error
-	if err != nil {
-		return false, fmt.Errorf("probe provisional/pending events: %w", err)
+	for _, table := range repository.CoworkerEventTables {
+		var id int64
+		err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Table(table).
+			Select("id").
+			Where("COALESCE(cost_status, '') IN ?", []string{CostStatusProvisional, CostStatusPending}).
+			Order("id ASC").Limit(1).Scan(&id).Error
+		if err != nil {
+			return false, fmt.Errorf("probe provisional/pending rows of %s: %w", table, err)
+		}
+		if id > 0 {
+			return true, nil
+		}
 	}
-	return id > 0, nil
+	return false, nil
 }
 
-func (s *Settler) settlePages(ctx context.Context, snapshot Snapshot, items []coworkerupstream.EffectiveItem, target int64, now time.Time) error {
+// settlePages reprices the open rows of one local event table up to and including maxID.
+func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapshot, items []coworkerupstream.EffectiveItem, maxID int64, now time.Time) error {
 	engine := &CostEngine{}
-	for afterID := int64(0); afterID < target; {
+	for afterID := int64(0); afterID < maxID; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var page []entities.UsageEvent
-		if err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Model(&entities.UsageEvent{}).
+		if err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Table(table).
 			Select("id, provider, model, effective_service_tier, input_tokens, output_tokens, cached_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, cost_available, cost_status").
-			Where("id > ? AND id <= ?", afterID, target).
+			Where("id > ? AND id <= ?", afterID, maxID).
 			Where("COALESCE(cost_status, '') IN ?", []string{CostStatusProvisional, CostStatusPending}).
 			Order("id ASC").Limit(settlementPageSize).Find(&page).Error; err != nil {
-			return fmt.Errorf("load settlement page: %w", err)
+			return fmt.Errorf("load settlement page of %s: %w", table, err)
 		}
 		if len(page) == 0 {
 			return nil

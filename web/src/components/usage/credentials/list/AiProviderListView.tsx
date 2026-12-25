@@ -10,7 +10,7 @@ import { CredentialPriorityEditor } from '../CredentialPriorityEditor'
 import { CredentialStatusToggle, CredentialStatusUnsupportedIcon, isCredentialStatusToggleSupported } from '../CredentialStatusToggle'
 import { CredentialRowShell, CredentialTableHeader, ListMetric } from './CredentialListShell'
 
-export function AiProviderListView({ rows, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority }: AiProviderViewProps) {
+export function AiProviderListView({ rows, readOnly = false, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority }: AiProviderViewProps) {
   const { t } = useTranslation()
   return <>
       {rows.length > 0 && (
@@ -33,14 +33,14 @@ export function AiProviderListView({ rows, onEdit, onOpenDetails, statusPendingI
               displayName={row.displayName}
               disabled={row.identity.disabled}
               pending={statusPendingIdentityIds?.has(row.identity.id || row.identity.identity) ?? false}
-              readOnly={row.identity.is_deleted}
+              readOnly={readOnly || row.identity.is_deleted}
               onToggle={(disabled) => onToggleStatus?.(row.identity.id || row.identity.identity, row.identity.identity, disabled)}
             />
           ) : (
             // OpenAI 兼容类供应商没有对应的整条停用语义，静态图标复用同一套行内提示。
             <CredentialStatusUnsupportedIcon displayName={row.displayName} providerType={row.identity.type} />
           )}
-          title={onEdit ? (
+          title={onEdit && !readOnly ? (
             <CredentialAliasEditor
               identityId={row.identity.id}
               displayName={row.displayName}
@@ -65,7 +65,7 @@ export function AiProviderListView({ rows, onEdit, onOpenDetails, statusPendingI
               <CredentialPriorityEditor
                 priority={row.identity.priority}
                 displayName={row.displayName}
-                readOnly={row.identity.is_deleted}
+                readOnly={readOnly || row.identity.is_deleted}
                 openAIShared={row.identity.type.trim().toLowerCase() === 'openai'}
                 onSave={onSavePriority ? (priority) => onSavePriority(row.identity.id || row.identity.identity, row.identity.identity, priority) : undefined}
               />

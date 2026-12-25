@@ -19,6 +19,7 @@ func TestStagingRefusedWhenFreeSpaceInsufficient(t *testing.T) {
 		t.Fatalf("open source: %v", err)
 	}
 	defer reader.Close()
+	validateSourceForTest(t, reader)
 
 	workDir := t.TempDir()
 	originalProbe := freeBytesProbe
@@ -171,6 +172,7 @@ func TestNewBackupSnapshotStagesUnderWorkDirAndCleansOnClose(t *testing.T) {
 		t.Fatalf("open source: %v", err)
 	}
 	defer reader.Close()
+	validateSourceForTest(t, reader)
 	workDir := t.TempDir()
 	snapshot, err := NewBackupSnapshot(context.Background(), reader, workDir)
 	if err != nil {
@@ -236,6 +238,7 @@ func TestReadDistinctProviderModelsZeroLimitReturnsAllPairs(t *testing.T) {
 		t.Fatalf("open source: %v", err)
 	}
 	defer reader.Close()
+	validateSourceForTest(t, reader)
 	all, err := reader.ReadDistinctProviderModels(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("read distinct: %v", err)

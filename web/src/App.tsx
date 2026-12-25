@@ -80,6 +80,7 @@ function App() {
   const [authRole, setAuthRole] = useState<AuthRole | null>(null);
   const [sessionAPIKey, setSessionAPIKey] = useState<AuthSessionAPIKeySummary | undefined>();
   const [rankingEnabled, setRankingEnabled] = useState(false);
+  const [apiKeyLoginEnabled, setAPIKeyLoginEnabled] = useState(true);
   const [keyViewerPath, setKeyViewerPath] = useState<KeyViewerPath>(getInitialKeyViewerPath);
   const [coworkerPath, setCoworkerPath] = useState<CoworkerPath>(getInitialCoworkerPath);
   const [adminLoginErrorKey, setAdminLoginErrorKey] = useState('');
@@ -103,6 +104,7 @@ function App() {
 
   const applySession = useCallback((session: Awaited<ReturnType<typeof getSession>>) => {
     setOIDCLoginEnabled(Boolean(session.oidc_login_enabled));
+    setAPIKeyLoginEnabled(session.api_key_login_enabled !== false);
     if (!session.authenticated) {
       clearSession();
       return;
@@ -271,7 +273,7 @@ function App() {
     page = <div className="app-checking" aria-busy="true" />;
   } else if (authState === 'unauthenticated') {
     // 登录页同时提供密码管理员流程与 coworker 密钥流程。
-    page = <LoginPage loading={submitting} oidcEnabled={oidcLoginEnabled && !isEmbeddedInCPAMC} onOIDCLogin={handleOIDCLogin} adminError={adminLoginErrorKey ? t(adminLoginErrorKey) : ''} apiKeyError={apiKeyLoginError} onPasswordSubmit={handlePasswordLogin} onAPIKeySubmit={handleAPIKeyLogin} onCoworkerKeySubmit={handleCoworkerKeyLogin} />;
+    page = <LoginPage loading={submitting} apiKeyLoginEnabled={apiKeyLoginEnabled} oidcEnabled={oidcLoginEnabled && !isEmbeddedInCPAMC} onOIDCLogin={handleOIDCLogin} adminError={adminLoginErrorKey ? t(adminLoginErrorKey) : ''} apiKeyError={apiKeyLoginError} onPasswordSubmit={handlePasswordLogin} onAPIKeySubmit={handleAPIKeyLogin} onCoworkerKeySubmit={handleCoworkerKeyLogin} />;
   } else if (authRole === 'api_key_viewer') {
     const viewerProps = { rankingEnabled, apiKey: sessionAPIKey, onNavigate: handleKeyViewerNavigate, onAuthRequired: clearSession };
     page = rankingEnabled && keyViewerPath === '/key-ranking' ? <KeyRankingPage {...viewerProps} />

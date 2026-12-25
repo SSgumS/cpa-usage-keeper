@@ -36,9 +36,10 @@ interface AiProviderCredentialsSectionProps {
   onPageSizeChange: (pageSize: number) => void
   onActiveOnlyChange: (activeOnly: boolean) => void
   onSortChange: (sort: UsageIdentityPageSort) => void
+  readOnly?: boolean
 }
 
-export function AiProviderCredentialsSection({ rows, total, page, totalPages, pageSize, activeOnly, sort, loading, viewMode, onViewModeChange, editFallbackRef, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority, onPageChange, onPageSizeChange, onActiveOnlyChange, onSortChange }: AiProviderCredentialsSectionProps) {
+export function AiProviderCredentialsSection({ rows, total, page, totalPages, pageSize, activeOnly, sort, loading, viewMode, onViewModeChange, editFallbackRef, onEdit, onOpenDetails, statusPendingIdentityIds, onToggleStatus, onSavePriority, onPageChange, onPageSizeChange, onActiveOnlyChange, onSortChange, readOnly = false }: AiProviderCredentialsSectionProps) {
   const { t } = useTranslation()
 
   return (
@@ -74,9 +75,9 @@ export function AiProviderCredentialsSection({ rows, total, page, totalPages, pa
       {!loading && rows.length === 0 && <div className={styles.credentialEmptyState}>{t('usage_stats.credentials_ai_providers_empty')}</div>}
       {viewMode === 'cards'
         ? <AiProviderCardsView rows={rows} onEdit={onEdit} onOpenDetails={onOpenDetails}
-            statusPendingIdentityIds={statusPendingIdentityIds} onToggleStatus={onToggleStatus} onSavePriority={onSavePriority} />
+            statusPendingIdentityIds={statusPendingIdentityIds} onToggleStatus={onToggleStatus} onSavePriority={onSavePriority} readOnly={readOnly} />
         : <AiProviderListView rows={rows} onEdit={onEdit} onOpenDetails={onOpenDetails}
-            statusPendingIdentityIds={statusPendingIdentityIds} onToggleStatus={onToggleStatus} onSavePriority={onSavePriority} />}
+            statusPendingIdentityIds={statusPendingIdentityIds} onToggleStatus={onToggleStatus} onSavePriority={onSavePriority} readOnly={readOnly} />}
       <CredentialsPagination
         className={viewMode === 'cards' ? cardStyles.cardPagination : undefined}
         controlsClassName={viewMode === 'cards' ? cardStyles.cardPaginationControls : undefined}

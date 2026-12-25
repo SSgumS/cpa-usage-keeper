@@ -76,6 +76,8 @@ export interface CredentialRow {
   refreshStatus?: 'queued' | 'running' | 'completed' | 'failed'
   quotaResetting?: boolean
   displayQuotas: DisplayQuota[]
+  /** When the shown quota was last observed; read-only installs show it, since synced values can be old. */
+  quotaObservedAt?: string
   credentialHealth?: UsageCredentialHealth
 }
 
@@ -217,6 +219,7 @@ export function buildCredentialRows(
       quotaError: state?.quotaError,
       refreshStatus: state?.refreshStatus,
       quotaResetting: state?.quotaResetting ?? false,
+      quotaObservedAt: quotaResponse?.refreshed_at,
       displayQuotas,
       credentialHealth: identity.credential_health,
     }

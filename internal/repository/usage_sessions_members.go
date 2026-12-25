@@ -76,40 +76,166 @@ func ResolveUsageSessionMembership(db *gorm.DB, filter dto.UsageSessionQuery) ([
 				if err := usageEventSource(db, filter.IncludeArchive).Select("DISTINCT session_id, parent_session_id").Where("api_group_key = ? AND parent_session_id IN ? AND session_id <> '' AND id <= ?", api, parents[from:to], filter.UpperEventID).Scan(&edges).Error; err != nil {
 					return nil, fmt.Errorf("load session descendants: %w", err)
 				}
-				newParents := make(map[string]string)
+				var unvisited []string
 				for _, edge := range edges {
-					owner := owners[usageSessionKey{api, edge.ParentSessionID}]
-					key := usageSessionKey{api, edge.SessionID}
-					if previous, ok := owners[key]; ok {
-						if previous != owner {
-							return nil, fmt.Errorf("conflicting root ownership for session %q", edge.SessionID)
-						}
-						// 已访问节点不再入队；父关系冲突由首次入队的完整父查询检查。
-						continue
+					if _, visited := owners[usageSessionKey{api, edge.SessionID}]; !visited {
+						unvisited = append(unvisited, edge.SessionID)
 					}
-					owners[key] = owner
-					newParents[edge.SessionID] = edge.ParentSessionID
-					result[owner].SessionIDs = append(result[owner].SessionIDs, edge.SessionID)
-					next[api] = append(next[api], edge.SessionID)
 				}
-				ids := make([]string, 0, len(newParents))
-				for id := range newParents {
-					ids = append(ids, id)
-				}
-				allParents, err := usageSessionParents(db, api, ids, filter.UpperEventID, filter.IncludeArchive)
+				effective, err := usageSessionEffectiveParents(db, api, unvisited, filter.UpperEventID, filter.IncludeArchive)
 				if err != nil {
 					return nil, err
 				}
-				for _, edge := range allParents {
-					if edge.ParentSessionID != newParents[edge.SessionID] {
-						return nil, fmt.Errorf("conflicting parents for session %q", edge.SessionID)
+				for _, edge := range edges {
+					key := usageSessionKey{api, edge.SessionID}
+					if _, visited := owners[key]; visited {
+						continue
 					}
+					// 非有效父的边跳过且不标记访问：有效父可能在其他批次才被展开。
+					if effective[edge.SessionID] != edge.ParentSessionID {
+						continue
+					}
+					owner := owners[usageSessionKey{api, edge.ParentSessionID}]
+					owners[key] = owner
+					result[owner].SessionIDs = append(result[owner].SessionIDs, edge.SessionID)
+					next[api] = append(next[api], edge.SessionID)
 				}
 			}
 		}
 		frontiers = next
 	}
 	return result, nil
+}
+
+// usageSessionEffectiveParents 为每个子会话选出唯一的有效父：忽略自指；取最早事件的父；
+// 该父没有保存事件时依次取下一个。全部无效的子会话不在结果中，即孤儿。
+func usageSessionEffectiveParents(db *gorm.DB, api string, children []string, upper int64, archive bool) (map[string]string, error) {
+	edges, err := usageSessionParents(db, api, children, upper, archive)
+	if err != nil {
+		return nil, err
+	}
+	parentsByChild := make(map[string][]string)
+	for _, edge := range edges {
+		if edge.ParentSessionID == edge.SessionID {
+			continue
+		}
+		parentsByChild[edge.SessionID] = append(parentsByChild[edge.SessionID], edge.ParentSessionID)
+	}
+	effective := make(map[string]string, len(parentsByChild))
+	var conflicting []string
+	for child, parents := range parentsByChild {
+		if len(parents) == 1 {
+			effective[child] = parents[0]
+			continue
+		}
+		conflicting = append(conflicting, child)
+	}
+	if len(conflicting) == 0 {
+		return effective, nil
+	}
+	ordered, err := usageSessionParentsByEarliest(db, api, conflicting, upper, archive)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []string
+	for _, child := range conflicting {
+		candidates = append(candidates, ordered[child]...)
+	}
+	withEvents, err := usageSessionIDsWithEvents(db, api, candidates, upper, archive)
+	if err != nil {
+		return nil, err
+	}
+	for _, child := range conflicting {
+		for _, parent := range ordered[child] {
+			if withEvents[parent] {
+				effective[child] = parent
+				break
+			}
+		}
+	}
+	return effective, nil
+}
+
+type usageSessionMoment struct {
+	at time.Time
+	id int64
+}
+
+// usageSessionParentsByEarliest 返回每个子会话的父，按各父最早事件的解析时间与 id 排序。
+// 文本 timestamp 可能带不同偏移，不能直接比较；id 只作同一时刻的次序。
+func usageSessionParentsByEarliest(db *gorm.DB, api string, children []string, upper int64, archive bool) (map[string][]string, error) {
+	earliest := make(map[string]map[string]usageSessionMoment)
+	for from := 0; from < len(children); from += usageSessionSelectBatchSize {
+		batch := children[from:min(from+usageSessionSelectBatchSize, len(children))]
+		query := usageEventSource(db, archive).Where("api_group_key = ? AND session_id IN ? AND parent_session_id IS NOT NULL AND id <= ?", api, batch, upper)
+		if err := scanUsageSessionParentMoments(query, earliest); err != nil {
+			return nil, fmt.Errorf("load session parent order: %w", err)
+		}
+	}
+	ordered := make(map[string][]string, len(earliest))
+	for child, parents := range earliest {
+		names := make([]string, 0, len(parents))
+		for parent := range parents {
+			names = append(names, parent)
+		}
+		sort.Slice(names, func(i, j int) bool {
+			a, b := parents[names[i]], parents[names[j]]
+			return sessionActivityBefore(a.at, a.id, b.at, b.id)
+		})
+		ordered[child] = names
+	}
+	return ordered, nil
+}
+
+func scanUsageSessionParentMoments(query *gorm.DB, earliest map[string]map[string]usageSessionMoment) error {
+	rows, err := query.Select("session_id, parent_session_id, timestamp, id").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var child, parent, stamp string
+	var id int64
+	for rows.Next() {
+		if err := rows.Scan(&child, &parent, &stamp, &id); err != nil {
+			return err
+		}
+		if child == parent {
+			continue
+		}
+		at, err := timeutil.ParseStorageTime(stamp)
+		if err != nil {
+			return fmt.Errorf("parse session event time: %w", err)
+		}
+		parents := earliest[child]
+		if parents == nil {
+			parents = make(map[string]usageSessionMoment)
+			earliest[child] = parents
+		}
+		if previous, ok := parents[parent]; !ok || sessionActivityBefore(at, id, previous.at, previous.id) {
+			parents[parent] = usageSessionMoment{at: at, id: id}
+		}
+	}
+	return rows.Err()
+}
+
+type usageSessionIDRow struct {
+	SessionID string
+}
+
+// usageSessionIDsWithEvents 返回在上界内仍有保存事件的会话；没有事件的父不能接收子会话。
+func usageSessionIDsWithEvents(db *gorm.DB, api string, ids []string, upper int64, archive bool) (map[string]bool, error) {
+	found := make(map[string]bool, len(ids))
+	for from := 0; from < len(ids); from += usageSessionSelectBatchSize {
+		var rows []usageSessionIDRow
+		if err := usageEventSource(db, archive).Select("DISTINCT session_id").Where("api_group_key = ? AND session_id IN ? AND id <= ?", api, ids[from:min(from+usageSessionSelectBatchSize, len(ids))], upper).Scan(&rows).Error; err != nil {
+			return nil, fmt.Errorf("load session event presence: %w", err)
+		}
+		for _, row := range rows {
+			found[row.SessionID] = true
+		}
+	}
+	return found, nil
 }
 
 // 偏移稳定时，完整落在窗口内的秒只需返回不同的根身份。边界秒（含 UTC 的 Z

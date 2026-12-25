@@ -51,6 +51,17 @@ type Scheduler struct {
 	coworkerPath   string
 	warmupPricing  func(ctx context.Context) error
 	warmupTimeout  time.Duration
+	clock          func() time.Time
+	afterRound     func()
+	// roundCommitted is set when the current round wrote event rows, so the read
+	// state refreshes even when a later stage of that round fails.
+	roundCommitted bool
+	// archiveMoveDue is false only when no row in usage_events waits for the local archive. It saves a
+	// scan of the whole table in every round and starts true, because an earlier run may have left rows.
+	archiveMoveDue bool
+	report         syncReport
+
+	unmirroredLogged map[string]bool
 
 	statusMu sync.RWMutex
 	status   RuntimeStatus
@@ -78,6 +89,11 @@ type SchedulerOptions struct {
 	// PricingWarmupTimeout bounds the single startup pricing attempt; zero
 	// uses the 120 second default.
 	PricingWarmupTimeout time.Duration
+	// Clock supplies the time for summary lines and lane timestamps; nil uses time.Now.
+	Clock func() time.Time
+	// AfterRound runs after every successful round, after its mirror stage. A
+	// failed round runs it only when it committed event rows.
+	AfterRound func()
 }
 
 func NewScheduler(source *SourceReader, db *gorm.DB, cost CostCalculator, committer UsageEventsCommitter, options SchedulerOptions) *Scheduler {
@@ -105,6 +121,9 @@ func NewSchedulerWithOpener(opener SourceOpener, db *gorm.DB, cost CostCalculato
 	if options.PricingWarmupTimeout <= 0 {
 		options.PricingWarmupTimeout = 120 * time.Second
 	}
+	if options.Clock == nil {
+		options.Clock = time.Now
+	}
 	scheduler := &Scheduler{
 		opener: opener, db: db, state: NewSyncStateStore(db),
 		cost: cost, committer: committer,
@@ -115,6 +134,10 @@ func NewSchedulerWithOpener(opener SourceOpener, db *gorm.DB, cost CostCalculato
 		coworkerPath: options.CoworkerSQLitePath, warmupTimeout: options.PricingWarmupTimeout,
 		mainPath: options.MainSQLitePath,
 		leases:   map[*SourceReader]int{}, retired: map[*SourceReader]bool{},
+		clock: options.Clock, afterRound: options.AfterRound,
+		unmirroredLogged: map[string]bool{},
+		archiveMoveDue:   true,
+		status:           RuntimeStatus{Lanes: newLaneStatuses()},
 	}
 	// The aggregation runner is the committer and also the pause gate for rollup repair.
 	if gate, ok := committer.(RollupGate); ok {
@@ -303,9 +326,31 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
-// runRound ensures the source is open, performs the one-time startup sequence
-// if needed, then runs one incremental round.
+func (s *Scheduler) now() time.Time {
+	return s.clock()
+}
+
+// RunRound performs one sync round now, without waiting for the Run interval.
+func (s *Scheduler) RunRound(ctx context.Context) error {
+	return s.runRound(ctx)
+}
+
+// runRound performs one round and writes its summary line when one is due.
 func (s *Scheduler) runRound(ctx context.Context) error {
+	startedAt := s.now()
+	err := s.runRoundStages(ctx)
+	s.recordEventRound(err)
+	s.reportRound(startedAt, err)
+	return err
+}
+
+// runRoundStages ensures the source is open, performs the one-time startup
+// sequence if needed, runs the event lanes, then the mirror stage. A failed
+// startup or event lane does not skip the mirror stage; it is skipped only when
+// the source is gone or continuity is lost. A schema fault stops the event lanes
+// before any read, but the mirror stage still runs.
+func (s *Scheduler) runRoundStages(ctx context.Context) error {
+	s.roundCommitted = false
 	if _, err := s.ensureSource(ctx); err != nil {
 		return err
 	}
@@ -314,10 +359,59 @@ func (s *Scheduler) runRound(ctx context.Context) error {
 		return ErrSourceUnavailable
 	}
 	defer s.releaseSource(src)
+	if err := src.ValidateSourceSchema(ctx); err != nil {
+		return s.failBeforeEvents(ctx, src, err)
+	}
 	if err := s.ensureSourceContinuity(ctx, src); err != nil {
+		return s.failBeforeEvents(ctx, src, err)
+	}
+	eventErr := s.runEventStage(ctx, src)
+	if !sourceLostError(eventErr) {
+		s.runMirrorStage(ctx, src)
+	}
+	if eventErr != nil {
+		if s.roundCommitted {
+			s.runAfterRound()
+		}
+		return eventErr
+	}
+	s.setLastError(nil)
+	s.markSyncSuccess()
+	s.runAfterRound()
+	return nil
+}
+
+// failBeforeEvents ends a round whose event lanes cannot run. Schema drift still
+// runs the mirror stage, since mirror tables never read event rows, but first runs
+// the continuity checks its intact columns allow; a continuity fault stops the
+// round before the mirror stage, as it does with an intact schema. The drifted
+// probe is not cached in verifiedSource, so a later round re-checks in full.
+func (s *Scheduler) failBeforeEvents(ctx context.Context, src *SourceReader, err error) error {
+	if !errors.Is(err, ErrUnknownSourceSchema) {
 		s.handleRoundError(err, false)
 		return err
 	}
+	if continuityErr := s.verifySourceContinuity(ctx, src); continuityErr != nil {
+		s.handleRoundError(continuityErr, false)
+		return continuityErr
+	}
+	s.handleRoundError(err, false)
+	s.runMirrorStage(ctx, src)
+	if s.roundCommitted {
+		s.runAfterRound()
+	}
+	return err
+}
+
+func (s *Scheduler) runAfterRound() {
+	if s.afterRound != nil {
+		s.afterRound()
+	}
+}
+
+// runEventStage runs the startup import until it succeeds once, then the
+// incremental event lanes.
+func (s *Scheduler) runEventStage(ctx context.Context, src *SourceReader) error {
 	if !s.startupRan {
 		if err := s.runStartup(ctx, src); err != nil {
 			s.handleRoundError(err, true)
@@ -325,13 +419,22 @@ func (s *Scheduler) runRound(ctx context.Context) error {
 		}
 		s.startupRan = true
 	}
-	if err := s.syncOnceWithSource(ctx, src); err != nil {
-		s.handleRoundError(err, false)
-		return err
+	err := s.syncOnceWithSource(ctx, src)
+	s.handleRoundError(err, false)
+	return err
+}
+
+// sourceLostError reports whether the event error means main cannot be read at
+// all, in which case the mirror stage cannot read it either.
+func sourceLostError(err error) bool {
+	if err == nil {
+		return false
 	}
-	s.setLastError(nil)
-	s.markSyncSuccess()
-	return nil
+	if errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrContinuityLost) {
+		return true
+	}
+	class := classifySourceError(err)
+	return class == ErrorClassSourceIO || class == ErrorClassSourceUnavailable
 }
 
 func (s *Scheduler) handleRoundError(err error, startup bool) {
@@ -553,14 +656,16 @@ func (s *Scheduler) setLastError(err error) {
 	s.lastError = err.Error()
 }
 
-// syncOnce performs one incremental round across both event tables plus the
-// full small-table identity refresh.
+// syncOnce performs one incremental round across both event tables.
 func (s *Scheduler) syncOnce(ctx context.Context) error {
 	src := s.acquireSource()
 	if src == nil {
 		return ErrSourceUnavailable
 	}
 	defer s.releaseSource(src)
+	if err := src.ValidateSourceSchema(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureSourceContinuity(ctx, src); err != nil {
 		return err
 	}
@@ -568,9 +673,6 @@ func (s *Scheduler) syncOnce(ctx context.Context) error {
 }
 
 func (s *Scheduler) syncOnceWithSource(ctx context.Context, src *SourceReader) error {
-	if err := src.ValidateSourceSchema(ctx); err != nil {
-		return err
-	}
 	hasArchive, err := src.HasArchive(ctx)
 	if err != nil {
 		return err
@@ -584,7 +686,7 @@ func (s *Scheduler) syncOnceWithSource(ctx context.Context, src *SourceReader) e
 			return err
 		}
 	}
-	return s.refreshIdentitiesWithSource(ctx, src)
+	return s.archiveEvents(ctx, src, time.Now())
 }
 
 func (s *Scheduler) syncTable(ctx context.Context, table string) error {
@@ -707,39 +809,6 @@ func (s *Scheduler) upsertBatch(ctx context.Context, table string, batch []Sourc
 		s.committer.NotifyUsageEventsCommitted(committed)
 	}
 	return nil
-}
-
-// refreshIdentities replaces the small identity mapping completely each run;
-// incremental identity sync would let deletions and renames linger forever.
-func (s *Scheduler) refreshIdentities(ctx context.Context) error {
-	src := s.acquireSource()
-	if src == nil {
-		return ErrSourceUnavailable
-	}
-	defer s.releaseSource(src)
-	return s.refreshIdentitiesWithSource(ctx, src)
-}
-
-func (s *Scheduler) refreshIdentitiesWithSource(ctx context.Context, src *SourceReader) error {
-	identities, err := src.ReadAllIdentities(ctx)
-	if err != nil {
-		return err
-	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`DELETE FROM coworker_usage_identities`).Error; err != nil {
-			return fmt.Errorf("clear identity mapping: %w", err)
-		}
-		for _, identity := range identities {
-			row := entities.CoworkerUsageIdentity{
-				SourceIdentityID: identity.ID, Name: identity.Name, AuthType: identity.AuthType,
-				Identity: identity.Identity, Type: identity.Type, Provider: identity.Provider, LookupKey: identity.LookupKey,
-			}
-			if err := tx.Create(&row).Error; err != nil {
-				return fmt.Errorf("refresh identity %d: %w", identity.ID, err)
-			}
-		}
-		return nil
-	})
 }
 
 // isInitialBackfillNeeded keys on cursor absence rather than row count: the
@@ -985,18 +1054,20 @@ func (s *Scheduler) replaceTablesFromStaged(ctx context.Context, staged *SourceR
 		// 的行身份仍然命中并集，永不误删；upsert 已把 source_table 列收敛到
 		// 当前 lane，幻影只剩真正从源消失的行。
 		for _, table := range tables {
-			if err := forEachPhantomPage(tx, table, func(phantoms []entities.UsageEvent) error {
-				for _, phantom := range phantoms {
-					if err := changed.AddTimestamp(phantom.Timestamp); err != nil {
-						return err
+			for _, localTable := range repository.CoworkerEventTables {
+				if err := forEachPhantomPage(tx, localTable, table, func(phantoms []entities.UsageEvent) error {
+					for _, phantom := range phantoms {
+						if err := changed.AddTimestamp(phantom.Timestamp); err != nil {
+							return err
+						}
 					}
+					return nil
+				}); err != nil {
+					return err
 				}
-				return nil
-			}); err != nil {
-				return err
-			}
-			if err := tx.Exec(`DELETE FROM usage_events WHERE source_table = ? AND source_event_id NOT IN (SELECT id FROM reconcile_staged_ids)`, table).Error; err != nil {
-				return fmt.Errorf("delete phantom rows in %s: %w", table, err)
+				if err := tx.Exec(fmt.Sprintf(`DELETE FROM %s WHERE source_table = ? AND source_event_id NOT IN (SELECT id FROM reconcile_staged_ids)`, localTable), table).Error; err != nil {
+					return fmt.Errorf("delete phantom rows of %s from %s: %w", table, localTable, err)
+				}
 			}
 		}
 		if err := repository.RepairCoworkerRollupBuckets(ctx, tx, changed, time.Now()); err != nil {
@@ -1010,13 +1081,14 @@ func (s *Scheduler) replaceTablesFromStaged(ctx context.Context, staged *SourceR
 	if err != nil {
 		return err
 	}
+	s.archiveMoveDue = true
 	// 通知必须分页进行：百万级 lane 一次性装进内存再单脉冲通知会破坏
 	// backfill 既有的有界批量节奏。提交后按行 id 分页重读再逐页唤醒，
 	// 水位语义与 backfill 完全一致。
 	return s.notifyReplacedTables(ctx, tables)
 }
 
-// notifyReplacedTables pages committed rows per lane in bounded batches and
+// notifyReplacedTables pages committed rows of usage_events per lane in bounded batches and
 // wakes the aggregation runner after each page. It runs after commit only —
 // the transaction boundary itself never depends on notification.
 func (s *Scheduler) notifyReplacedTables(ctx context.Context, tables []string) error {
@@ -1154,14 +1226,22 @@ func (s *Scheduler) DistinctProviderModels(ctx context.Context) ([]ProviderModel
 		return nil, ErrSourceUnavailable
 	}
 	defer s.releaseSource(src)
+	// Outside a round nothing has validated this handle yet, so the pricing read validates it first.
+	if err := src.ValidateSourceSchema(ctx); err != nil {
+		return nil, distinctPairsError(err)
+	}
 	pairs, err := src.ReadDistinctProviderModels(ctx, 0)
 	if err != nil {
-		if class := classifySourceError(err); class == ErrorClassSourceIO {
-			return nil, fmt.Errorf("%w: %v", ErrSourceUnavailable, err)
-		}
-		return nil, err
+		return nil, distinctPairsError(err)
 	}
 	return pairs, nil
+}
+
+func distinctPairsError(err error) error {
+	if class := classifySourceError(err); class == ErrorClassSourceIO {
+		return fmt.Errorf("%w: %v", ErrSourceUnavailable, err)
+	}
+	return err
 }
 
 // LastError surfaces the most recent sync failure for status APIs.

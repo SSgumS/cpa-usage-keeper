@@ -8,17 +8,20 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 
 | File | Contents (WHAT) | Read When (WHEN) |
 | --- | --- | --- |
-| `router.go` | Route registration, CoworkerProviders wiring, coworker veil middleware on admin/request-log groups | Adding routes or changing middleware order |
+| `router.go` | Route registration, CoworkerProviders wiring, coworker veil middleware on admin/request-log groups, read-only guard and coworker variants of `/status` and `/models` | Adding routes or changing middleware order |
 | `coworker_auth.go` | Coworker login/logout, session issue, 60s revalidation middleware | Changing coworker authentication |
-| `coworker_usage.go` | Session owner, status, key label and freshness | Changing coworker identity or sync status |
+| `coworker_read_only.go` | Coworker-install guard: admin writes outside the allow list, and listed reads, return 403 `read_only_mirror` | Adding an admin write route or a GET that calls a provider |
+| `coworker_usage.go` | Session owner, status, key label and freshness; admin `/status` with `coworker_sync` (state, tables, pricing age) | Changing coworker identity or sync status |
+| `coworker_identity_labels.go` | Owner pseudonyms for comparison rows, analysis compositions and session ids | Exposing identity-keyed data to coworkers |
 | `coworker_usage_scope.go` | Owner-locked dashboard routes, event filters, sessions and cost coverage | Changing shared coworker usage reads |
 | `models_test.go` | Catalog and effective rate projection tests | Verifying read-only Models |
 | `coworker_quota.go` | Coworker personal quota and connected-accounts endpoints | Changing coworker quota reads |
 | `connected_accounts_sync.go` | Independent inventory and quota snapshot refresh runner | Changing accounts refresh cadence |
 | `connected_inventory.go` | Inventory projection, quota join keys and configured tier shares | Changing connected-account inventory or routing shares |
 | `coworker_auth_test.go` | Coworker auth, session, revalidation tests | Verifying auth behavior |
+| `coworker_identity_labels_test.go`, `connected_inventory_labels_test.go` | Pseudonym and label stability tests | Verifying coworker-visible labels |
 | `pricing.go` | Pricing read routes; coworker installs proxy writes to credit-manager | Changing pricing routes |
-| `auth.go` | Password login and session handlers | Changing admin login |
+| `auth.go` | Password login, API key login (refused on a coworker install) and session handlers | Changing admin or API key login |
 | `auth_oidc.go` | OIDC login flow | Changing OIDC |
 | `auth_sessions.go` | Session listing and revocation | Changing session management |
 | `cost_read_routes.go` | Stored-cost read endpoints | Changing cost reads |
@@ -29,7 +32,7 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 | `error_events.go` | Error event endpoints | Changing error views |
 | `errors.go` | Shared error responses | Changing error shapes |
 | `health.go` | Health endpoint | Changing health checks |
-| `models.go` | Model listing endpoints | Changing model views |
+| `models.go` | Model listing endpoints; a coworker install adds Credit Manager prices for admins and coworkers | Changing model views |
 | `quota.go` | Quota endpoints | Changing quota views |
 | `request_limits.go` | Request limit views | Changing limit views |
 | `request_log_download_token.go` | Request-log preview/download tokens (404 for coworkers) | Changing request-log access |

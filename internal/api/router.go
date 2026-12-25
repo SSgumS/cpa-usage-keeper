@@ -14,6 +14,7 @@ import (
 
 	"cpa-usage-keeper/internal/auth"
 	"cpa-usage-keeper/internal/coworkerauth"
+	"cpa-usage-keeper/internal/coworkerpricing"
 	"cpa-usage-keeper/internal/coworkersync"
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/logging"
@@ -66,8 +67,13 @@ type CoworkerProviders struct {
 	// SyncStatus 返回调度器运行状态；缺席时 API 报告 source_available=false
 	// 与尚未尝试同步，UI 显示等待首次同步。
 	SyncStatus func() CoworkerSyncStatus
+	// Pricing is the Credit Manager price snapshot whose age the admin status reports.
+	Pricing           *coworkerpricing.SnapshotStore
+	PricingStaleAfter time.Duration
 	// Authority 是离线会话权威；缺席时保持在线校验路径。
 	Authority *coworkerauth.Authority
+	// Pseudonyms keys every coworker-visible label and id. Required when Coworker is set.
+	Pseudonyms *coworkerupstream.Pseudonymizer
 	// RevalidateInterval 是 coworker 会话最长重新验证间隔，默认 60 秒。
 	RevalidateInterval  time.Duration
 	AccountsCache       *ConnectedAccountsCache
@@ -175,9 +181,13 @@ func NewRouter(
 
 	// request-log 预览/下载/token 对 coworker 一律 404：CPA 只按 request_id 后 8
 	// 位检索，无法证明 full-ID 所有权；管理员路径行为完全不变。
-	requestLogGroup := apiV1.Group("")
-	requestLogGroup.Use(coworkerVeilMiddleware(authHandler))
-	registerUsageEventRequestLogDownloadTokenRoutes(requestLogGroup, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled)
+	// coworker 安装把下载路由放进只读管理组，见下方 adminProtected。
+	coworkerInstall := len(optionalProviders) > 0 && optionalProviders[0].Coworker != nil
+	if !coworkerInstall {
+		requestLogGroup := apiV1.Group("")
+		requestLogGroup.Use(coworkerVeilMiddleware(authHandler))
+		registerUsageEventRequestLogDownloadTokenRoutes(requestLogGroup, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled)
+	}
 
 	versionProtected := apiV1.Group("")
 	versionProtected.Use(authHandler.roleMiddleware(auth.RoleAdmin, auth.RoleAPIKeyViewer))
@@ -191,14 +201,22 @@ func NewRouter(
 	adminProtected.Use(coworkerVeilMiddleware(authHandler))
 	adminProtected.Use(authHandler.adminMiddleware())
 	adminProtected.Use(costReadMiddleware(costReadGate, basePath))
-	registerStatusRoutes(adminProtected, statusProvider, statusConfig)
+	if coworkerInstall {
+		adminProtected.Use(coworkerReadOnlyMiddleware(basePath))
+		registerUsageEventRequestLogDownloadTokenRoutes(adminProtected, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled)
+	}
+	if len(optionalProviders) > 0 && optionalProviders[0].Coworker != nil {
+		registerCoworkerAdminStatusRoute(adminProtected, optionalProviders[0].Coworker, statusConfig)
+	} else {
+		registerStatusRoutes(adminProtected, statusProvider, statusConfig)
+	}
 	registerUpdateRoutes(adminProtected, nil)
 	registerUsageOverviewRoute(adminProtected, usageProvider, cpaAPIKeyProvider)
 	registerUsageActivityRoute(adminProtected, usageProvider)
 	subscriptionQuotaProvider, _ := quotaProvider.(SubscriptionQuotaAnalysisProvider)
 	registerUsageAnalysisRoute(adminProtected, usageProvider, cpaAPIKeyProvider, subscriptionQuotaProvider)
 	registerUsageEventsRoute(adminProtected, usageProvider, usageIdentityProvider, cpaAPIKeyProvider, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled, usageEventsLive != nil)
-	registerUsageSessionsRoute(adminProtected, usageProvider, usageIdentityProvider, cpaAPIKeyProvider)
+	registerUsageSessionsRoute(adminProtected, usageProvider, usageIdentityProvider, cpaAPIKeyProvider, usageSessionRelabel{})
 	registerUsageEventImportRoute(adminProtected, usageEventImport)
 	registerUsageEventsLiveRoute(adminProtected, usageProvider, usageIdentityProvider, cpaAPIKeyProvider, usageEventsLive, costReadGate, authHandler, usageEventsLiveContext)
 	registerUsageIdentityRoutes(adminProtected, usageIdentityProvider)
@@ -215,7 +233,11 @@ func NewRouter(
 		pricingWriteUpstream = upstreamPricingWriteProxy{client: optionalProviders[0].Coworker.Upstream}
 	}
 	registerPricingRoutes(adminProtected, pricingProvider, pricingWriteUpstream)
-	registerModelsRoutes(adminProtected, modelsProvider)
+	if len(optionalProviders) > 0 && optionalProviders[0].Coworker != nil {
+		registerCoworkerAdminModelsRoutes(adminProtected, modelsProvider, optionalProviders[0].Coworker.Upstream)
+	} else {
+		registerModelsRoutes(adminProtected, modelsProvider)
+	}
 	registerQuotaRoutes(adminProtected, quotaProvider)
 
 	keyViewerProtected := apiV1.Group("")
@@ -232,22 +254,28 @@ func NewRouter(
 		// coworker 会话依赖在注册前接线；未接线时登录端点以 500 快速失败，
 		// 连接的账户缓存缺省按 SyncStaleAfter 构建，构造方无需感知内部缓存。
 		coworkerProviders := optionalProviders[0].Coworker
+		if coworkerProviders.Pseudonyms == nil {
+			panic("coworker routes require the pseudonym key")
+		}
 		authHandler.setCoworkerAuth(coworkerProviders.Upstream, coworkerProviders.RevalidateInterval)
 		if coworkerProviders.Authority != nil {
 			authHandler.setCoworkerAuthority(coworkerProviders.Authority)
 		}
 		if coworkerProviders.AccountsCache == nil {
-			coworkerProviders.AccountsCache = NewConnectedAccountsCache(coworkerProviders.SyncStaleAfter)
+			coworkerProviders.AccountsCache = NewConnectedAccountsCache(coworkerProviders.SyncStaleAfter).WithPseudonymizer(coworkerProviders.Pseudonyms)
 		}
 		coworkerProtected := apiV1.Group("/coworker")
 		coworkerProtected.Use(authHandler.coworkerMiddleware())
 		coworkerProtected.Use(coworkerRoleRequiredMiddleware())
-		registerCoworkerQuotaRoutes(coworkerProtected, coworkerProviders)
+		// The owner context must precede every route that labels data by owner, including connected accounts.
 		coworkerProtected.Use(coworkerOwnerContextMiddleware())
+		registerCoworkerQuotaRoutes(coworkerProtected, coworkerProviders)
+
 		registerCoworkerScopedUsageRoutes(coworkerProtected, coworkerUsageDeps{
 			db:         coworkerProviders.DB,
 			usage:      usageProvider,
 			keys:       cpaAPIKeyProvider,
+			pseudonyms: coworkerProviders.Pseudonyms,
 			stateStore: coworkerProviders.SyncState,
 			staleAfter: coworkerProviders.SyncStaleAfter,
 			syncStatus: func() CoworkerSyncStatus {
@@ -386,6 +414,9 @@ type statusResponse struct {
 	LastError                  string `json:"last_error,omitempty"`
 	LastWarning                string `json:"last_warning,omitempty"`
 	LastStatus                 string `json:"last_status,omitempty"`
+	// ReadOnly and CoworkerSync are present on a coworker install only.
+	ReadOnly     bool                   `json:"read_only,omitempty"`
+	CoworkerSync *coworkerAdminSyncView `json:"coworker_sync,omitempty"`
 }
 
 type versionResponse struct {

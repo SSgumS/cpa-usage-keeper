@@ -59,7 +59,7 @@ type UsageEventArchive struct {
 	CreatedAt  time.Time `gorm:"serializer:storageTime"`
 
 	// 归档必须原样保留 coworker 身份与插入时定价列；archive 不建二级索引，
-	// 因为归档表不承担在线查询。
+	// 因为归档表不承担在线查询。coworker 启动时单独建立 source_event_id 唯一索引。
 	SourceEventID            *int64  `gorm:"column:source_event_id"`
 	SourceTable              string  `gorm:"column:source_table;not null;default:''"`
 	CostMicroUSD             *int64  `gorm:"column:cost_micro_usd"`

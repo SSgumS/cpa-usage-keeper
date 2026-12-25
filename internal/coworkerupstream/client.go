@@ -22,14 +22,22 @@ type Client struct {
 	timeout    time.Duration
 	tlsSkip    bool
 	httpClient *http.Client
+	// pseudonyms labels upstream accounts; nil refuses account listing.
+	pseudonyms *Pseudonymizer
+}
+
+// WithPseudonymizer installs the per-install key that labels upstream accounts.
+func (c *Client) WithPseudonymizer(pseudonyms *Pseudonymizer) *Client {
+	c.pseudonyms = pseudonyms
+	return c
 }
 
 func NewClient(baseURL, adminKey string, timeout time.Duration, tlsSkipVerify bool) *Client {
 	return &Client{
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		adminKey:   adminKey,
-		timeout:    timeout,
-		tlsSkip:    tlsSkipVerify,
+		baseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		adminKey: adminKey,
+		timeout:  timeout,
+		tlsSkip:  tlsSkipVerify,
 		httpClient: &http.Client{
 			Timeout: timeout,
 			// 上游必须是已配置的固定出口：跟随重定向会把服务端管理密钥或用户密钥

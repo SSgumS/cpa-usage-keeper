@@ -92,9 +92,9 @@ func (s *pricingUpstreamStub) server(t *testing.T) *httptest.Server {
 }
 
 func coworkerPricingRouter(upstreamURL string) http.Handler {
-	client := coworkerupstream.NewClient(upstreamURL, pricingWriteProxyAdminKey, 5*time.Second, false)
+	client := coworkerupstream.NewClient(upstreamURL, pricingWriteProxyAdminKey, 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
 	return keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "",
-		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: client}})
+		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: client, Pseudonyms: testCoworkerPseudonyms()}})
 }
 
 func postPricingWrite(router http.Handler, target, body string) *httptest.ResponseRecorder {

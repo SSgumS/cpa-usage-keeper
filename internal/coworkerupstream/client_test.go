@@ -53,7 +53,7 @@ func captureServer(t *testing.T, captured *capturedRequest) *httptest.Server {
 func TestDoAdminSendsBearerAdminKey(t *testing.T) {
 	captured := &capturedRequest{}
 	server := captureServer(t, captured)
-	client := NewClient(server.URL+"/", testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL+"/", testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 
 	payload, status, err := client.doAdmin(context.Background(), http.MethodGet, "credit-manager/auth-quotas", url.Values{"page_size": {"24"}}, nil)
 	if err != nil {
@@ -82,7 +82,7 @@ func TestDoAdminSendsBearerAdminKey(t *testing.T) {
 func TestDoWithUserKeySendsPerRequestUserKey(t *testing.T) {
 	captured := &capturedRequest{}
 	server := captureServer(t, captured)
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 
 	_, _, err := client.doWithUserKey(context.Background(), http.MethodGet, client.resourceURL("lookup/data"), url.Values{"recent_only": {"1"}, "page_size": {"1"}}, nil, testUserKey)
 	if err != nil {
@@ -99,7 +99,7 @@ func TestDoWithUserKeySendsPerRequestUserKey(t *testing.T) {
 func TestKeysNeverAppearInURLOrQuery(t *testing.T) {
 	captured := &capturedRequest{}
 	server := captureServer(t, captured)
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 
 	if _, _, err := client.doAdmin(context.Background(), http.MethodGet, "credit-manager/auth-quotas", nil, nil); err != nil {
 		t.Fatalf("doAdmin returned error: %v", err)
@@ -121,7 +121,7 @@ func TestKeysNeverAppearInErrors(t *testing.T) {
 	serverURL := server.URL
 	server.Close()
 
-	client := NewClient(serverURL, testAdminKey, time.Second, false)
+	client := NewClient(serverURL, testAdminKey, time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	_, _, err := client.doWithUserKey(context.Background(), http.MethodGet, client.resourceURL("lookup/data"), nil, nil, testUserKey)
 	if err == nil {
 		t.Fatal("expected connection error against closed server")
@@ -133,7 +133,7 @@ func TestKeysNeverAppearInErrors(t *testing.T) {
 		t.Fatalf("admin key leaked into error: %v", err)
 	}
 
-	badURLClient := NewClient("://invalid-url", testAdminKey, time.Second, false)
+	badURLClient := NewClient("://invalid-url", testAdminKey, time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	_, _, err = badURLClient.doAdmin(context.Background(), http.MethodGet, "credit-manager/auth-quotas", nil, nil)
 	if err == nil {
 		t.Fatal("expected error for invalid base url")
@@ -146,7 +146,7 @@ func TestKeysNeverAppearInErrors(t *testing.T) {
 func TestForwardAdminWritePostsBodyVerbatim(t *testing.T) {
 	captured := &capturedRequest{}
 	server := captureServer(t, captured)
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 
 	body := []byte(`{"pricing":"write-payload"}`)
 	payload, status, err := client.ForwardAdminWrite(context.Background(), "credit-manager/pricing/rules", body)
@@ -183,7 +183,7 @@ func TestRevalidateKeyRejectsEmptyObjectEnvelope(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	if _, err := client.RevalidateKey(context.Background(), testUserKey); err == nil {
 		t.Fatal("expected empty object envelope to fail validation")
 	}
@@ -196,7 +196,7 @@ func TestRevalidateKeyAcceptsRealEnvelope(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	validation, err := client.RevalidateKey(context.Background(), testUserKey)
 	if err != nil {
 		t.Fatalf("expected real envelope accepted, got %v", err)
@@ -217,7 +217,7 @@ func TestUpstreamClientDoesNotFollowRedirects(t *testing.T) {
 	}))
 	t.Cleanup(redirector.Close)
 
-	client := NewClient(redirector.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(redirector.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	if _, err := client.RevalidateKey(context.Background(), testUserKey); err == nil {
 		t.Fatal("expected redirect response to fail closed, never follow")
 	}
@@ -256,7 +256,7 @@ func TestFetchAuthQuotasDecodesRealCreditManagerShape(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	page, err := client.FetchAuthQuotas(context.Background(), 24, 84, 2000)
 	if err != nil {
 		t.Fatalf("real-shape auth-quotas must decode: %v", err)
@@ -332,7 +332,7 @@ func TestFetchKeyInventoryValidatesCompletePagedRound(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	items, err := client.FetchKeyInventory(context.Background())
 	if err != nil {
 		t.Fatalf("expected complete round to succeed: %v", err)
@@ -414,7 +414,7 @@ func TestFetchKeyInventoryRejectsTornRounds(t *testing.T) {
 				_, _ = io.WriteString(w, body)
 			}))
 			t.Cleanup(server.Close)
-			client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+			client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 			_, err := client.FetchKeyInventory(context.Background())
 			if err == nil {
 				t.Fatal("expected torn round to fail")
@@ -432,7 +432,7 @@ func TestFetchKeyInventoryRejectsExcessivePageCount(t *testing.T) {
 		fmt.Fprint(w, inventoryPageJSON(1, 100, 1000000, 10000, `[`+inventoryItemJSON("key-1", testKID(1), true, "null")+`]`))
 	}))
 	t.Cleanup(server.Close)
-	client := NewClient(server.URL, testAdminKey, 5*time.Second, false)
+	client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
 	if _, err := client.FetchKeyInventory(context.Background()); err == nil {
 		t.Fatal("expected page cap to reject oversized inventory")
 	}

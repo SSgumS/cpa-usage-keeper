@@ -28,7 +28,7 @@ func LocalPairs(ctx context.Context, db *gorm.DB, mainPairs func(context.Context
 		seen[key] = struct{}{}
 		out = append(out, coworkerupstream.EffectivePair{Provider: provider, Model: model})
 	}
-	if db != nil && db.Migrator().HasTable("usage_events") {
+	if db != nil && db.Migrator().HasTable(currentEventTable) {
 		local, err := localPairs(ctx, db)
 		if err != nil {
 			return nil, err
@@ -57,19 +57,26 @@ type localPairRow struct {
 	LastID   int64
 }
 
-// localPairs reads usage_events in one GROUP BY pass. Any pending or provisional
-// row lifts its pair ahead of the rest; within each group the pair with the
-// highest event id leads, with provider and model as stable tie-breakers.
+// localPairs groups the pairs of both local event tables. Any pending or provisional
+// row lifts its pair ahead of the rest. Within each group pairs with a current event
+// come before pairs that only the archive holds, because archived ids can be higher
+// after a first copy; then the pair with the highest event id leads, with provider
+// and model as stable tie-breakers.
 func localPairs(ctx context.Context, db *gorm.DB) ([]localPairRow, error) {
 	var rows []localPairRow
-	err := db.WithContext(ctx).Table("usage_events").
-		Select("provider, model, "+
-			"MAX(CASE WHEN COALESCE(cost_status, '') IN (?, ?) THEN 1 ELSE 0 END) AS pending, "+
-			"MAX(id) AS last_id",
-			CostStatusPending, CostStatusProvisional).
-		Where("model <> ''").
-		Group("provider, model").
-		Order("pending DESC, last_id DESC, provider ASC, model ASC").
+	err := db.WithContext(ctx).Raw(`SELECT provider, model, MAX(pending) AS pending, MAX(is_current) AS is_current, MAX(last_id) AS last_id
+		FROM (
+			SELECT provider, model, 1 AS is_current, MAX(id) AS last_id,
+				MAX(CASE WHEN COALESCE(cost_status, '') IN @open THEN 1 ELSE 0 END) AS pending
+			FROM usage_events WHERE model <> '' GROUP BY provider, model
+			UNION ALL
+			SELECT provider, model, 0, MAX(id),
+				MAX(CASE WHEN COALESCE(cost_status, '') IN @open THEN 1 ELSE 0 END)
+			FROM usage_events_archive WHERE model <> '' GROUP BY provider, model
+		)
+		GROUP BY provider, model
+		ORDER BY pending DESC, is_current DESC, last_id DESC, provider ASC, model ASC`,
+		map[string]any{"open": []string{CostStatusPending, CostStatusProvisional}}).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err

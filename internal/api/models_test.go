@@ -172,7 +172,7 @@ func TestCoworkerModelsCatalogCarriesEffectiveRatesWithoutPolicyMetadata(t *test
 	if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	for _, forbidden := range []string{"rule_id", "rule-secret", "revision", "allowed", "sha256"} {
+	for _, forbidden := range []string{"rule_id", "rule-secret", "revision", "allowed", "sha256", "acme"} {
 		if strings.Contains(recorder.Body.String(), forbidden) {
 			t.Fatalf("response leaked %q: %s", forbidden, recorder.Body.String())
 		}
@@ -197,12 +197,35 @@ func TestCoworkerModelsCatalogCarriesEffectiveRatesWithoutPolicyMetadata(t *test
 		t.Fatalf("free item = %+v", free)
 	}
 	custom := wire.Prices.Items[byModel["custom/free"]]
-	if custom.Provider != "acme" || custom.State != "priced" {
-		t.Fatalf("custom item = %+v", custom)
+	if custom.Provider == "acme" || !strings.HasPrefix(custom.Provider, "openai-compatibility/") || custom.State != "priced" {
+		t.Fatalf("custom item must carry the owner label and stay priced, got %+v", custom)
 	}
 	disabled := wire.Prices.Items[byModel["off-model"]]
 	if disabled.State != "unavailable" || disabled.Price != nil || disabled.Tiers != nil {
 		t.Fatalf("disabled item must carry no price, got %+v", disabled)
+	}
+}
+
+// Built-in owners are the identifiers CPA's registry and executors emit literally.
+// Any other owner can be a configured compatible-provider name, so it must not pass,
+// even when it spells a built-in type such as "codex" or "claude".
+func TestCoworkerOwnerAllowlistPassesOnlyBuiltInProviderIdentifiers(t *testing.T) {
+	builtIn := []string{"anthropic", "antigravity", "cognition", "copilot", "deepseek", "devin", "google", "meta", "moonshot", "nvidia", "openai", "xai", "zhipu"}
+	configurable := []string{"claude", "codex", "gemini", "vertex", "custom", "acme"}
+	catalog := make([]models.ModelInfo, 0, len(builtIn)+len(configurable))
+	for _, owner := range append(append([]string{}, builtIn...), configurable...) {
+		catalog = append(catalog, models.ModelInfo{ID: "m-" + owner, OwnedBy: owner})
+	}
+	labels := coworkerOwnerLabels(catalog)
+	for _, owner := range builtIn {
+		if got := coworkerOwnedByLabel(owner, labels); got != owner {
+			t.Fatalf("built-in owner %q must pass through, got %q", owner, got)
+		}
+	}
+	for _, owner := range configurable {
+		if got := coworkerOwnedByLabel(owner, labels); !strings.HasPrefix(got, connectedOpenAICompatibilityType+"/") {
+			t.Fatalf("configurable owner %q must be labelled, got %q", owner, got)
+		}
 	}
 }
 

@@ -169,6 +169,8 @@ func TestUsageEventExportBypassesOccupiedFileWriter(t *testing.T) {
 func TestAPIKeyAliasUpdateStaysOnWriterWhenReadersAreOccupied(t *testing.T) {
 	// 写命令会先 UPDATE 再回读最新 API Key；整个命令必须固定使用 writer。
 	cfg := databasePoolTestConfig(t, filepath.Join(t.TempDir(), "app.db"))
+	// Alias edits are refused on a coworker install, so this writer-pool check runs on a main install.
+	cfg.MainSQLitePath, cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey = "", "", ""
 	application := newDatabasePoolTestApp(t, cfg)
 	apiKey := entities.CPAAPIKey{APIKey: "sk-writer-command", DisplayKey: "sk-*********command"}
 	if err := application.DB.Create(&apiKey).Error; err != nil {

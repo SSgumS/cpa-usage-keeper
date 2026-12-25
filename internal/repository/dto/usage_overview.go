@@ -69,6 +69,8 @@ type RealtimeUsageTopItemRecord struct {
 	Requests        int64
 	CostUSD         *float64
 	Share           float64
+	// Unattributed is true when the row is keyed by a raw source name (no auth_index on its events).
+	Unattributed bool
 }
 
 // RealtimeCurrentUsageRecord 是 Overview 当前使用按维度聚合的 Top5+Other 列表。

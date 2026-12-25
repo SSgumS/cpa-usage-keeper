@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"cpa-usage-keeper/internal/coworkersync"
+	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository"
 	repodto "cpa-usage-keeper/internal/repository/dto"
@@ -44,21 +46,13 @@ func coworkerOwnerFromContext(ctx context.Context) (string, bool) {
 	return owner, owner != ""
 }
 
-// coworkerSourcePseudonym replaces account names and credential labels with an
-// owner-specific opaque label. The auth_index value itself stays the filter key.
-func coworkerSourcePseudonym(owner, authIndex string) string {
-	if strings.TrimSpace(authIndex) == "" {
-		return ""
-	}
-	return "Source " + usageSessionOpaqueID(owner + "\x00" + authIndex)[:8]
-}
-
 // coworkerScopedUsage wraps the shared usage service. Each read replaces the
 // browser-supplied API key with the session owner, so Admin builders run
 // unchanged but can only see that owner's rows, and identity-bearing source
 // names are pseudonymized before any builder renders them.
 type coworkerScopedUsage struct {
-	inner service.UsageProvider
+	inner      service.UsageProvider
+	pseudonyms *coworkerupstream.Pseudonymizer
 }
 
 var _ service.UsageProvider = coworkerScopedUsage{}
@@ -82,7 +76,7 @@ func (p coworkerScopedUsage) GetUsageOverview(ctx context.Context, filter servic
 }
 
 func (p coworkerScopedUsage) GetUsageOverviewComparisons(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageOverviewSnapshot, error) {
-	_, scoped, err := p.scope(ctx, filter)
+	owner, scoped, err := p.scope(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +84,13 @@ func (p coworkerScopedUsage) GetUsageOverviewComparisons(ctx context.Context, fi
 	if !ok {
 		return nil, fmt.Errorf("usage comparisons provider unavailable")
 	}
-	return comparisons.GetUsageOverviewComparisons(ctx, scoped)
+	snapshot, err := comparisons.GetUsageOverviewComparisons(ctx, scoped)
+	if err != nil || snapshot == nil || snapshot.Comparisons == nil {
+		return snapshot, err
+	}
+	snapshot.Comparisons.Credentials = coworkerComparisonRows(p.pseudonyms, owner, snapshot.Comparisons.Credentials)
+	snapshot.Comparisons.AIProviders = coworkerComparisonRows(p.pseudonyms, owner, snapshot.Comparisons.AIProviders)
+	return snapshot, nil
 }
 
 func (p coworkerScopedUsage) GetUsageActivity(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageActivitySnapshot, error) {
@@ -102,11 +102,80 @@ func (p coworkerScopedUsage) GetUsageActivity(ctx context.Context, filter servic
 }
 
 func (p coworkerScopedUsage) GetUsageOverviewRealtime(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageOverviewRealtime, error) {
-	_, scoped, err := p.scope(ctx, filter)
+	owner, scoped, err := p.scope(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
-	return p.inner.GetUsageOverviewRealtime(ctx, scoped)
+	realtime, err := p.inner.GetUsageOverviewRealtime(ctx, scoped)
+	if err != nil {
+		return nil, err
+	}
+	if realtime != nil {
+		realtime.CurrentUsage.Credentials = coworkerRealtimeIdentityItems(p.pseudonyms, owner, realtime.CurrentUsage.Credentials)
+		realtime.CurrentUsage.AIProviders = coworkerRealtimeIdentityItems(p.pseudonyms, owner, realtime.CurrentUsage.AIProviders)
+	}
+	return realtime, nil
+}
+
+const (
+	coworkerRealtimeUnattributedKey   = "__realtime_unattributed__"
+	coworkerRealtimeUnattributedLabel = "Unattributed"
+)
+
+// coworkerRealtimeIdentityItems projects credential and AI provider rows for a coworker.
+// Rows with an auth_index are keyed and labeled by the owner pseudonym. Rows without
+// one are keyed by a raw source name, which may be an email, so that name is never
+// hashed (a hash would let a coworker confirm a guessed address); they fold into one
+// Unattributed row with totals preserved. The "Other" aggregate names no identity and
+// stays last.
+func coworkerRealtimeIdentityItems(pseudonyms *coworkerupstream.Pseudonymizer, owner string, items []servicedto.RealtimeUsageTopItem) []servicedto.RealtimeUsageTopItem {
+	result := make([]servicedto.RealtimeUsageTopItem, 0, len(items))
+	var unattributed []servicedto.RealtimeUsageTopItem
+	var other *servicedto.RealtimeUsageTopItem
+	for _, item := range items {
+		switch {
+		case item.Unattributed:
+			unattributed = append(unattributed, item)
+		case item.Key == repodto.RealtimeUsageOtherKey:
+			aggregate := item
+			other = &aggregate
+		default:
+			pseudonym := pseudonyms.Source(owner, item.Key)
+			item.Key, item.Label = pseudonym, pseudonym
+			result = append(result, item)
+		}
+	}
+	if len(unattributed) > 0 {
+		result = append(result, foldCoworkerUnattributedRows(unattributed))
+	}
+	sort.SliceStable(result, func(i, j int) bool { return result[i].Tokens > result[j].Tokens })
+	if other != nil {
+		result = append(result, *other)
+	}
+	return result
+}
+
+// foldCoworkerUnattributedRows sums rows into one item. Cost stays unknown when any row's cost is unknown.
+func foldCoworkerUnattributedRows(rows []servicedto.RealtimeUsageTopItem) servicedto.RealtimeUsageTopItem {
+	folded := servicedto.RealtimeUsageTopItem{Key: coworkerRealtimeUnattributedKey, Label: coworkerRealtimeUnattributedLabel}
+	var cost float64
+	costKnown := true
+	for _, row := range rows {
+		folded.Tokens += row.Tokens
+		folded.InputTokens += row.InputTokens
+		folded.CacheReadTokens += row.CacheReadTokens
+		folded.Requests += row.Requests
+		folded.Share += row.Share
+		if row.CostUSD == nil {
+			costKnown = false
+		} else {
+			cost += *row.CostUSD
+		}
+	}
+	if costKnown {
+		folded.CostUSD = &cost
+	}
+	return folded
 }
 
 func (p coworkerScopedUsage) ListUsageEvents(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageEventsPage, error) {
@@ -119,7 +188,7 @@ func (p coworkerScopedUsage) ListUsageEvents(ctx context.Context, filter service
 		return nil, err
 	}
 	for index := range page.Events {
-		page.Events[index].Source = coworkerSourcePseudonym(owner, page.Events[index].AuthIndex)
+		page.Events[index].Source = p.pseudonyms.Source(owner, page.Events[index].AuthIndex)
 	}
 	return page, nil
 }
@@ -130,7 +199,7 @@ func (p coworkerScopedUsage) StreamUsageEvents(ctx context.Context, filter servi
 		return err
 	}
 	return p.inner.StreamUsageEvents(ctx, scoped, func(record servicedto.UsageEventRecord) error {
-		record.Source = coworkerSourcePseudonym(owner, record.AuthIndex)
+		record.Source = p.pseudonyms.Source(owner, record.AuthIndex)
 		return emit(record)
 	})
 }
@@ -156,11 +225,17 @@ func (p coworkerScopedUsage) ListUsageEventOwnerFilterOptions(ctx context.Contex
 }
 
 func (p coworkerScopedUsage) GetAnalysis(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.AnalysisSnapshot, error) {
-	_, scoped, err := p.scope(ctx, filter)
+	owner, scoped, err := p.scope(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
-	return p.inner.GetAnalysis(ctx, scoped)
+	snapshot, err := p.inner.GetAnalysis(ctx, scoped)
+	if err != nil || snapshot == nil {
+		return snapshot, err
+	}
+	snapshot.CredentialsComposition = coworkerCompositionItems(p.pseudonyms, owner, snapshot.CredentialsComposition)
+	snapshot.AIProviderComposition = coworkerCompositionItems(p.pseudonyms, owner, snapshot.AIProviderComposition)
+	return snapshot, nil
 }
 
 func (p coworkerScopedUsage) GetAnalysisLatency(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.AnalysisLatencyDiagnostics, error) {
@@ -189,16 +264,44 @@ func (p coworkerScopedUsage) ListUsageSessions(ctx context.Context, filter servi
 		return nil, err
 	}
 	for sessionIndex := range page.Sessions {
-		for sourceIndex := range page.Sessions[sessionIndex].Sources {
-			source := &page.Sessions[sessionIndex].Sources[sourceIndex]
-			source.Source = coworkerSourcePseudonym(owner, source.AuthIndex)
-			if !strings.EqualFold(strings.TrimSpace(source.AuthType), "oauth") {
-				// Admin falls back to the provider name for non-OAuth sources; replace it with the pseudonym.
-				source.Provider = source.Source
-			}
-		}
+		page.Sessions[sessionIndex].Sources = coworkerSessionSources(p.pseudonyms, owner, page.Sessions[sessionIndex].Sources)
 	}
 	return page, nil
+}
+
+// coworkerUnattributedSourceKey is the owner-scoped identity of the merged row
+// that replaces every session source without an auth_index.
+const coworkerUnattributedSourceKey = "__unattributed_source__"
+
+// coworkerSessionSources rebuilds each source identity for the coworker view. The
+// response id is hashed from IdentityKey, which Admin derives from raw source and
+// provider names when no auth_index exists, so the key is rebuilt from the owner,
+// auth type and auth index only. Sources without an auth index merge into one
+// Unattributed source, keeping totals, so no raw name reaches the id.
+func coworkerSessionSources(pseudonyms *coworkerupstream.Pseudonymizer, owner string, sources []servicedto.UsageSessionSource) []servicedto.UsageSessionSource {
+	result := make([]servicedto.UsageSessionSource, 0, len(sources))
+	var unattributed *servicedto.UsageSessionSource
+	for _, source := range sources {
+		if strings.TrimSpace(source.AuthIndex) == "" {
+			if unattributed == nil {
+				unattributed = &servicedto.UsageSessionSource{IdentityKey: owner + "\x00" + coworkerUnattributedSourceKey, Provider: coworkerRealtimeUnattributedLabel, Source: coworkerRealtimeUnattributedLabel}
+			}
+			unattributed.TotalTokens += source.TotalTokens
+			unattributed.RecordCount += source.RecordCount
+			continue
+		}
+		source.IdentityKey = pseudonyms.FilterToken(owner, source.AuthIndex)
+		source.Source = pseudonyms.Source(owner, source.AuthIndex)
+		if !strings.EqualFold(strings.TrimSpace(source.AuthType), "oauth") {
+			// Admin falls back to the provider name for non-OAuth sources; replace it with the pseudonym.
+			source.Provider = source.Source
+		}
+		result = append(result, source)
+	}
+	if unattributed != nil {
+		result = append(result, *unattributed)
+	}
+	return result
 }
 
 // coworkerOwnKeyProvider exposes only the local CPA key whose group equals the
@@ -230,6 +333,7 @@ func (p coworkerOwnKeyProvider) ListCPAAPIKeys(ctx context.Context) ([]entities.
 
 // coworkerUsageDeps groups the collaborators needed by the scoped usage routes.
 type coworkerUsageDeps struct {
+	pseudonyms *coworkerupstream.Pseudonymizer
 	db         *gorm.DB
 	usage      service.UsageProvider
 	keys       service.CPAAPIKeyProvider
@@ -245,7 +349,10 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 	if deps.usage == nil {
 		return
 	}
-	scoped := coworkerScopedUsage{inner: deps.usage}
+	if deps.pseudonyms == nil {
+		panic("coworker usage routes require the pseudonym key")
+	}
+	scoped := coworkerScopedUsage{inner: deps.usage, pseudonyms: deps.pseudonyms}
 	var ownKeys service.CPAAPIKeyProvider
 	if deps.keys != nil {
 		ownKeys = coworkerOwnKeyProvider{CPAAPIKeyProvider: deps.keys}
@@ -265,7 +372,7 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 			writeUsageFilterParseError(c, err)
 			return
 		}
-		writeUsageOverviewComparisonsResponse(c, scoped, filter, ownKeys, true, nil)
+		writeUsageOverviewComparisonsResponse(c, scoped, filter, ownKeys, false, nil)
 	})
 	router.GET("/usage/overview/realtime", func(c *gin.Context) {
 		filter, err := parseKeyUsageRealtimeFilterQuery(c.Request, timeutil.NormalizeStorageTime(time.Now()))
@@ -299,9 +406,6 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 			return
 		}
 		payload := buildAnalysisPayload(analysis, apiKeyInfos)
-		// 来源身份与凭据组成属于管理员视图，Coworker 视图直接清空。
-		payload.CredentialsComposition = []analysisCompositionItem{}
-		payload.AIProviderComposition = []analysisCompositionItem{}
 		c.JSON(http.StatusOK, payload)
 	})
 	router.GET("/usage/analysis/latency", func(c *gin.Context) {
@@ -327,8 +431,8 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 			writeUsageFilterParseError(c, err)
 			return
 		}
-		if err := applyUsageEventsSourceFilter(&filter); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		if err := resolveCoworkerSourceFilter(c.Request.Context(), scoped, &filter); err != nil {
+			writeInternalError(c, "resolve coworker source filter failed", err)
 			return
 		}
 		rows, err := scoped.ListUsageEvents(c.Request.Context(), filter)
@@ -347,7 +451,7 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 		}
 		owner, _ := coworkerOwnerFromContext(c.Request.Context())
 		c.JSON(http.StatusOK, coworkerUsageEventsResponse{
-			Events:     buildCoworkerUsageEventsPayload(rows.Events, apiKeyInfos, owner),
+			Events:     buildCoworkerUsageEventsPayload(rows.Events, apiKeyInfos, scoped.pseudonyms, owner),
 			TotalCount: rows.TotalCount,
 			Page:       rows.Page,
 			PageSize:   rows.PageSize,
@@ -383,12 +487,19 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 		sources := make([]usageSourceFilterOption, 0, len(options.AuthIndexes))
 		owner, _ := coworkerOwnerFromContext(c.Request.Context())
 		for _, authIndex := range options.AuthIndexes {
-			label := coworkerSourcePseudonym(owner, authIndex)
-			sources = append(sources, usageSourceFilterOption{Value: authIndex, Label: label, DisplayName: label})
+			label := scoped.pseudonyms.Source(owner, authIndex)
+			sources = append(sources, usageSourceFilterOption{Value: scoped.pseudonyms.FilterToken(owner, authIndex), Label: label, DisplayName: label})
 		}
 		c.JSON(http.StatusOK, gin.H{"sources": sources})
 	})
-	registerUsageSessionsRoute(router, scoped, nil, ownKeys)
+	registerUsageSessionsRoute(router, scoped, nil, ownKeys, usageSessionRelabel{
+		sessionID: func(apiGroupKey, rootSessionID string) string {
+			return coworkerSessionID(deps.pseudonyms, apiGroupKey, rootSessionID)
+		},
+		sourceType: func(sourceType string) string {
+			return coworkerSessionSourceType(deps.pseudonyms, sourceType)
+		},
+	})
 	router.GET("/usage/cost-coverage", func(c *gin.Context) {
 		owner, ok := coworkerOwnerFromContext(c.Request.Context())
 		if !ok {
@@ -426,6 +537,36 @@ func coworkerCostCoverage(db *gorm.DB, owner string, filter servicedto.UsageFilt
 	})
 }
 
+// coworkerUnmatchedSourceFilter names no auth index, so a token that matches none of the owner's accounts filters to an empty list.
+const coworkerUnmatchedSourceFilter = "\x00unmatched-source"
+
+// resolveCoworkerSourceFilter maps the owner-scoped source token from the coworker
+// filter options back to the auth index it stands for. Only the owner's own accounts
+// can be matched, so a foreign or stale token cannot widen the result.
+func resolveCoworkerSourceFilter(ctx context.Context, scoped coworkerScopedUsage, filter *servicedto.UsageFilter) error {
+	token := strings.TrimSpace(filter.Source)
+	if token == "" {
+		return nil
+	}
+	owner, ok := coworkerOwnerFromContext(ctx)
+	if !ok {
+		return service.ErrOwnerScopeRequired
+	}
+	options, err := scoped.ListUsageEventOwnerFilterOptions(ctx, servicedto.UsageFilter{})
+	if err != nil {
+		return err
+	}
+	filter.Source = ""
+	filter.AuthIndex = coworkerUnmatchedSourceFilter
+	for _, authIndex := range options.AuthIndexes {
+		if scoped.pseudonyms.FilterToken(owner, authIndex) == token {
+			filter.AuthIndex = authIndex
+			break
+		}
+	}
+	return nil
+}
+
 // coworkerOptionalWindowFilter matches Admin's option endpoints: the UI sends no
 // range for these lists, so the owner's full history is the candidate set. A
 // range, when supplied, narrows the same way it does for the Admin page.
@@ -458,14 +599,22 @@ type coworkerUsageEventsResponse struct {
 
 // buildCoworkerUsageEventsPayload reuses Admin's event builder for every shared
 // field and only adds the coworker cost contract on top, preserving row order.
-func buildCoworkerUsageEventsPayload(rows []servicedto.UsageEventRecord, apiKeyInfos map[string]analysisAPIKeyInfo, owner string) []coworkerUsageEventPayload {
+func buildCoworkerUsageEventsPayload(rows []servicedto.UsageEventRecord, apiKeyInfos map[string]analysisAPIKeyInfo, pseudonyms *coworkerupstream.Pseudonymizer, owner string) []coworkerUsageEventPayload {
 	base := buildUsageEventsPayload(rows, usageIdentityResolver{}, apiKeyInfos)
 	payload := make([]coworkerUsageEventPayload, 0, len(base))
 	for index, event := range base {
 		// Coworker reads carry no identity resolver, so a missing identity is unknown, not deleted.
 		event.IsDelete = false
 		// Every auth type shows the owner pseudonym; the Admin fallback would show the raw provider.
-		event.Source = coworkerSourcePseudonym(owner, rows[index].AuthIndex)
+		event.Source = pseudonyms.Source(owner, rows[index].AuthIndex)
+		event.AuthIndex = ""
+		if rows[index].AuthIndex != "" {
+			// The raw auth index is a hash of the auth file path, so the browser gets the keyed filter token instead.
+			event.AuthIndex = pseudonyms.FilterToken(owner, rows[index].AuthIndex)
+		}
+		if event.SourceType != "" {
+			event.SourceType = safeQuotaOnlyProvider(event.SourceType, pseudonyms)
+		}
 		item := coworkerUsageEventPayload{usageEventPayload: event, CostStatus: rows[index].CostStatus}
 		if rows[index].CostStatus == "final" || rows[index].CostStatus == "provisional" {
 			amount := rows[index].CostUSD

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -28,15 +29,93 @@ func registerModelsRoutes(router gin.IRoutes, provider service.ModelsFetcher) {
 // registerCoworkerModelsRoutes 只读暴露 CPA 目录，并附带 credit-manager 对目录配对的有效价格。
 // 价格仅来自目录配对，不读取任何用户的用量历史，也不暴露规则 ID、许可或修订号。
 func registerCoworkerModelsRoutes(router gin.IRoutes, provider service.ModelsFetcher, upstream *coworkerupstream.Client) {
-	router.GET("/models", func(c *gin.Context) {
+	router.GET("/models", pricedModelsHandler(provider, upstream, true))
+}
+
+// registerCoworkerAdminModelsRoutes serves administrators of a coworker install.
+// They see main's catalog, so configured provider names stay visible.
+func registerCoworkerAdminModelsRoutes(router gin.IRoutes, provider service.ModelsFetcher, upstream *coworkerupstream.Client) {
+	router.GET("/models", pricedModelsHandler(provider, upstream, false))
+}
+
+func pricedModelsHandler(provider service.ModelsFetcher, upstream *coworkerupstream.Client, hideOwnerNames bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
 		setNoStoreHeaders(c)
 		data, ok := fetchModelCatalog(c, provider)
 		if !ok {
 			return
 		}
+		// The price lookup needs the raw owner names; coworkers get only the projected view.
 		prices := loadCatalogPrices(c.Request.Context(), upstream, data)
+		if hideOwnerNames {
+			labels := coworkerOwnerLabels(data)
+			data, prices = coworkerCatalogView(data, labels), coworkerPricesView(prices, labels)
+		}
 		c.JSON(http.StatusOK, coworkerModelsResponse{Object: "list", Data: data, Prices: prices})
-	})
+	}
+}
+
+// coworkerPublicOwners are the built-in owner identifiers CPA emits literally in its
+// model registry and executors. Any other owner may be an operator-chosen
+// compatible-provider name, which can be an account or a person, so it is never
+// shown raw. Built-in type names such as "codex" are not listed: CPA never emits
+// them as owned_by, so they can only be operator-chosen names.
+var coworkerPublicOwners = map[string]struct{}{
+	"anthropic": {}, "antigravity": {}, "cognition": {}, "copilot": {}, "deepseek": {},
+	"devin": {}, "google": {}, "meta": {}, "moonshot": {}, "nvidia": {},
+	"openai": {}, "xai": {}, "zhipu": {},
+}
+
+// coworkerOwnerLabels numbers each non-public owner in catalog order. The label is
+// derived from position, not from the name: a hash of the name would let a coworker
+// confirm a guessed name, and the name itself must not appear.
+func coworkerOwnerLabels(catalog []models.ModelInfo) map[string]string {
+	labels := map[string]string{}
+	for _, model := range catalog {
+		owner := strings.TrimSpace(model.OwnedBy)
+		if owner == "" || coworkerIsPublicOwner(owner) {
+			continue
+		}
+		if _, seen := labels[owner]; !seen {
+			labels[owner] = fmt.Sprintf("%s/%d", connectedOpenAICompatibilityType, len(labels)+1)
+		}
+	}
+	return labels
+}
+
+func coworkerIsPublicOwner(owner string) bool {
+	_, public := coworkerPublicOwners[strings.ToLower(owner)]
+	return public
+}
+
+func coworkerOwnedByLabel(owner string, labels map[string]string) string {
+	trimmed := strings.TrimSpace(owner)
+	if trimmed == "" || coworkerIsPublicOwner(trimmed) {
+		return trimmed
+	}
+	if label, ok := labels[trimmed]; ok {
+		return label
+	}
+	return connectedOpenAICompatibilityType
+}
+
+func coworkerCatalogView(catalog []models.ModelInfo, labels map[string]string) []models.ModelInfo {
+	view := make([]models.ModelInfo, len(catalog))
+	for index, model := range catalog {
+		model.OwnedBy = coworkerOwnedByLabel(model.OwnedBy, labels)
+		view[index] = model
+	}
+	return view
+}
+
+func coworkerPricesView(prices coworkerModelPrices, labels map[string]string) coworkerModelPrices {
+	items := make([]coworkerModelPrice, len(prices.Items))
+	for index, item := range prices.Items {
+		item.Provider = coworkerOwnedByLabel(item.Provider, labels)
+		items[index] = item
+	}
+	prices.Items = items
+	return prices
 }
 
 // fetchModelCatalog 写入失败响应并返回 false，使两条路由共享同一错误形状。
@@ -47,6 +126,7 @@ func fetchModelCatalog(c *gin.Context, provider service.ModelsFetcher) ([]models
 	}
 	result, err := provider.FetchModels(c.Request.Context())
 	if err != nil || result == nil {
+		logrus.WithError(err).Warn("CPA model catalog unavailable")
 		c.JSON(http.StatusBadGateway, gin.H{"error": "CPA model catalog is unavailable", "code": "models_unavailable"})
 		return nil, false
 	}

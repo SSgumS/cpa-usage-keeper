@@ -384,10 +384,9 @@ const usageEventsRetentionDays = 90
 
 // CleanupStorage 是每日维护任务的统一仓储入口：先清 inbox、归档 raw events，再清限期统计并条件式整理空闲页。
 // CleanupStorage 是每日维护入口。mirrorOnly 为 true 时跳过本地归档与冷表清理：
-// coworker 实例的每条事件都由源库同步而来，源的归档生命周期已经决定哪些行离开
-// 热表；本地再独立归档会让"源仍热、本地已冷"的同一 source_event_id 出现在两张
-// 物理表里，重放 upsert 命中热表插入第二行，聚合按新行 id 重复计数。保留统计清理
-// 与 VACUUM 等无害步骤。
+// coworker 实例的事件由源库同步而来，由同步轮次按源库的归档状态移入本地 archive
+// （MoveCoworkerEventsToArchive）；本地再按时间独立归档会让"源仍热、本地已冷"的行
+// 从 Admin 读取中消失。保留统计清理与 VACUUM 等无害步骤。
 func CleanupStorage(db *gorm.DB, now time.Time, rawRetentionDays int, mirrorOnly ...bool) (dto.StorageCleanupResult, error) {
 	redisResult, err := CleanupRedisUsageInbox(db, now)
 	if err != nil {
@@ -465,6 +464,11 @@ func usageEventAggregationsCaughtUp(tx *gorm.DB) (bool, error) {
 	}
 	// 任一 active/deleted identity 仍有 delta 时都禁止事件离开 hot 表。
 	return !pendingIdentity, nil
+}
+
+// UsageEventsArchiveCutoff is the local day before which main moves events to its archive.
+func UsageEventsArchiveCutoff(now time.Time) time.Time {
+	return usageEventsArchiveCutoff(now)
 }
 
 func usageEventsArchiveCutoff(now time.Time) time.Time {

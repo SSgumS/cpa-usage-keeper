@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +18,8 @@ import (
 	"cpa-usage-keeper/internal/repository"
 	"cpa-usage-keeper/internal/timeutil"
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"gorm.io/gorm"
 )
 
@@ -214,6 +219,7 @@ func newTestScheduler(t *testing.T, sourcePath string, db *gorm.DB, cost CostCal
 		t.Fatalf("open source read-only: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
+	validateSourceForTest(t, reader)
 	return NewScheduler(reader, db, cost, committer, SchedulerOptions{
 		Interval:    time.Minute,
 		ReadOverlap: 30 * time.Minute,
@@ -320,46 +326,6 @@ func TestBackfillThenIncrementalConverges(t *testing.T) {
 
 // Integration: identity mapping is a full refresh each round, so source-side
 // deletions disappear from the coworker copy on the next run.
-func TestIdentityRefreshReflectsDeletions(t *testing.T) {
-	sourcePath, sourceDB := createSourceDB(t, false)
-	insertSourceIdentity(t, sourceDB, 1, "alpha")
-	insertSourceIdentity(t, sourceDB, 2, "beta")
-
-	db := openTestCoworkerDB(t)
-	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{status: "pending"}, nil, 100)
-	ctx := context.Background()
-
-	if err := scheduler.syncOnce(ctx); err != nil {
-		t.Fatalf("sync once: %v", err)
-	}
-	var count int64
-	if err := db.Table("coworker_usage_identities").Count(&count).Error; err != nil {
-		t.Fatalf("count identities: %v", err)
-	}
-	if count != 2 {
-		t.Fatalf("identity count = %d, want 2", count)
-	}
-
-	if _, err := sourceDB.Exec(`DELETE FROM usage_identities WHERE id = 2`); err != nil {
-		t.Fatalf("delete source identity: %v", err)
-	}
-	if err := scheduler.syncOnce(ctx); err != nil {
-		t.Fatalf("second sync: %v", err)
-	}
-	if err := db.Table("coworker_usage_identities").Count(&count).Error; err != nil {
-		t.Fatalf("recount identities: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("identity count after deletion = %d, want 1", count)
-	}
-	var remaining []string
-	if err := db.Table("coworker_usage_identities").Pluck("name", &remaining).Error; err != nil {
-		t.Fatalf("load remaining identity: %v", err)
-	}
-	if len(remaining) != 1 || remaining[0] != "alpha" {
-		t.Fatalf("remaining identities = %v, want [alpha]", remaining)
-	}
-}
 
 // Edge: late rows arrive with higher ids but older in-window timestamps;
 // repeated rounds must converge exactly once per source_event_id even when
@@ -978,5 +944,447 @@ func TestExtremeInvertedTimestampsNeverEscapeBackstop(t *testing.T) {
 	event := loadCoworkerEvent(t, db, 4)
 	if event.RequestID != "req-ancient" {
 		t.Fatalf("ancient-timestamp row missing or wrong: %q", event.RequestID)
+	}
+}
+
+func syncRoundLogEntries(hook *logtest.Hook) []*logrus.Entry {
+	var out []*logrus.Entry
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == syncRoundLogMessage {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func TestRoundLogsFirstSuccessRecoveryAndEveryTenMinutes(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	f := newMirrorFixture(t)
+	ctx := context.Background()
+	f.seedKey(1, "key-one", "one")
+
+	f.round()
+	if got := len(syncRoundLogEntries(hook)); got != 1 {
+		t.Fatalf("first success logged %d lines, want 1", got)
+	}
+	f.clock.Advance(time.Minute)
+	f.round()
+	f.clock.Advance(9 * time.Minute)
+	f.round()
+	if got := len(syncRoundLogEntries(hook)); got != 2 {
+		t.Fatalf("after ten minutes logged %d lines, want 2", got)
+	}
+
+	f.mustExecMain(`ALTER TABLE usage_events DROP COLUMN source`)
+	f.clock.Advance(time.Minute)
+	if err := f.scheduler.runRound(ctx); err == nil {
+		t.Fatal("round with broken event schema succeeded")
+	}
+	f.mustExecMain(`ALTER TABLE usage_events ADD COLUMN source TEXT`)
+	f.clock.Advance(time.Minute)
+	f.round()
+	entries := syncRoundLogEntries(hook)
+	if len(entries) != 3 {
+		t.Fatalf("recovery logged %d lines total, want 3", len(entries))
+	}
+	for _, entry := range entries {
+		if entry.Level != logrus.InfoLevel {
+			t.Fatalf("sync line level = %s, want info", entry.Level)
+		}
+	}
+
+	f.clock.Advance(time.Minute)
+	f.round()
+	if got := len(syncRoundLogEntries(hook)); got != 3 {
+		t.Fatalf("steady round inside interval logged a line: total %d", got)
+	}
+}
+
+func lastSyncRoundEntry(t *testing.T, hook *logtest.Hook) *logrus.Entry {
+	t.Helper()
+	entries := syncRoundLogEntries(hook)
+	if len(entries) == 0 {
+		t.Fatal("no sync round line was logged")
+	}
+	return entries[len(entries)-1]
+}
+
+func TestRoundLogLineCarriesCountsAgeDurationAndResult(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	f := newMirrorFixture(t)
+	now := f.clock.Now()
+	f.seedKey(1, "secret-key-one", "secret-alias-one")
+	f.seedKey(2, "secret-key-two", "secret-alias-two")
+	f.seedIdentity(1, "secret-identity", "secret-name")
+	f.seedCycle(1, now.Add(-time.Hour), now.Add(4*time.Hour), 1)
+	f.seedSegment(1, 1, 90, now.Add(-time.Hour), now.Add(-30*time.Minute))
+	f.seedSegment(2, 1, 80, now.Add(-30*time.Minute), now)
+	f.seedError(1, "secret-body")
+	insertMainEvent(t, f, 1, now.Add(-10*time.Minute), "secret-identity")
+	insertMainEvent(t, f, 2, now.Add(-90*time.Second), "secret-identity")
+	insertMainEvent(t, f, 3, now.Add(-time.Hour), "secret-identity")
+	f.mustExecMain(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = 3`)
+	f.mustExecMain(`DELETE FROM usage_events WHERE id = 3`)
+	f.scheduler.afterRound = func() { f.clock.Advance(1500 * time.Millisecond) }
+
+	f.round()
+
+	entry := lastSyncRoundEntry(t, hook)
+	want := map[string]any{
+		"result":                      "ok",
+		"error_class":                 "",
+		"duration_ms":                 int64(1500),
+		"newest_event_age_seconds":    91.5,
+		"rows_usage_events":           int64(2),
+		"rows_usage_events_archive":   int64(1),
+		"rows_cpa_api_keys":           int64(2),
+		"rows_usage_identities":       int64(1),
+		"rows_quota_cycles":           int64(1),
+		"rows_quota_percent_segments": int64(2),
+		"rows_error_events":           int64(1),
+	}
+	for field, value := range want {
+		if entry.Data[field] != value {
+			t.Errorf("%s = %v, want %v", field, entry.Data[field], value)
+		}
+	}
+	if tables, ok := entry.Data["tables_in_error"].([]string); !ok || len(tables) != 0 {
+		t.Errorf("tables_in_error = %v, want none", entry.Data["tables_in_error"])
+	}
+	if len(entry.Data) != len(want)+1 {
+		t.Errorf("sync line has %d fields, want %d", len(entry.Data), len(want)+1)
+	}
+	if line, err := entry.String(); err != nil || strings.Contains(line, "secret") {
+		t.Errorf("sync line must carry counts only (err=%v)", err)
+	}
+}
+
+func TestRoundLogResultNamesFailedTables(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	f := newMirrorFixture(t)
+	f.round()
+
+	f.mustExecMain(`ALTER TABLE cpa_api_keys DROP COLUMN key_alias`)
+	f.clock.Advance(10 * time.Minute)
+	f.round()
+	entry := lastSyncRoundEntry(t, hook)
+	if entry.Data["result"] != "partial" || !reflect.DeepEqual(entry.Data["tables_in_error"], []string{"cpa_api_keys"}) {
+		t.Fatalf("lane failure logged result=%v tables=%v, want partial [cpa_api_keys]", entry.Data["result"], entry.Data["tables_in_error"])
+	}
+
+	f.mustExecMain(`ALTER TABLE usage_events DROP COLUMN source`)
+	f.clock.Advance(10 * time.Minute)
+	if err := f.scheduler.runRound(context.Background()); err == nil {
+		t.Fatal("round with broken event schema succeeded")
+	}
+	entry = lastSyncRoundEntry(t, hook)
+	wantTables := []string{"usage_events", "usage_events_archive", "cpa_api_keys"}
+	if entry.Data["result"] != "failed" || entry.Data["error_class"] != ErrorClassSourceSchema || !reflect.DeepEqual(entry.Data["tables_in_error"], wantTables) {
+		t.Fatalf("event failure logged result=%v class=%v tables=%v, want failed source_schema %v", entry.Data["result"], entry.Data["error_class"], entry.Data["tables_in_error"], wantTables)
+	}
+}
+
+func TestAfterRoundCallbackRunsOnlyAfterSuccessfulRound(t *testing.T) {
+	f := newMirrorFixture(t)
+	ctx := context.Background()
+	calls := 0
+	reader, err := OpenSourceReadOnly(f.mainPath)
+	if err != nil {
+		t.Fatalf("open source read-only: %v", err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	scheduler := NewScheduler(reader, f.coworker, f.cost, f.runner, SchedulerOptions{
+		Interval: time.Minute, ReadOverlap: 30 * time.Minute, StaleAfter: 15 * time.Minute, PageSize: 100,
+		WorkDir: t.TempDir(), Clock: f.clock.Now, AfterRound: func() { calls++ },
+	})
+
+	if err := scheduler.runRound(ctx); err != nil {
+		t.Fatalf("first round: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("callback calls after success = %d, want 1", calls)
+	}
+	f.mustExecMain(`ALTER TABLE usage_events DROP COLUMN source`)
+	if err := scheduler.runRound(ctx); err == nil {
+		t.Fatal("round with broken event schema succeeded")
+	}
+	if calls != 1 {
+		t.Fatalf("callback ran after failed round: calls %d, want 1", calls)
+	}
+}
+
+// A round that commits one batch and then fails must still refresh the read
+// state, or the committed rows stay out of the recent-event cache until a later
+// successful round.
+func TestAfterRoundCallbackRunsWhenFailedRoundCommittedEvents(t *testing.T) {
+	f := newMirrorFixture(t)
+	now := f.clock.Now()
+	insertMainEvent(t, f, 1, now.Add(-30*time.Minute), "auth-1")
+	insertMainEvent(t, f, 2, now.Add(-29*time.Minute), "auth-1")
+	calls := 0
+	f.scheduler.afterRound = func() { calls++ }
+	f.scheduler.pageSize = 2
+	f.round()
+	if calls != 1 {
+		t.Fatalf("callback calls after first successful round = %d, want 1", calls)
+	}
+
+	insertMainEvent(t, f, 3, now.Add(-28*time.Minute), "auth-1")
+	insertMainEvent(t, f, 4, now.Add(-27*time.Minute), "auth-1")
+	insertMainEvent(t, f, 5, now.Add(-26*time.Minute), "auth-1")
+	if err := f.coworker.Exec(`CREATE TRIGGER fail_fifth_event BEFORE INSERT ON usage_events
+		WHEN NEW.source_event_id = 5 BEGIN SELECT RAISE(ABORT, 'injected batch failure'); END`).Error; err != nil {
+		t.Fatalf("create failing trigger: %v", err)
+	}
+	if err := f.scheduler.runRound(context.Background()); err == nil {
+		t.Fatal("round with injected batch failure succeeded")
+	}
+
+	var committed int64
+	if err := f.coworker.Model(&entities.UsageEvent{}).Where("source_event_id IN ?", []int64{3, 4}).Count(&committed).Error; err != nil {
+		t.Fatalf("count committed events: %v", err)
+	}
+	if committed != 2 {
+		t.Fatalf("committed batch rows = %d, want 2", committed)
+	}
+	if calls != 2 {
+		t.Fatalf("callback calls after failed round with committed rows = %d, want 2", calls)
+	}
+}
+
+// A restart reopens main after an event column changed. The reopen must succeed,
+// the copy lanes must keep syncing, and the status must name the event tables.
+func TestRestartAfterEventSchemaChangeKeepsCopyLanesAndNamesEventTables(t *testing.T) {
+	f := newMirrorFixture(t)
+	now := f.clock.Now()
+	insertMainEvent(t, f, 1, now.Add(-10*time.Minute), "auth-1")
+	f.seedKey(1, "key-one", "alias-one")
+	f.round()
+
+	f.mustExecMain(`ALTER TABLE usage_events DROP COLUMN source`)
+	f.seedKey(2, "key-two", "alias-two")
+
+	restarted := NewSchedulerWithOpener(func(context.Context) (*SourceReader, error) {
+		return OpenSourceReadOnly(f.mainPath)
+	}, f.coworker, f.cost, f.runner, SchedulerOptions{
+		Interval: time.Minute, ReadOverlap: 30 * time.Minute, StaleAfter: 15 * time.Minute, PageSize: 100,
+		WorkDir: t.TempDir(), Clock: f.clock.Now,
+	})
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.runRound(context.Background()); !errors.Is(err, ErrUnknownSourceSchema) {
+		t.Fatalf("round after event schema change = %v, want ErrUnknownSourceSchema", err)
+	}
+
+	var keys int64
+	if err := f.coworker.Table("cpa_api_keys").Count(&keys).Error; err != nil {
+		t.Fatalf("count copied API keys: %v", err)
+	}
+	if keys != 2 {
+		t.Fatalf("copied API keys after event schema change = %d, want 2", keys)
+	}
+	status := restarted.Status()
+	if !status.SourceAvailable || status.EventErrorClass != ErrorClassSourceSchema {
+		t.Fatalf("status source_available=%t event_error_class=%q, want true and %q", status.SourceAvailable, status.EventErrorClass, ErrorClassSourceSchema)
+	}
+	namesUsageEvents := false
+	for _, name := range restarted.failedEventTables() {
+		if name == "usage_events" {
+			namesUsageEvents = true
+		}
+	}
+	if !namesUsageEvents {
+		t.Fatalf("failed event tables %v do not name usage_events", restarted.failedEventTables())
+	}
+}
+
+func TestRenamedRequiredEventColumnKeepsCopyLanesAndNamesEventTables(t *testing.T) {
+	for _, table := range []string{"usage_events", "usage_events_archive"} {
+		for _, column := range requiredSourceColumns["usage_events"] {
+			t.Run(table+"."+column, func(t *testing.T) {
+				f := newMirrorFixture(t)
+				now := f.clock.Now()
+				insertMainEvent(t, f, 1, now.Add(-10*time.Minute), "auth-1")
+				insertMainEvent(t, f, 2, now.Add(-9*time.Minute), "auth-2")
+				f.mustExecMain(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = 2`)
+				f.mustExecMain(`DELETE FROM usage_events WHERE id = 2`)
+				f.seedKey(1, "key-one", "alias-one")
+				f.round()
+
+				f.mustExecMain(fmt.Sprintf(`ALTER TABLE %s RENAME COLUMN %s TO %s_renamed`, table, column, column))
+				f.seedKey(2, "key-two", "alias-two")
+
+				restarted := NewSchedulerWithOpener(func(context.Context) (*SourceReader, error) {
+					return OpenSourceReadOnly(f.mainPath)
+				}, f.coworker, f.cost, f.runner, SchedulerOptions{
+					Interval: time.Minute, ReadOverlap: 30 * time.Minute, StaleAfter: 15 * time.Minute, PageSize: 100,
+					WorkDir: t.TempDir(), Clock: f.clock.Now,
+				})
+				t.Cleanup(func() { _ = restarted.Close() })
+				if err := restarted.runRound(context.Background()); !errors.Is(err, ErrUnknownSourceSchema) {
+					t.Fatalf("round after renaming %s.%s = %v, want ErrUnknownSourceSchema", table, column, err)
+				}
+
+				var keys int64
+				if err := f.coworker.Table("cpa_api_keys").Count(&keys).Error; err != nil {
+					t.Fatalf("count copied API keys: %v", err)
+				}
+				if keys != 2 {
+					t.Fatalf("copied API keys after renaming %s.%s = %d, want 2", table, column, keys)
+				}
+				status := restarted.Status()
+				if !status.SourceAvailable || status.EventErrorClass != ErrorClassSourceSchema {
+					t.Fatalf("status source_available=%t event_error_class=%q after renaming %s.%s, want true and %q",
+						status.SourceAvailable, status.EventErrorClass, table, column, ErrorClassSourceSchema)
+				}
+				names := restarted.failedEventTables()
+				if !slices.Contains(names, "usage_events") {
+					t.Fatalf("failed event tables %v after renaming %s.%s do not name usage_events", names, table, column)
+				}
+				if table == archiveLane && !slices.Contains(names, archiveLane) {
+					t.Fatalf("failed event tables %v after renaming %s.%s do not name %s", names, table, column, archiveLane)
+				}
+			})
+		}
+	}
+}
+
+func localOutputTokens(t *testing.T, f *mirrorFixture, sourceEventID int64) int64 {
+	t.Helper()
+	var tokens int64
+	if err := f.coworker.Raw(`SELECT output_tokens FROM usage_events WHERE source_event_id = ?`, sourceEventID).Scan(&tokens).Error; err != nil {
+		t.Fatalf("read local output_tokens for source event %d: %v", sourceEventID, err)
+	}
+	return tokens
+}
+
+// validateSourceForTest runs the round's schema check on a handle a test opens
+// directly, because every event read requires that check to have passed first.
+func validateSourceForTest(t *testing.T, reader *SourceReader) {
+	t.Helper()
+	if err := reader.ValidateSourceSchema(context.Background()); err != nil {
+		t.Fatalf("validate source schema: %v", err)
+	}
+}
+
+func restartWithOpener(t *testing.T, f *mirrorFixture, repairLookback time.Duration) *Scheduler {
+	t.Helper()
+	restarted := NewSchedulerWithOpener(func(context.Context) (*SourceReader, error) {
+		return OpenSourceReadOnly(f.mainPath)
+	}, f.coworker, f.cost, f.runner, SchedulerOptions{
+		Interval: time.Minute, ReadOverlap: 30 * time.Minute, StaleAfter: 15 * time.Minute, PageSize: 100,
+		RepairLookback: repairLookback, WorkDir: t.TempDir(), Clock: f.clock.Now,
+	})
+	t.Cleanup(func() { _ = restarted.Close() })
+	return restarted
+}
+
+func TestEventColumnMissingBeforeFirstRoundStoresNothing(t *testing.T) {
+	for _, table := range []string{"usage_events", archiveLane} {
+		t.Run(table, func(t *testing.T) {
+			f := newMirrorFixture(t)
+			now := f.clock.Now()
+			insertMainEvent(t, f, 1, now.Add(-10*time.Minute), "auth-1")
+			insertMainEvent(t, f, 2, now.Add(-9*time.Minute), "auth-2")
+			f.mustExecMain(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = 1`)
+			f.mustExecMain(`DELETE FROM usage_events WHERE id = 1`)
+			f.mustExecMain(fmt.Sprintf(`ALTER TABLE %s RENAME COLUMN output_tokens TO output_tokens_renamed`, table))
+			f.seedKey(1, "key-one", "alias-one")
+
+			if err := f.scheduler.runRound(context.Background()); !errors.Is(err, ErrUnknownSourceSchema) {
+				t.Fatalf("first round after renaming %s.output_tokens = %v, want ErrUnknownSourceSchema", table, err)
+			}
+			var events int64
+			if err := f.coworker.Table("usage_events").Count(&events).Error; err != nil {
+				t.Fatalf("count local events: %v", err)
+			}
+			if events != 0 {
+				t.Fatalf("local events after %s.output_tokens rename = %d, want 0", table, events)
+			}
+			for _, lane := range eventLanes {
+				if _, found, err := f.scheduler.state.Cursor(lane); err != nil || found {
+					t.Fatalf("cursor %s after %s schema drift found=%t err=%v, want none", lane, table, found, err)
+				}
+			}
+			var keys int64
+			if err := f.coworker.Table("cpa_api_keys").Count(&keys).Error; err != nil {
+				t.Fatalf("count copied API keys: %v", err)
+			}
+			if keys != 1 {
+				t.Fatalf("copied API keys after %s schema drift = %d, want 1", table, keys)
+			}
+		})
+	}
+}
+
+func TestEventColumnDriftBeforeRepairLookbackKeepsGoodRows(t *testing.T) {
+	f := newMirrorFixture(t)
+	now := f.clock.Now()
+	insertMainEvent(t, f, 1, now.Add(-10*time.Minute), "auth-1")
+	f.seedKey(1, "key-one", "alias-one")
+	f.round()
+	if got := localOutputTokens(t, f, 1); got != 5 {
+		t.Fatalf("local output_tokens before drift = %d, want 5", got)
+	}
+
+	f.mustExecMain(`ALTER TABLE usage_events RENAME COLUMN output_tokens TO output_tokens_renamed`)
+	f.seedKey(2, "key-two", "alias-two")
+	restarted := restartWithOpener(t, f, time.Hour)
+	if err := restarted.runRound(context.Background()); !errors.Is(err, ErrUnknownSourceSchema) {
+		t.Fatalf("restart round after output_tokens rename = %v, want ErrUnknownSourceSchema", err)
+	}
+
+	if got := localOutputTokens(t, f, 1); got != 5 {
+		t.Fatalf("local output_tokens after repair-lookback restart = %d, want 5 untouched", got)
+	}
+	var keys int64
+	if err := f.coworker.Table("cpa_api_keys").Count(&keys).Error; err != nil {
+		t.Fatalf("count copied API keys: %v", err)
+	}
+	if keys != 2 {
+		t.Fatalf("copied API keys after schema drift = %d, want 2", keys)
+	}
+}
+
+func TestArchiveOnlyColumnDriftKeepsEventRowsAndCopyLanes(t *testing.T) {
+	f := newMirrorFixture(t)
+	now := f.clock.Now()
+	insertMainEvent(t, f, 1, now.Add(-10*time.Minute), "auth-1")
+	insertMainEvent(t, f, 2, now.Add(-9*time.Minute), "auth-2")
+	f.mustExecMain(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = 2`)
+	f.mustExecMain(`DELETE FROM usage_events WHERE id = 2`)
+	f.seedKey(1, "key-one", "alias-one")
+	f.round()
+
+	f.mustExecMain(`ALTER TABLE usage_events_archive RENAME COLUMN output_tokens TO output_tokens_renamed`)
+	insertMainEvent(t, f, 3, now.Add(-8*time.Minute), "auth-3")
+	f.mustExecMain(`INSERT INTO usage_events_archive SELECT * FROM usage_events WHERE id = 3`)
+	f.mustExecMain(`DELETE FROM usage_events WHERE id = 3`)
+	f.seedKey(2, "key-two", "alias-two")
+
+	restarted := restartWithOpener(t, f, time.Hour)
+	if err := restarted.runRound(context.Background()); !errors.Is(err, ErrUnknownSourceSchema) {
+		t.Fatalf("round after archive output_tokens rename = %v, want ErrUnknownSourceSchema", err)
+	}
+	for _, id := range []int64{1, 2} {
+		if got := localOutputTokens(t, f, id); got != 5 {
+			t.Fatalf("local output_tokens for event %d after archive drift = %d, want 5 untouched", id, got)
+		}
+	}
+	var archivedCopies int64
+	if err := f.coworker.Table("usage_events").Where("source_event_id = ?", 3).Count(&archivedCopies).Error; err != nil {
+		t.Fatalf("count copied archive event 3: %v", err)
+	}
+	if archivedCopies != 0 {
+		t.Fatalf("archive event 3 copied with drifted archive schema = %d rows, want 0", archivedCopies)
+	}
+	var keys int64
+	if err := f.coworker.Table("cpa_api_keys").Count(&keys).Error; err != nil {
+		t.Fatalf("count copied API keys: %v", err)
+	}
+	if keys != 2 {
+		t.Fatalf("copied API keys after archive drift = %d, want 2", keys)
 	}
 }

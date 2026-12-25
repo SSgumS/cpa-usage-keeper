@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +207,44 @@ func extractFirstCursor(t *testing.T, value []byte) string {
 		t.Fatal(err)
 	}
 	return p.Cursor
+}
+
+func TestUsageSessionsAPIAnswersConflictingParents(t *testing.T) {
+	router, db, keyID := sessionAPISetup(t)
+	at, day := recentSessionTestDay()
+	rootA, rootB, child := "root-conflict-a", "root-conflict-b", "child-conflict"
+	event := func(session string, parent *string, when time.Time) entities.UsageEvent {
+		return entities.UsageEvent{APIGroupKey: "sk-private-session-caller", SessionID: session, ParentSessionID: parent, Timestamp: when, AuthType: "oauth", AuthIndex: "identity-1", Model: "gpt-5", TotalTokens: 10, CostUSD: new(0.1), CostAvailable: new(true)}
+	}
+	events := []entities.UsageEvent{
+		event(rootA, nil, at),
+		event(rootB, nil, at),
+		event(child, &rootA, at.Add(time.Minute)),
+		event(child, &rootB, at.Add(2*time.Minute)),
+	}
+	if err := db.Create(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	resp := serveAPIGet(router, fmt.Sprintf("/api/v1/usage/sessions?range=custom&unit=day&start=%s&end=%s&api_key_id=%s", day, day, keyID))
+	if resp.Code != 200 {
+		t.Fatalf("%d: %s", resp.Code, resp.Body.String())
+	}
+	var payload struct {
+		Sessions []struct {
+			Root  string `json:"root_session_id"`
+			Count int    `json:"total_count"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, s := range payload.Sessions {
+		counts[s.Root] = s.Count
+	}
+	if want := map[string]int{rootA: 3, rootB: 1}; !reflect.DeepEqual(counts, want) {
+		t.Fatalf("counts=%v want %v", counts, want)
+	}
 }
 
 func TestUsageSessionsAPIBoundariesAndErrors(t *testing.T) {

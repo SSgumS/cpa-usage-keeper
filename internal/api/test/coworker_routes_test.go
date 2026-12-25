@@ -19,6 +19,9 @@ import (
 	"cpa-usage-keeper/internal/auth"
 	"cpa-usage-keeper/internal/coworkersync"
 	"cpa-usage-keeper/internal/coworkerupstream"
+	"cpa-usage-keeper/internal/cpa"
+	"cpa-usage-keeper/internal/cpa/dto/models"
+	"cpa-usage-keeper/internal/cpa/dto/response"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/helper"
 	"cpa-usage-keeper/internal/pricing"
@@ -37,6 +40,41 @@ const (
 
 //go:linkname refreshCoworkerAccountsCache cpa-usage-keeper/internal/api.refreshConnectedAccountsOnce
 func refreshCoworkerAccountsCache(ctx context.Context, upstream *coworkerupstream.Client, cache unsafe.Pointer, pageSize, maxPages, maxAccounts int) error
+
+//go:linkname refreshCoworkerInventory cpa-usage-keeper/internal/api.refreshConnectedInventoryOnce
+func refreshCoworkerInventory(ctx context.Context, source keeperapi.ConnectedInventorySource, upstream *coworkerupstream.Client, cache unsafe.Pointer) error
+
+// coworkerTestCompatOwner is a configured OpenAI-compatible provider name. It is
+// an account or person label, so every coworker surface must hide it.
+const coworkerTestCompatOwner = "compat-owner-marker@example.test"
+
+// coworkerTestCatalog carries one built-in owner and one compatible-provider owner.
+func coworkerTestCatalog() []models.ModelInfo {
+	return []models.ModelInfo{
+		{ID: "claude-marker-model", OwnedBy: "anthropic"},
+		{ID: "compat-marker-model", OwnedBy: coworkerTestCompatOwner},
+	}
+}
+
+// coworkerInventoryStub returns CPA inventory whose names must never leave the
+// API boundary: an OAuth auth name and a compatible provider name. Its auth
+// indexes match two credit-manager account rows, so the join puts the rows on
+// the connected-accounts response and the names are exercised, not just stored.
+type coworkerInventoryStub struct{}
+
+func (coworkerInventoryStub) FetchConnectedInventory(context.Context) (cpa.ConnectedInventory, error) {
+	return cpa.ConnectedInventory{
+		Auths: []cpa.InventoryAuth{{
+			ID: "auth-inventory-id", AuthIndex: "secret-index-1", Name: "inventory-auth-marker@example.test",
+			Provider: "codex", Status: "active",
+		}},
+		ProviderGroups: []cpa.InventoryProviderGroup{{
+			Type: "openai-compatibility", Name: coworkerTestCompatOwner, AuthIndex: "idx-inventory-compat",
+			Keys: []cpa.InventoryProviderKey{{AuthIndex: "secret-index-2"}},
+		}},
+		FetchedAt: time.Now(),
+	}, nil
+}
 
 // coworkerUpstreamStub implements the credit-manager probe, full lookup, and
 // auth-quotas endpoints with configurable failure modes; identifying values
@@ -116,6 +154,29 @@ func (s *coworkerUpstreamStub) server(t *testing.T) *httptest.Server {
 			s.mu.Unlock()
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(body))
+		case strings.HasSuffix(r.URL.Path, "/credit-manager/pricing/effective"):
+			if bearer != coworkerTestAdminKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid admin key"}`))
+				return
+			}
+			var request struct {
+				Items []coworkerupstream.EffectivePair `json:"items"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			items := make([]map[string]any, 0, len(request.Items))
+			for _, pair := range request.Items {
+				items = append(items, map[string]any{
+					"provider": pair.Provider, "model": pair.Model, "status": "priced", "allowed": true,
+					"rule_id": "rule-test", "price": map[string]int64{
+						"input": 1, "output": 2, "reasoning": 0, "cached": 0, "cache_read": 0, "cache_creation": 0,
+					},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"revision": "sha256:rev-test", "items": items})
 		case strings.HasSuffix(r.URL.Path, "/credit-manager/auth-quotas"):
 			if bearer != coworkerTestAdminKey {
 				w.WriteHeader(http.StatusUnauthorized)
@@ -202,17 +263,22 @@ func newCoworkerHarness(t *testing.T, stub *coworkerUpstreamStub, staleAfter tim
 		t.Fatalf("migrate coworker db: %v", err)
 	}
 	server := stub.server(t)
-	client := coworkerupstream.NewClient(server.URL, coworkerTestAdminKey, 5*time.Second, false)
+	client := coworkerupstream.NewClient(server.URL, coworkerTestAdminKey, 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
 	config := keeperapi.AuthConfig{Enabled: true, LoginPassword: coworkerTestPassword, SessionTTL: time.Hour}
 	handler := keeperapi.NewAuthHandler(config, auth.NewSessionManager(time.Hour))
 	providers := &keeperapi.CoworkerProviders{
+		Pseudonyms:         testCoworkerPseudonyms(),
 		DB:                 db,
 		SyncState:          coworkersync.NewSyncStateStore(db),
 		SyncStaleAfter:     staleAfter,
 		Upstream:           client,
 		RevalidateInterval: time.Minute,
 	}
-	router := keeperapi.NewRouter(nil, nil, service.NewUsageService(db, pricing.NewCatalog(pricing.EmptySnapshot())), nil, config, handler, "", keeperapi.OptionalProviders{Coworker: providers, CPAAPIKeys: service.NewCPAAPIKeyService(db)})
+	router := keeperapi.NewRouter(nil, nil, service.NewUsageService(db, pricing.NewCatalog(pricing.EmptySnapshot())), nil, config, handler, "", keeperapi.OptionalProviders{
+		Coworker:   providers,
+		CPAAPIKeys: service.NewCPAAPIKeyService(db),
+		Models:     &availableModelsStub{result: &response.ModelsResult{Payload: models.ModelsResponse{Object: "list", Data: coworkerTestCatalog()}}},
+	})
 	return &coworkerHarness{router: router, providers: providers, client: client, db: db, stub: stub}
 }
 
@@ -324,6 +390,11 @@ func decodeBody(t *testing.T, response *httptest.ResponseRecorder) map[string]an
 	return decoded
 }
 
+func (h *coworkerHarness) refreshInventory(t *testing.T) error {
+	t.Helper()
+	return refreshCoworkerInventory(context.Background(), coworkerInventoryStub{}, h.client, unsafe.Pointer(h.providers.AccountsCache))
+}
+
 func (h *coworkerHarness) refreshAccounts(t *testing.T) error {
 	t.Helper()
 	if h.providers.AccountsCache == nil {
@@ -353,7 +424,8 @@ func TestCoworkerConnectedAccountsPseudonymizedAllowlisted(t *testing.T) {
 	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
 	response := coworkerGet(t, h.router, "/api/v1/coworker/connected-accounts", cookie)
 	body := response.Body.String()
-	if !strings.Contains(body, `"pseudonym":"acct-`) {
+	// Rows with an auth index share the owner-scoped Source label used by the event and session panels.
+	if !strings.Contains(body, `"pseudonym":"Source `) {
 		t.Fatalf("accounts response misses pseudonyms: %s", body)
 	}
 	for _, forbidden := range []string{"secret-auth-id", "secret-index", "@example.com", "auth_id", "auth_index"} {
@@ -418,7 +490,7 @@ func TestCoworkerFilterTamperingStaysScoped(t *testing.T) {
 func TestCoworkerAuthQuotasPaginationCaps(t *testing.T) {
 	stub := newCoworkerUpstreamStub()
 	server := stub.server(t)
-	client := coworkerupstream.NewClient(server.URL, coworkerTestAdminKey, 5*time.Second, false)
+	client := coworkerupstream.NewClient(server.URL, coworkerTestAdminKey, 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
 
 	// total=2001 且 page_size=24 时共 84 页；前 83 页贡献 1992 条，第 84 页
 	// 最多再取 8 条就到 2000 上限，结果必须显式标记 incomplete。
@@ -443,7 +515,7 @@ func TestCoworkerAuthQuotasPaginationCaps(t *testing.T) {
 	// 完整小结果不标记 incomplete，也不触发任何上限。
 	small := newCoworkerUpstreamStub()
 	smallServer := small.server(t)
-	smallClient := coworkerupstream.NewClient(smallServer.URL, coworkerTestAdminKey, 5*time.Second, false)
+	smallClient := coworkerupstream.NewClient(smallServer.URL, coworkerTestAdminKey, 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
 	small.setAccounts(10, http.StatusOK, false)
 	complete, err := smallClient.FetchAuthQuotas(context.Background(), 24, 84, 2000)
 	if err != nil {
@@ -657,4 +729,13 @@ func TestStatusExposesCoworkerInstallFlag(t *testing.T) {
 	if !strings.Contains(response.Body.String(), `"coworker_install":true`) {
 		t.Fatalf("status must expose coworker_install=true, body=%s", response.Body.String())
 	}
+}
+
+// testCoworkerPseudonyms keys every coworker label in API tests; the secret is fixed so assertions are repeatable.
+func testCoworkerPseudonyms() *coworkerupstream.Pseudonymizer {
+	pseudonyms, err := coworkerupstream.NewPseudonymizer([]byte(strings.Repeat("p", 32)))
+	if err != nil {
+		panic(err)
+	}
+	return pseudonyms
 }

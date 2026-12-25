@@ -45,7 +45,7 @@ export function useModelCatalogData({ enabled = true, onAuthRequired, transport 
         const result = await fetchAvailableModels(controller.signal)
         if (controller.signal.aborted) return
         setModels(normalizeCatalog(result.data))
-        setPrices(null)
+        setPrices(result.prices ? buildModelPriceCatalog(result.prices) : null)
       }
       loadedRef.current = true
       setLoaded(true)

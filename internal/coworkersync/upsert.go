@@ -2,8 +2,11 @@ package coworkersync
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/repository"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -96,10 +99,27 @@ func mapSourceEvent(sourceTable string, source SourceEvent) entities.UsageEvent 
 // post-commit notification. It returns the mapped entities with insertion-time
 // pricing applied and auto-increment ids populated by the database, so the
 // post-commit notification can watermark rollups by real row id.
+//
+// An event has one row across usage_events and the local archive. This is the only writer of copied
+// events, so the lookup here keeps an archived event from being inserted and counted a second time.
+// A new event starts in usage_events also when main has archived it, because aggregation reads only
+// that table.
 func UpsertEventsTx(tx *gorm.DB, cost CostCalculator, sourceTable string, batch []SourceEvent) ([]entities.UsageEvent, error) {
+	archived, err := locateArchivedEvents(tx, sourceTable, batch)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]entities.UsageEvent, 0, len(batch))
 	for _, source := range batch {
 		event := mapSourceEvent(sourceTable, source)
+		if localID, found := archived[source.ID]; found {
+			event.ID = localID
+			if err := updateArchivedEvent(tx, event); err != nil {
+				return nil, err
+			}
+			out = append(out, event)
+			continue
+		}
 		costMicro, status, revision := cost.CostForEvent(&event)
 		// final/provisional carry an exact amount with cost_available=true so
 		// generic rollups include it; pending/unknown carry no micro amount and
@@ -134,4 +154,36 @@ func UpsertEventsTx(tx *gorm.DB, cost CostCalculator, sourceTable string, batch 
 		out = append(out, event)
 	}
 	return out, nil
+}
+
+// locateArchivedEvents maps main's ids to local ids for the batch's events that the local archive
+// keeps. Events that main shows as current again go back to usage_events first and are not returned.
+func locateArchivedEvents(tx *gorm.DB, sourceTable string, batch []SourceEvent) (map[int64]int64, error) {
+	sourceIDs := make([]int64, 0, len(batch))
+	for _, source := range batch {
+		sourceIDs = append(sourceIDs, source.ID)
+	}
+	archived, err := repository.LoadCoworkerArchivedEventIDs(tx, sourceIDs)
+	if err != nil {
+		return nil, err
+	}
+	if sourceTable != hotSourceTable || len(archived) == 0 {
+		return archived, nil
+	}
+	return nil, repository.RestoreCoworkerArchivedEvents(tx, slices.Collect(maps.Values(archived)))
+}
+
+// updateArchivedEvent writes main's current values into an archived row. The insertion-time cost
+// columns are not among them.
+func updateArchivedEvent(tx *gorm.DB, event entities.UsageEvent) error {
+	if event.Generate == nil {
+		// An insert would get the column default; an update has to name it.
+		generate := true
+		event.Generate = &generate
+	}
+	if err := tx.Table(archiveSourceTable).Where("id = ?", event.ID).
+		Select(sourceMutableColumns).UpdateColumns(&event).Error; err != nil {
+		return fmt.Errorf("update archived event source_event_id=%d: %w", *event.SourceEventID, err)
+	}
+	return nil
 }

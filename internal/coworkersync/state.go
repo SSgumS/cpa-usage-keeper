@@ -79,6 +79,86 @@ func (s *SyncStateStore) Freshness(staleAfter time.Duration, now time.Time) ([]F
 	return out, nil
 }
 
+// Table states reported in TableFreshness.State.
+const (
+	TableStatePending = "pending"
+	TableStateFresh   = "fresh"
+	TableStateStale   = "stale"
+	TableStateFailed  = "failed"
+)
+
+// TableFreshness is one copied table in the admin view.
+type TableFreshness struct {
+	Name          string     `json:"name"`
+	LastSuccessAt *time.Time `json:"last_success_at"`
+	State         string     `json:"state"`
+	ErrorClass    string     `json:"error_class"`
+}
+
+// AdminFreshness lists every copied table for administrators. EventsSynced is
+// false until an event table has been copied once.
+type AdminFreshness struct {
+	Tables       []TableFreshness
+	Stale        bool
+	EventsSynced bool
+}
+
+// AdminFreshness joins the stored success times with the scheduler's in-memory
+// results, so times survive a restart. eventErrorClass applies to both event
+// tables: they are copied in one pass that stops at the first error.
+func (s *SyncStateStore) AdminFreshness(staleAfter time.Duration, now, startedAt time.Time, eventErrorClass string, lanes []LaneStatus) (AdminFreshness, error) {
+	if s == nil || s.db == nil {
+		return AdminFreshness{}, errors.New("sync state store is not configured")
+	}
+	var rows []CoworkerSyncState
+	if err := s.db.Find(&rows).Error; err != nil {
+		return AdminFreshness{}, fmt.Errorf("load admin sync freshness: %w", err)
+	}
+	stored := make(map[string]*time.Time, len(rows))
+	for _, row := range rows {
+		stored[row.SourceTable] = row.LastSuccessAt
+	}
+
+	tables := []TableFreshness{{Name: "usage_events", ErrorClass: eventErrorClass}}
+	// Main may have no archive table; its row exists only after a copy.
+	if _, copied := stored["usage_events_archive"]; copied {
+		tables = append(tables, TableFreshness{Name: "usage_events_archive", ErrorClass: eventErrorClass})
+	}
+	errorClasses := make(map[string]string, len(lanes))
+	for _, lane := range lanes {
+		errorClasses[lane.Name] = lane.ErrorClass
+	}
+	for _, name := range mirrorLaneNames {
+		tables = append(tables, TableFreshness{Name: name, ErrorClass: errorClasses[name]})
+	}
+
+	out := AdminFreshness{Tables: tables}
+	waitedTooLong := !startedAt.IsZero() && now.Sub(startedAt) > staleAfter
+	for i := range out.Tables {
+		table := &out.Tables[i]
+		table.LastSuccessAt = stored[table.Name]
+		stale := waitedTooLong
+		if table.LastSuccessAt != nil {
+			stale = now.Sub(*table.LastSuccessAt) > staleAfter
+		}
+		switch {
+		case table.ErrorClass != "":
+			table.State = TableStateFailed
+		case table.LastSuccessAt == nil:
+			table.State = TableStatePending
+		case stale:
+			table.State = TableStateStale
+		default:
+			table.State = TableStateFresh
+		}
+		out.Stale = out.Stale || stale
+	}
+	for _, name := range []string{"usage_events", "usage_events_archive"} {
+		out.EventsSynced = out.EventsSynced || stored[name] != nil
+	}
+	return out, nil
+}
+
 // NeedsReconcile reports whether the stored adapter version differs from the
 // running build; startup reconcile of affected tables must complete before
 // incremental synchronization resumes.
@@ -107,4 +187,30 @@ func (s *SyncStateStore) MarkReconciled(table string, lastProcessedID int64, now
 		Columns:   []clause.Column{{Name: "source_table"}},
 		UpdateAll: true,
 	}).Create(&row).Error
+}
+
+// advanceLaneCursorTx stores progress inside a multi-page pass without a success
+// stamp. The admin status reads last_success_at from this row, so only the final
+// page of a pass may call markLaneSyncedTx.
+func advanceLaneCursorTx(tx *gorm.DB, lane string, cursor int64, now time.Time) error {
+	return tx.Exec(`INSERT INTO coworker_sync_state (source_table, last_processed_id, last_success_at, adapter_version, repair_until_id, updated_at)
+		VALUES (?, ?, NULL, ?, 0, ?)
+		ON CONFLICT(source_table) DO UPDATE SET
+			last_processed_id = excluded.last_processed_id,
+			updated_at = excluded.updated_at`,
+		lane, cursor, AdapterVersion, now).Error
+}
+
+// markLaneSyncedTx records one successful pass of a mirror lane. The cursor is
+// replaced rather than maxed: the error events lane restarts from zero after
+// main is reset.
+func markLaneSyncedTx(tx *gorm.DB, lane string, cursor int64, now time.Time) error {
+	return tx.Exec(`INSERT INTO coworker_sync_state (source_table, last_processed_id, last_success_at, adapter_version, repair_until_id, updated_at)
+		VALUES (?, ?, ?, ?, 0, ?)
+		ON CONFLICT(source_table) DO UPDATE SET
+			last_processed_id = excluded.last_processed_id,
+			last_success_at = excluded.last_success_at,
+			adapter_version = excluded.adapter_version,
+			updated_at = excluded.updated_at`,
+		lane, cursor, now, AdapterVersion, now).Error
 }

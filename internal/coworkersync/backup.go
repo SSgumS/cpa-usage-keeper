@@ -79,6 +79,9 @@ func NewBackupSnapshot(ctx context.Context, reader *SourceReader, workDir string
 	if reader == nil || reader.db == nil {
 		return nil, fmt.Errorf("source reader is not configured")
 	}
+	if err := reader.requireEventSchema(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(workDir) == "" {
 		return nil, fmt.Errorf("%w: WORK_DIR is required for private staging", ErrStaging)
 	}
@@ -162,13 +165,15 @@ func (s *BackupSnapshot) OpenStagedCopy() (*SourceReader, error) {
 	if s == nil || s.Path == "" {
 		return nil, fmt.Errorf("backup snapshot is not staged")
 	}
-	// The copy is our own staging artifact, so schema validation is not
-	// repeated here; ValidateSourceSchema already gated the live source.
 	dsn := fmt.Sprintf("file:%s?mode=ro", s.Path)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open staged backup copy: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	return &SourceReader{db: db, path: s.Path}, nil
+	// NewBackupSnapshot copies only from a reader that passed ValidateSourceSchema,
+	// so the staged copy inherits that validation instead of repeating it.
+	staged := &SourceReader{db: db, path: s.Path}
+	staged.eventSchemaValidated.Store(true)
+	return staged, nil
 }
