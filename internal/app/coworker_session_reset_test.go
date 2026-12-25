@@ -18,6 +18,12 @@ func TestRevokeCoworkerAPIKeyViewerSessionsKeepsAdminSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql database: %v", err)
+	}
+	// Windows cannot remove the temporary directory while the file is open.
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	store := auth.NewGormSessionStore(db)
 	sessions := auth.NewPersistentSessionManager(time.Hour, store)
 	viewerToken, _, err := sessions.CreateAPIKeyViewer(42)
