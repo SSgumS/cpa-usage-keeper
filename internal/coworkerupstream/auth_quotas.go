@@ -35,6 +35,10 @@ type ConnectedQuotaWindow struct {
 	UsedRatio *float64   `json:"used_ratio,omitempty"`
 	ResetsAt  *time.Time `json:"resets_at,omitempty"`
 	Partial   bool       `json:"partial,omitempty"`
+	// DurationSeconds and Scope let the browser label a window without showing
+	// its raw id.
+	DurationSeconds *int64 `json:"duration_seconds,omitempty"`
+	Scope           string `json:"scope,omitempty"`
 }
 
 // ConnectedAccountsPage is one allowlisted page plus completeness metadata;
@@ -245,7 +249,19 @@ func pseudonymize(item authQuotasItem, pseudonyms *Pseudonymizer) ConnectedAccou
 			ID: window.ID, Label: window.Label, Unit: window.Unit,
 			Used: window.Used, Remaining: window.Remaining, Limit: window.Limit,
 			UsedRatio: window.UsedRatio, ResetsAt: window.ResetsAt, Partial: window.Partial,
+			DurationSeconds: window.DurationSeconds, Scope: safeWindowScope(window.Scope),
 		})
 	}
 	return out
+}
+
+// safeWindowScope passes only the scopes credit-manager defines, so upstream free
+// text cannot cross the boundary through this field.
+func safeWindowScope(scope string) string {
+	switch scope {
+	case "account", "model", "model_pool", "product":
+		return scope
+	default:
+		return ""
+	}
 }

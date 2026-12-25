@@ -39,17 +39,38 @@ and a server-owned session scope, not an Admin key or browser-selected key.
   provider accounts; Credit Manager quotas are joined separately by auth index.
   Identity names and credentials are not exposed. Incomplete and stale views
   remain visible (ref: DL-007).
-- The configured backend mix shows primary weighted shares for low, med, high,
-  and xhigh regardless of actual routing strategies. These are not traffic
-  predictions: strategy differences, session affinity, and failover can route
-  elsewhere. OAuth auth eligibility requires the tier alias to be registered;
-  unsupported targets are unresolved. Lower priorities are standby and weight
-  zero is excluded. Missing tiers render no data, never invented shares.
-  Invalid shares are counted and skipped. Doughnut slices are SVG, not canvas,
-  with text labels and percentages; above seven backends, the tail folds into
-  one "Other" slice.
+- The backend mix has two views. **Theory** lists every backend configured for
+  low, med, high and xhigh. Active shares are weight fractions among the highest
+  priority that can serve. Lower priorities are standby. A backend that cannot
+  serve stays listed without a share and with a reason: no login, login or group
+  disabled, model not offered by the login, weight 0, or overridden by an earlier
+  entry for the same alias and provider (CPA uses only the first). Hiding such
+  backends made a tier look complete when it was not.
+- Theory shares are not traffic predictions: strategy differences, session
+  affinity and failover can route elsewhere. Weight 0 counts as unavailable under
+  every strategy because shares are defined by weights; the page warns when a
+  strategy is not weighted.
+- **Real** counts only the session owner's successful requests of the last 7
+  days. Pool-wide usage must not reach coworkers, so there is no pool view.
+  Suffixed aliases such as `high(8192)` count under their tier. A login missing
+  from the inventory shows as an unknown backend.
+- Model names are part of the privacy boundary: known login, account and
+  provider-group names are removed, and a slash-qualified name is sent only when
+  the inventory lists it. A CPA login `prefix` stays visible because clients must
+  type it, so it must not hold a private name.
+- Colors follow the backend across tiers and views where possible, but seven
+  slots exist. Uniqueness inside one doughnut wins over a stable color. The
+  legend always lists every backend, even when small slices fold into "Other".
+- Account cards import the admin credential card parts
+  (`components/usage/credentials`, `SubscriptionBadge`, `ProviderBrandIcon`), so
+  a prop change there affects this page. Percentages mean remaining quota.
+- Credit Manager sends raw window ids or Chinese text as labels. Labels are
+  derived from the window id and duration, and unknown ids are humanized; the
+  upstream label is not rendered. Windows without a computable percentage stay
+  visible with a reason.
+- API-provider cards list the models of the whole group. Only the tier view
+  follows overrides set on a single key.
+- Older servers send no `state` or `reason`; the `standby` flag is the fallback.
 - Routing warnings name a non-`cpa-native` Credit Manager strategy, a CPA
-  strategy other than `weighted-round-robin`, and unknown strategies. Accounts
-  are grouped by kind (OAuth/auth, AI provider credential, unclassified). Models
-  collapse after four entries. Raw upstream messages and unknown fields are
-  never rendered.
+  strategy other than `weighted-round-robin`, and unknown strategies. Raw
+  upstream messages and unknown fields are never rendered.

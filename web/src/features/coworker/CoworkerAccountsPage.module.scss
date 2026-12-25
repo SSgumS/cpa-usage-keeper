@@ -3,11 +3,21 @@
 
 // Categorical slots are the validated dataviz palette (light surface #f0eee8,
 // white #ffffff, dark surface #1d1b18). Slots are assigned by backend identity and
-// never cycled; the neutral "Other" slice is not a categorical slot.
+// repeat only after all seven are used; the neutral "Other" slice is not a categorical slot.
 .routingSection {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+}
+
+.routingToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-width: 0;
 }
 
 .routingHint {
@@ -17,14 +27,16 @@
   color: var(--text-secondary);
 }
 
+// Strategy warnings stay quiet: small secondary text, not an alert.
 .flagList {
   margin: 0;
-  padding-left: 18px;
+  padding: 0;
+  list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   font-size: 12px;
-  color: var(--warning-color, $warning-color);
+  color: var(--text-tertiary);
 }
 
 .routingGrid {
@@ -78,6 +90,13 @@
   min-width: 0;
 }
 
+.routingLegendColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
 .routingChart {
   align-self: center;
   flex: 0 0 auto;
@@ -86,12 +105,6 @@
   overflow: visible;
 }
 
-@media (max-width: 560px) {
-  .routingBody { flex-direction: row; align-items: center; }
-  .routingChart { width: 88px; height: 88px; }
-  .chartCaption { display: none; }
-  .routingChart .chartValue { font-size: 20px; }
-}
 
 .ringTrack {
   stroke: var(--border-color);
@@ -111,7 +124,6 @@
 
 .routingEmptyText {
   margin: 0;
-  text-align: center;
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -148,6 +160,10 @@
     box-shadow: inset 2px 0 0 currentColor;
   }
 
+  &[data-muted='true'] {
+    color: var(--text-secondary);
+  }
+
   &:focus-visible {
     outline: 2px solid currentColor;
     outline-offset: 2px;
@@ -158,15 +174,35 @@
   flex: 0 0 auto;
   width: 10px;
   height: 10px;
+  margin-top: 3px;
   border-radius: 2px;
   background: var(--routing-other);
 }
 
-.legendName {
+// Rows without a charted share: an outline instead of a fill.
+.swatchDashed {
+  composes: swatch;
+  background: transparent;
+  border: 1px dashed var(--text-tertiary);
+}
+
+.legendText {
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
   min-width: 0;
+}
+
+.legendName {
   overflow-wrap: anywhere;
   color: var(--text-primary);
+}
+
+.legendDetail {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .legendPercent {
@@ -179,72 +215,63 @@
   color: var(--text-primary);
 }
 
-.otherGroup {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.otherSummary {
-  display: flex;
+.legendIcon {
+  display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  min-width: 0;
-
-  &:focus-visible {
-    outline: 2px solid currentColor;
-    outline-offset: 2px;
-  }
+  height: 16px;
+  margin-top: 1px;
 }
 
-.otherList {
-  margin: 4px 0 0 18px;
-  padding: 0;
-  list-style: none;
+.noWrap {
+  white-space: nowrap;
+}
+
+.legendGroup {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-}
-
-.otherItem {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 12px;
-}
-
-.standby {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   padding-top: 8px;
   border-top: 1px dashed var(--border-color);
 }
 
-.standbyTitle {
+.legendGroupTitle {
   margin: 0;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
 }
 
-.routingSection,
-.accountGroup {
+.contentStack {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
   min-width: 0;
 }
 
-.accountCard {
+.accountGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-width: 0;
-  overflow-wrap: anywhere;
 
-  :global(.card-header),
-  :global(.keeper-card-heading),
-  :global(.keeper-card-title-track),
-  :global(.keeper-card-title) {
-    min-width: 0;
-    max-width: 100%;
-    overflow-wrap: anywhere;
+  // Card grids start right under the group heading; the shared padding above them is dropped.
+  > .accountCards {
+    padding-top: 0;
+  }
+
+  // Cards in one row share a height, so their footers line up.
+  .accountGrid {
+    align-items: stretch;
+  }
+
+  // Cards without quota or metrics keep no gap for the empty metrics slot.
+  [data-credential-card] > [role='group']:empty {
+    display: none;
+  }
+
+  [data-credential-card-footer] {
+    margin-top: auto;
   }
 }
 
@@ -254,79 +281,4 @@
   font-weight: 600;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.badgeRow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.badge {
-  padding: 2px 8px;
-  border: 1px solid var(--border-color);
-  border-radius: $radius-full;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-
-  &[data-status='stale'],
-  &[data-status='unavailable'] {
-    color: var(--warning-color, $warning-color);
-    border-color: var(--warning-color, $warning-color);
-  }
-
-  &[data-status='error'] {
-    color: var(--error-color);
-    border-color: var(--error-color);
-  }
-}
-
-.badgeDisabled {
-  color: var(--error-color);
-  border-color: var(--error-color);
-}
-
-.modelBlock {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-  min-width: 0;
-}
-
-.modelList {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.modelChip {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  padding: 2px 8px;
-  border: 1px solid var(--border-color);
-  border-radius: $radius-sm;
-  background: var(--bg-secondary);
-  font-size: 12px;
-  color: var(--text-primary);
-}
-
-.modelToggle {
-  @include button-reset;
-  align-self: flex-start;
-  padding: 2px 4px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  text-decoration: underline;
-  cursor: pointer;
-
-  &:focus-visible {
-    outline: 2px solid currentColor;
-    outline-offset: 2px;
-  }
 }

@@ -271,6 +271,7 @@ func NewRouter(
 		coworkerProtected.Use(coworkerOwnerContextMiddleware())
 		registerCoworkerQuotaRoutes(coworkerProtected, coworkerProviders)
 
+		coworkerProtected.GET("/routing-distribution", coworkerRoutingDistribution(coworkerProviders.DB, coworkerProviders.AccountsCache))
 		registerCoworkerScopedUsageRoutes(coworkerProtected, coworkerUsageDeps{
 			db:         coworkerProviders.DB,
 			usage:      usageProvider,

@@ -71,11 +71,43 @@ export type RoutingAlias = 'low' | 'med' | 'high' | 'xhigh';
 
 // share is the configured primary weight (0..1), not observed traffic.
 // An empty model string means the real backend model is unresolved.
+// state is authoritative when present; older servers send only the standby flag.
+// reason is set only for unavailable rows. accounts counts the usable logins
+// for active and standby rows, and every login or key behind an unavailable row.
 export interface RoutingBackend {
   provider: string;
   model: string;
   share: number;
   standby?: boolean;
+  state?: RoutingBackendState;
+  reason?: string;
+  priority?: number;
+  accounts?: number;
+}
+
+export type RoutingBackendState = 'active' | 'standby' | 'unavailable';
+
+export type RoutingUnavailableReason = 'no_login' | 'disabled' | 'not_registered' | 'zero_weight' | 'shadowed';
+
+export interface RoutingDistributionBackend {
+  provider: string;
+  model: string;
+  requests: number;
+  share: number;
+}
+
+export interface RoutingDistributionTier {
+  alias: RoutingAlias;
+  requests: number;
+  backends: RoutingDistributionBackend[];
+}
+
+// The session owner's own successful requests over the last 7 days.
+export interface RoutingDistributionResponse {
+  window_days?: number;
+  from?: string;
+  to?: string;
+  tiers: RoutingDistributionTier[];
 }
 
 export interface RoutingTier {
@@ -102,8 +134,12 @@ export interface ConnectedAccount {
     used_ratio?: number;
     resets_at?: string;
     partial?: boolean;
+    duration_seconds?: number;
+    scope?: 'account' | 'model' | 'model_pool' | 'product';
   }[];
 }
+
+export type ConnectedAccountWindow = ConnectedAccount['windows'][number];
 
 export interface ConnectedAccountsResponse {
   items: ConnectedAccount[];
@@ -144,4 +180,5 @@ async function coworkerFetch<T>(path: string, signal?: AbortSignal): Promise<T> 
 export const coworkerApi = {
   quota: (signal?: AbortSignal) => coworkerFetch<PersonalQuota>('/quota', signal),
   connectedAccounts: (signal?: AbortSignal) => coworkerFetch<ConnectedAccountsResponse>('/connected-accounts', signal),
+  routingDistribution: (signal?: AbortSignal) => coworkerFetch<RoutingDistributionResponse>('/routing-distribution', signal),
 };

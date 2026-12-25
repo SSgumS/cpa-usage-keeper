@@ -1,26 +1,47 @@
-import type { ConnectedAccount, ConnectedAccountKind, ConnectedAccountsResponse, RoutingAlias, RoutingTier } from './coworkerApi';
+import type {
+  ConnectedAccount,
+  ConnectedAccountKind,
+  ConnectedAccountsResponse,
+  RoutingAlias,
+  RoutingBackend,
+  RoutingBackendState,
+  RoutingTier,
+} from './coworkerApi';
 
 // Pure helpers for the connected-accounts page. They never invent values:
 // invalid shares are counted and skipped, missing strategies are unknown,
-// and unresolved models stay empty.
+// unresolved models stay empty, and rows without a share are never charted.
 
 export const ROUTING_ALIASES: readonly RoutingAlias[] = ['low', 'med', 'high', 'xhigh'];
 
 // Seven categorical slots are the validated palette ceiling for a doughnut.
 export const MAX_CHART_SLICES = 7;
 
+// Markers are decorative; the tier name carries the meaning for assistive tech.
+export const TIER_MARKERS: Record<RoutingAlias, string> = { low: '⬜', med: '🟦', high: '🟧', xhigh: '🟥' };
+
 // Strategy names that keep configured primary shares meaningful.
 export const CM_NATIVE_STRATEGY = 'cpa-native';
 export const CPA_WEIGHTED_STRATEGY = 'weighted-round-robin';
 
+const BACKEND_STATES: readonly RoutingBackendState[] = ['active', 'standby', 'unavailable'];
+
 export interface RoutingBackendView {
   key: string;
-  // Stable identity across tiers; the same provider and model share a color.
+  // Stable identity across tiers and views; the same provider and model share a color.
   identity: string;
   provider: string;
   // Empty string means the real model is unresolved.
   model: string;
+  // Configured share of an active, charted row. Standby, unavailable and covered
+  // rows carry 0 and never display it.
   share: number;
+  state: RoutingBackendState;
+  // Set for unavailable rows only; the raw server value, mapped by the view.
+  reason?: string;
+  priority?: number;
+  // Usable logins for active and standby rows; every login behind an unavailable row.
+  accounts?: number;
 }
 
 // Slot numbers are 1-based categorical slots; null means no categorical slot.
@@ -28,8 +49,14 @@ export type BackendColorSlots = ReadonlyMap<string, number>;
 
 export interface RoutingTierView {
   alias: RoutingAlias;
+  // False when the response has no entry for this tier at all (older servers).
+  reported: boolean;
+  // Active rows that carry a configured share; these make up the doughnut.
   primary: RoutingBackendView[];
+  // Active rows whose share is covered by another row (share 0): listed, not charted.
+  covered: RoutingBackendView[];
   standby: RoutingBackendView[];
+  unavailable: RoutingBackendView[];
   invalidCount: number;
 }
 
@@ -89,74 +116,119 @@ const isValidShare = (share: unknown): share is number => (
 
 const trimmedString = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 
-const compareKeys = (left: RoutingBackendView, right: RoutingBackendView) => (
+const compareShares = (left: RoutingBackendView, right: RoutingBackendView) => (
   right.share - left.share || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
 );
+
+const comparePriorities = (left: RoutingBackendView, right: RoutingBackendView) => (
+  (right.priority ?? -Infinity) - (left.priority ?? -Infinity) || (left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
+);
+
+// state is authoritative when the server sends it; older servers send only the standby flag.
+function backendState(backend: RoutingBackend): RoutingBackendState {
+  if (typeof backend.state === 'string' && BACKEND_STATES.includes(backend.state)) return backend.state;
+  return backend.standby === true ? 'standby' : 'active';
+}
 
 export function buildRoutingTiers(tiers: RoutingTier[] | null | undefined): RoutingTierView[] {
   const list = Array.isArray(tiers) ? tiers : [];
   return ROUTING_ALIASES.map((alias) => {
     const primary: RoutingBackendView[] = [];
+    const covered: RoutingBackendView[] = [];
     const standby: RoutingBackendView[] = [];
+    const unavailable: RoutingBackendView[] = [];
     let invalidCount = 0;
-    const backends = list
-      .filter((tier) => tier?.alias === alias)
-      .flatMap((tier) => (Array.isArray(tier.backends) ? tier.backends : []));
+    const entries = list.filter((tier) => tier?.alias === alias);
+    const backends = entries.flatMap((tier) => (Array.isArray(tier.backends) ? tier.backends : []));
 
     backends.forEach((backend, index) => {
       const provider = trimmedString(backend?.provider);
-      if (!provider || !isValidShare(backend?.share)) {
+      const state = backendState(backend);
+      const isActive = state === 'active';
+      if (!provider || (isActive && !isValidShare(backend?.share))) {
         invalidCount += 1;
         return;
       }
       const model = trimmedString(backend.model);
+      const priority = Number.isInteger(backend.priority) ? backend.priority : undefined;
+      const accounts = Number.isInteger(backend.accounts) && (backend.accounts ?? -1) >= 0 ? backend.accounts : undefined;
+      const reason = typeof backend.reason === 'string' && backend.reason.trim() ? backend.reason.trim() : undefined;
       const view: RoutingBackendView = {
         key: `${alias}-${index}`,
         identity: `${provider}\u0000${model}`,
         provider,
         model,
-        share: backend.share,
+        share: isActive && backend.share > 0 ? backend.share : 0,
+        state,
+        reason: state === 'unavailable' ? reason : undefined,
+        priority,
+        accounts,
       };
-      (backend.standby === true ? standby : primary).push(view);
+      if (state === 'unavailable') {
+        unavailable.push(view);
+      } else if (state === 'standby') {
+        standby.push(view);
+      } else if (backend.share === 0) {
+        covered.push(view);
+      } else {
+        primary.push(view);
+      }
     });
 
-    return { alias, primary: primary.sort(compareKeys), standby, invalidCount };
+    return {
+      alias,
+      reported: entries.length > 0,
+      primary: primary.sort(compareShares),
+      covered,
+      standby: standby.sort(comparePriorities),
+      unavailable,
+      invalidCount,
+    };
   });
 }
 
 // Colors follow the backend identity, not its rank in one doughnut: the first
 // appearance across tiers (low, med, high, xhigh; then share order) takes the
 // next slot, so the same provider and model keeps its color in every panel.
-export function buildBackendColorSlots(tiers: readonly RoutingTierView[]): BackendColorSlots {
+// Identities from other views (observed traffic) take slots after the configured ones.
+// Seven distinct slots are used before any slot repeats.
+export function buildBackendColorSlots(
+  tiers: readonly Pick<RoutingTierView, 'primary'>[],
+  extraIdentities: readonly string[] = [],
+): BackendColorSlots {
   const slots = new Map<string, number>();
+  const assign = (identity: string) => {
+    if (!slots.has(identity)) slots.set(identity, (slots.size % MAX_CHART_SLICES) + 1);
+  };
   for (const tier of tiers) {
-    for (const view of tier.primary) {
-      if (!slots.has(view.identity)) slots.set(view.identity, slots.size + 1);
-    }
+    for (const view of tier.primary) assign(view.identity);
   }
+  extraIdentities.forEach(assign);
   return slots;
 }
 
+// Every visible row of one doughnut gets its own slot, even when two rows share an
+// identity (an older server can send both with the model withheld). A row keeps its
+// shared slot when no earlier row in this chart took it; the rest take the lowest free slot.
 export function buildRoutingChart(primary: RoutingBackendView[], colorSlots: BackendColorSlots): RoutingChartModel {
   const visible = primary.slice(0, MAX_CHART_SLICES);
-  const localSlots = new Map<string, number>();
-  for (const view of visible) {
-    const slot = colorSlots.get(view.identity);
-    if (slot !== undefined && slot <= MAX_CHART_SLICES) localSlots.set(view.identity, slot);
-  }
-  const usedSlots = new Set(localSlots.values());
-  const slices = visible.map((view) => {
-    let slot = localSlots.get(view.identity);
-    if (slot === undefined) {
-      slot = Array.from({ length: MAX_CHART_SLICES }, (_, index) => index + 1)
-        .find((candidate) => !usedSlots.has(candidate));
-      if (slot !== undefined) {
-        localSlots.set(view.identity, slot);
-        usedSlots.add(slot);
-      }
-    }
-    return { view, slot: slot ?? null };
+  const usedSlots = new Set<number>();
+  const slots: Array<number | null> = visible.map(() => null);
+  visible.forEach((view, index) => {
+    const preferred = colorSlots.get(view.identity);
+    if (preferred === undefined || preferred > MAX_CHART_SLICES || usedSlots.has(preferred)) return;
+    slots[index] = preferred;
+    usedSlots.add(preferred);
   });
+  visible.forEach((_, index) => {
+    if (slots[index] !== null) return;
+    const free = Array.from({ length: MAX_CHART_SLICES }, (_unused, offset) => offset + 1)
+      .find((candidate) => !usedSlots.has(candidate));
+    if (free === undefined) return;
+    slots[index] = free;
+    usedSlots.add(free);
+  });
+  const slices = visible.map((view, index) => ({ view, slot: slots[index] }));
   const other = primary.slice(MAX_CHART_SLICES);
   return {
     slices,

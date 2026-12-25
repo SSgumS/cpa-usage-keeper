@@ -57,13 +57,14 @@ type InventoryAuth struct {
 // InventoryProviderGroup is one api-keys group of a provider type. Only the
 // routing-relevant fields are kept; the group's api-key values are discarded.
 type InventoryProviderGroup struct {
-	Type      string
-	Name      string
-	Disabled  bool
-	Priority  *int
-	AuthIndex string
-	Models    []InventoryModelAlias
-	Keys      []InventoryProviderKey
+	Type           string
+	Name           string
+	Disabled       bool
+	Priority       *int
+	AuthIndex      string
+	Models         []InventoryModelAlias
+	Keys           []InventoryProviderKey
+	ExcludedModels []string
 }
 
 type InventoryModelAlias struct {
@@ -71,9 +72,14 @@ type InventoryModelAlias struct {
 	Alias string
 }
 
+// InventoryProviderKey is one key of a group. Priority, Models and
+// ExcludedModels override the group's when not nil; an empty list overrides too.
 type InventoryProviderKey struct {
-	AuthIndex string
-	Weight    *int
+	AuthIndex      string
+	Weight         *int
+	Priority       *int
+	Models         []InventoryModelAlias
+	ExcludedModels []string
 }
 
 // InventoryOAuthAlias maps a client-visible alias to an upstream model for one
@@ -111,6 +117,8 @@ type providerGroupWire struct {
 	AuthIndex string            `json:"auth_index"`
 	Models    []modelAliasWire  `json:"models"`
 	Keys      []providerKeyWire `json:"keys"`
+
+	ExcludedModels []string `json:"excluded-models"`
 }
 
 type modelAliasWire struct {
@@ -121,8 +129,11 @@ type modelAliasWire struct {
 // providerKeyWire intentionally omits the api-key field: key material never
 // enters the inventory projection.
 type providerKeyWire struct {
-	AuthIndex string `json:"auth_index"`
-	Weight    *int   `json:"weight"`
+	AuthIndex      string           `json:"auth_index"`
+	Weight         *int             `json:"weight"`
+	Priority       *int             `json:"priority"`
+	Models         []modelAliasWire `json:"models"`
+	ExcludedModels []string         `json:"excluded-models"`
 }
 
 type oauthAliasWire struct {
@@ -191,25 +202,38 @@ func (c *Client) fetchConnectedProviderGroups(ctx context.Context) ([]InventoryP
 				Disabled:  wire.Disabled,
 				Priority:  wire.Priority,
 				AuthIndex: strings.TrimSpace(wire.AuthIndex),
-				Models:    make([]InventoryModelAlias, 0, len(wire.Models)),
+				Models:    inventoryModelAliases(wire.Models),
 				Keys:      make([]InventoryProviderKey, 0, len(wire.Keys)),
-			}
-			for _, model := range wire.Models {
-				group.Models = append(group.Models, InventoryModelAlias{
-					Name:  strings.TrimSpace(model.Name),
-					Alias: strings.TrimSpace(model.Alias),
-				})
+
+				ExcludedModels: wire.ExcludedModels,
 			}
 			for _, key := range wire.Keys {
-				group.Keys = append(group.Keys, InventoryProviderKey{
-					AuthIndex: strings.TrimSpace(key.AuthIndex),
-					Weight:    key.Weight,
-				})
+				override := InventoryProviderKey{
+					AuthIndex:      strings.TrimSpace(key.AuthIndex),
+					Weight:         key.Weight,
+					Priority:       key.Priority,
+					ExcludedModels: key.ExcludedModels,
+				}
+				if key.Models != nil {
+					override.Models = inventoryModelAliases(key.Models)
+				}
+				group.Keys = append(group.Keys, override)
 			}
 			groups = append(groups, group)
 		}
 	}
 	return groups, nil
+}
+
+func inventoryModelAliases(wire []modelAliasWire) []InventoryModelAlias {
+	models := make([]InventoryModelAlias, 0, len(wire))
+	for _, model := range wire {
+		models = append(models, InventoryModelAlias{
+			Name:  strings.TrimSpace(model.Name),
+			Alias: strings.TrimSpace(model.Alias),
+		})
+	}
+	return models
 }
 
 func (c *Client) fetchConnectedOAuthAliases(ctx context.Context) ([]InventoryOAuthAlias, error) {

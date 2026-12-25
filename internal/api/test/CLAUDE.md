@@ -18,6 +18,7 @@ API-level tests for admin, key-viewer, and coworker surfaces.
 | `coworker_usage_scope_test.go`, `coworker_usage_shared_test.go` | Scoped reads, Admin parity, archive visibility and filter options | Checking owner-specific responses |
 | `coworker_session_cost_test.go`, `coworker_cost_coverage_test.go` | Session costs and range coverage | Verifying mixed pricing states and fractional boundaries |
 | `coworker_source_pseudonym_test.go` | Source pseudonyms for events, sessions and filters | Verifying consistency across authentication types |
+| `coworker_routing_distribution_test.go` | Owner isolation, window, role access and leak checks for the tier distribution | Changing the Real backend mix |
 | `static_nested_assets_test.go` | Nested SPA bundle loading | Verifying direct links under a base path |
 | `pricing_write_proxy_test.go` | Coworker pricing writes proxying to credit-manager | Verifying write proxying |
 | `auth*_test.go` | Password, OIDC, embed-session, session metadata tests | Changing authentication |

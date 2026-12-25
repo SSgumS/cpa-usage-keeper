@@ -17,7 +17,10 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 | `models_test.go` | Catalog and effective rate projection tests | Verifying read-only Models |
 | `coworker_quota.go` | Coworker personal quota and connected-accounts endpoints | Changing coworker quota reads |
 | `connected_accounts_sync.go` | Independent inventory and quota snapshot refresh runner | Changing accounts refresh cadence |
-| `connected_inventory.go` | Inventory projection, quota join keys and configured tier shares | Changing connected-account inventory or routing shares |
+| `connected_inventory.go` | Inventory projection, quota join keys and label protection | Changing connected-account inventory |
+| `connected_tiers.go` | Configured tier backends: shares, standby and unavailable reasons | Changing tier membership or shares |
+| `connected_model_guard.go` | Removes private names from model names shown to coworkers | Changing which model names coworkers see |
+| `coworker_routing_distribution.go` | Session owner's request distribution per tier | Changing the Real backend mix |
 | `coworker_auth_test.go` | Coworker auth, session, revalidation tests | Verifying auth behavior |
 | `coworker_identity_labels_test.go`, `connected_inventory_labels_test.go` | Pseudonym and label stability tests | Verifying coworker-visible labels |
 | `pricing.go` | Pricing read routes; coworker installs proxy writes to credit-manager | Changing pricing routes |
