@@ -1,7 +1,7 @@
 // CoworkerShell renders the seven coworker pages behind one role-aware toolbar.
 // The four usage views and Models are the shared Admin UsagePage in coworker
 // mode; My Balance and Connected Accounts stay personal pages (ref: DL-001).
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiError, appPath, logout } from '../../lib/api';
 import { fetchCoworkerStatus, type CoworkerStatusResponse } from '../../lib/coworkerUsageApi';
@@ -122,24 +122,29 @@ export function CoworkerShell({ path, onNavigate, onAuthRequired }: {
 
   const handleRefresh = useCallback(() => setRefreshNonce((nonce) => nonce + 1), []);
 
+  const renderToolbar = (filters: ReactNode[]) => (
+    <DashboardToolbar
+      activeId={activePage}
+      items={(Object.keys(COWORKER_PAGE_PATHS) as CoworkerPageId[]).map((page) => ({
+        id: page,
+        label: t(COWORKER_PAGE_LABEL_KEYS[page]),
+        href: appPath(COWORKER_PAGE_PATHS[page]),
+      }))}
+      onNavigate={(page) => onNavigate(COWORKER_PAGE_PATHS[page])}
+      filters={filters}
+      onRefresh={handleRefresh}
+    />
+  );
+
   return (
     <PageShell
       page="coworker"
       mode="standalone"
       header={<DashboardHeader identity={coworkerStatus?.key_label || t('coworker.identity')} onLogout={() => void handleLogout()} loggingOut={loggingOut} />}
     >
-      <DashboardToolbar
-        activeId={activePage}
-        items={(Object.keys(COWORKER_PAGE_PATHS) as CoworkerPageId[]).map((page) => ({
-          id: page,
-          label: t(COWORKER_PAGE_LABEL_KEYS[page]),
-          href: appPath(COWORKER_PAGE_PATHS[page]),
-        }))}
-        onNavigate={(page) => onNavigate(COWORKER_PAGE_PATHS[page])}
-        onRefresh={handleRefresh}
-      />
-
-      {usageTab && <UsagePage coworker={{ activeTab: usageTab, refreshNonce, status: coworkerStatus }} onAuthRequired={onAuthRequired} />}
+      {usageTab
+        ? <UsagePage coworker={{ activeTab: usageTab, refreshNonce, status: coworkerStatus, renderToolbar }} onAuthRequired={onAuthRequired} />
+        : renderToolbar([])}
       {!usageTab && (statusUnavailable
         ? <div className={styles.bannerWarn} role="status">{t('coworker.sync_unavailable')}</div>
         : coworkerStatus?.sync && <SyncFreshnessBanner sync={{ ...coworkerStatus.sync, error: undefined }} />)}

@@ -6,7 +6,7 @@ import { UsageComparisonCharts } from '@/components/usage/UsageComparisonCharts'
 import { SyncFreshnessBanner } from '@/features/coworker/shared';
 import { summarizeCostCoverage } from '@/components/usage/coworkerCostCoverage';
 import type { ModelSpeedRefreshSignal } from '@/components/usage/model-speed/modelSpeedAnimation';
-import { useState, useMemo, useCallback, useEffect, useRef, type MouseEvent as ReactMouseEvent } from 'react';
+import { useState, useMemo, useCallback, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiError, appPath, createUsageEventRequestLogDownloadURL, exportUsageEvents, fetchAnalysis, fetchAnalysisLatency, fetchAnalysisSubscriptionQuotas, fetchAuthSessions, fetchCpaApiKeyOptions, fetchCpaApiKeySettings, fetchStatus, fetchUpdateCheck, fetchUsageEventModelFilterOptions, fetchUsageEventRequestLog, fetchUsageEventSourceFilterOptions, fetchUsageIdentity, fetchVersion, isCostsBusy, isUsageRangeBoundsConflict, logout, revokeAuthSession, updateAuthSessionAlias, updateCpaApiKeyAlias, type UsageEventsExportFormat, type CpaApiKeyOptionsRequest } from '@/lib/api';
 import { useScopedAPIKeyOptions } from '@/components/usage/hooks/useScopedAPIKeyOptions';
@@ -115,6 +115,8 @@ export interface CoworkerUsageMode {
   activeTab: CoworkerUsageTab;
   refreshNonce: number;
   status: CoworkerStatusResponse | null;
+  // The shell owns navigation; the page owns range state, so it hands the filters back to the shell's toolbar.
+  renderToolbar: (filters: ReactNode[]) => ReactNode;
 }
 const COWORKER_POLLED_TABS: ReadonlyArray<UsageTab> = ['overview', 'realtime', 'analysis', 'events'];
 // Coworker state never reads or writes Admin storage, so a shared browser cannot leak one role's filters into the other.
@@ -2194,8 +2196,11 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
     />
   );
 
+  const toolbarRangeControls = showRangeControls ? [<TimeRangeControl key="range" value={timeRange} customRange={activeCustomRange} timeZone={rangeTimeZone} maxCustomDayRangeDays={activeTab === 'events' ? REQUEST_EVENTS_CUSTOM_DAY_RANGE_MAX_DAYS : undefined} onChange={handleTimeRangeChange} ariaLabel={t('usage_stats.range_filter')} labelInsideTrigger />] : [];
+
   const pageChildren = (
     <>
+    {coworker?.renderToolbar(toolbarRangeControls)}
     {coworker && <SyncFreshnessBanner sync={coworker.status?.sync} />}
     {coworker && activeTab === 'overview' && coworkerCostCoverage?.key === coworkerCostCoverageKey && (() => {
       const summary = summarizeCostCoverage(coworkerCostCoverage.data);
@@ -2225,11 +2230,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
               </div>
             )}
 
-            {coworker ? (
-              <div className={styles.toolbarActionsRight}>
-                {showRangeControls && <TimeRangeControl value={timeRange} customRange={activeCustomRange} timeZone={rangeTimeZone} maxCustomDayRangeDays={activeTab === 'events' ? REQUEST_EVENTS_CUSTOM_DAY_RANGE_MAX_DAYS : undefined} onChange={handleTimeRangeChange} ariaLabel={t('usage_stats.range_filter')} labelInsideTrigger />}
-              </div>
-            ) : isEmbeddedInCPAMC ? <div className={styles.toolbarRow}>
+            {coworker ? null : isEmbeddedInCPAMC ? <div className={styles.toolbarRow}>
               <div
                 className={`${styles.tabBar} ${!isEmbeddedInCPAMC ? styles.tabBarConnected : ''}`.trim()}
                 role="tablist"
@@ -2336,7 +2337,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
                   dropdownMinWidth={180}
                   renderValue={(option) => <><span data-dashboard-filter-caption>{t('usage_stats.api_key_filter')}</span><span data-dashboard-filter-value>{option?.label}</span></>}
                 />,
-                ...showRangeControls ? [<TimeRangeControl key="range" value={timeRange} customRange={activeCustomRange} timeZone={rangeTimeZone} maxCustomDayRangeDays={activeTab === 'events' ? REQUEST_EVENTS_CUSTOM_DAY_RANGE_MAX_DAYS : undefined} onChange={handleTimeRangeChange} ariaLabel={t('usage_stats.range_filter')} labelInsideTrigger />] : [],
+                ...toolbarRangeControls,
               ] : []}
               onRefresh={() => void handleManualRefresh().catch(() => {})}
               refreshing={manualRefreshLoading}

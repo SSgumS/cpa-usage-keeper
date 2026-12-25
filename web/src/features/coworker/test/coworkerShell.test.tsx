@@ -221,3 +221,29 @@ describe('coworker personal pages stay separate from usage reads', () => {
     expect(mocks.coworker.fetchCoworkerUsageOverview).not.toHaveBeenCalled();
   });
 });
+
+describe('coworker range filter sits in the shared toolbar', () => {
+  // TimeRangeControl renders one desktop and one mobile trigger; count the control once.
+  const rangeControls = () => [...container.querySelectorAll('[data-time-range-trigger="desktop"]')];
+
+  it.each(['/coworker', '/coworker/analysis', '/coworker/events'] as const)('puts the range control inside the only toolbar on %s', async (path) => {
+    await renderShell(path);
+    expect(container.querySelectorAll('[data-dashboard-toolbar]')).toHaveLength(1);
+    expect(rangeControls()).toHaveLength(1);
+    expect(rangeControls()[0].closest('[data-dashboard-filter]')).not.toBeNull();
+  });
+
+  it.each(['/coworker/realtime', '/coworker/models', '/coworker/balance', '/coworker/accounts'] as const)('shows one toolbar without a range control on %s', async (path) => {
+    await renderShell(path);
+    expect(container.querySelectorAll('[data-dashboard-toolbar]')).toHaveLength(1);
+    expect(rangeControls()).toHaveLength(0);
+  });
+
+  it.each(['/coworker', '/coworker/balance'] as const)('places the toolbar above the sync banner on %s', async (path) => {
+    await renderShell(path);
+    const toolbar = container.querySelector('[data-dashboard-toolbar]')!;
+    const banner = [...container.querySelectorAll('[role="status"]')].find((node) => node.textContent?.includes(i18n.t('coworker.sync.awaiting_first_sync')))!;
+    expect(banner).toBeDefined();
+    expect(toolbar.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
