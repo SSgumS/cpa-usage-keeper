@@ -215,14 +215,75 @@ func TestComputeRoutedTiers(t *testing.T) {
 			},
 		},
 		{
+			name: "a keyless provider group has no credential",
+			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
+				{Type: "gemini", Models: []cpa.InventoryModelAlias{{Name: "pro", Alias: "low"}}},
+			}},
+			want: []connectedRoutedBackend{tierRow("gemini", "pro", connectedBackendUnavailable, connectedReasonNoLogin, 0, tierInt(0), 0)},
+		},
+		{
+			name: "a keyless openai compatible group still routes",
+			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
+				{Type: "openai-compatibility", AuthIndex: "k", Models: []cpa.InventoryModelAlias{{Name: "a", Alias: "low"}}},
+			}},
+			want: []connectedRoutedBackend{tierRow("", "a", connectedBackendActive, "", 1, tierInt(0), 1)},
+		},
+		{
+			name:      "a zero weight native login is listed beside its alias",
+			inventory: cpa.ConnectedInventory{Auths: []cpa.InventoryAuth{unweighted}},
+			want:      []connectedRoutedBackend{tierRow("claude", "", connectedBackendUnavailable, connectedReasonZeroWeight, 0, tierInt(0), 1)},
+		},
+		{
+			name: "a group model named as the tier alias is listed under its name",
+			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
+				{Type: "codex", Keys: []cpa.InventoryProviderKey{{AuthIndex: "k"}}, Models: []cpa.InventoryModelAlias{{Name: "low"}}},
+			}},
+			want: []connectedRoutedBackend{tierRow("codex", "low", connectedBackendActive, "", 1, tierInt(0), 1)},
+		},
+		{
+			name:      "login model matching ignores case as CPA does",
+			inventory: cpa.ConnectedInventory{Auths: []cpa.InventoryAuth{tierLogin("c", "claude", "Low")}},
+			want:      []connectedRoutedBackend{tierRow("claude", "", connectedBackendActive, "", 1, tierInt(0), 1)},
+		},
+		{
+			name: "the same key at two priorities counts each claim at its own priority",
+			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
+				{Type: "claude", Priority: tierInt(0), Keys: []cpa.InventoryProviderKey{{AuthIndex: "k"}}, Models: []cpa.InventoryModelAlias{{Name: "model-a", Alias: "low"}}},
+				{Type: "claude", Priority: tierInt(10), Keys: []cpa.InventoryProviderKey{{AuthIndex: "k"}}, Models: []cpa.InventoryModelAlias{{Name: "model-b", Alias: "low"}}},
+			}},
+			want: []connectedRoutedBackend{
+				tierRow("claude", "model-b", connectedBackendActive, "", 1, tierInt(10), 1),
+				tierRow("claude", "model-a", connectedBackendStandby, "", 0, tierInt(0), 1),
+			},
+		},
+		{
+			name: "the same target at the same priority from two groups counts once",
+			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
+				{Type: "codex", Keys: []cpa.InventoryProviderKey{{AuthIndex: "same"}}, Models: []cpa.InventoryModelAlias{{Name: "a", Alias: "low"}}},
+				{Type: "codex", Keys: []cpa.InventoryProviderKey{{AuthIndex: "same"}}, Models: []cpa.InventoryModelAlias{{Name: "a", Alias: "low"}}},
+			}},
+			want: []connectedRoutedBackend{tierRow("codex", "a", connectedBackendActive, "", 1, tierInt(0), 1)},
+		},
+		{
+			name: "an openai compatible key shared by two groups counts each claim at its own priority",
+			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
+				{Type: "openai-compatibility", Priority: tierInt(0), Keys: []cpa.InventoryProviderKey{{AuthIndex: "k"}}, Models: []cpa.InventoryModelAlias{{Name: "a", Alias: "low"}}},
+				{Type: "openai-compatibility", Priority: tierInt(10), Keys: []cpa.InventoryProviderKey{{AuthIndex: "k"}}, Models: []cpa.InventoryModelAlias{{Name: "b", Alias: "low"}}},
+			}},
+			want: []connectedRoutedBackend{
+				tierRow("", "b", connectedBackendActive, "", 1, tierInt(10), 1),
+				tierRow("", "a", connectedBackendStandby, "", 0, tierInt(0), 1),
+			},
+		},
+		{
 			name: "a repeated key does not hide its second configured target",
 			inventory: cpa.ConnectedInventory{ProviderGroups: []cpa.InventoryProviderGroup{
 				{Type: "codex", AuthIndex: "same", Models: []cpa.InventoryModelAlias{{Name: "a", Alias: "low"}}},
 				{Type: "codex", AuthIndex: "same", Models: []cpa.InventoryModelAlias{{Name: "b", Alias: "low"}}},
 			}},
 			want: []connectedRoutedBackend{
-				tierRow("codex", "a", connectedBackendActive, "", 1, tierInt(0), 1),
-				tierRow("codex", "b", connectedBackendActive, "", 0, tierInt(0), 1),
+				tierRow("codex", "a", connectedBackendActive, "", 0.5, tierInt(0), 1),
+				tierRow("codex", "b", connectedBackendActive, "", 0.5, tierInt(0), 1),
 			},
 		},
 	}

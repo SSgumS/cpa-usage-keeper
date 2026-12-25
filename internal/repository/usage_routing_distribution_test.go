@@ -43,6 +43,9 @@ func TestCountUsageEventRoutingDistribution(t *testing.T) {
 	seed(10, "me", " HIGH (xhigh) ", "m", "b", end.Add(-time.Hour), false)
 	seed(11, "me", "high-extra(1)", "m", "b", end.Add(-time.Hour), false)
 	seed(12, "me", "high(8192", "m", "b", end.Add(-time.Hour), false)
+	seed(13, "me", "prefix/low", "m", "a", end.Add(-time.Hour), false)
+	seed(14, "me", "prefix/high(8192)", "m", "b", end.Add(-time.Hour), false)
+	seed(15, "me", "prefix/other-alias", "m", "a", end.Add(-time.Hour), false)
 
 	aliases := []string{"low", "med", "high", "xhigh"}
 	rows, err := CountUsageEventRoutingDistribution(db, "me", aliases, start, end)
@@ -53,7 +56,7 @@ func TestCountUsageEventRoutingDistribution(t *testing.T) {
 	for _, row := range rows {
 		got[row.UsageRoutingKey] += row.Requests
 	}
-	want := map[UsageRoutingKey]int64{{Alias: "low", AuthIndex: "a", Model: "m"}: 2, {Alias: "high", AuthIndex: "b", Model: "m"}: 3}
+	want := map[UsageRoutingKey]int64{{Alias: "low", AuthIndex: "a", Model: "m"}: 3, {Alias: "high", AuthIndex: "b", Model: "m"}: 4}
 	if len(got) != len(want) {
 		t.Fatalf("rows = %+v", rows)
 	}

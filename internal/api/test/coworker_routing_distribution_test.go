@@ -76,7 +76,7 @@ func TestCoworkerRoutingDistributionIsOwnerScopedAndRedacted(t *testing.T) {
 	// Credential-like model names are blanked.
 	seed(owner, "med", "seed-index-1", "seed-index-group", time.Hour, false)
 	seed(owner, "med", "person@example.com", "seed-index-group", time.Hour, false)
-	// Without inventory-backed checks, every qualified model name fails closed.
+	// Unlisted qualified names are blanked; a leading group name is dropped.
 	for _, model := range []string{"customname/model", "alice-work/claude-opus", "john.doe/gpt", "SecretCompanyProxy/m"} {
 		seed(owner, "xhigh(8192)", model, "seed-index-1", time.Hour, false)
 	}
@@ -116,7 +116,7 @@ func TestCoworkerRoutingDistributionIsOwnerScopedAndRedacted(t *testing.T) {
 	if med.Requests != 2 || len(med.Backends) != 1 || med.Backends[0].Model != "" || !strings.HasPrefix(med.Backends[0].Provider, "openai-compatibility/acct-") {
 		t.Fatalf("med = %+v", med)
 	}
-	if xhigh := decoded.Tiers[3]; xhigh.Requests != 4 || len(xhigh.Backends) != 1 || xhigh.Backends[0].Model != "" {
+	if xhigh := decoded.Tiers[3]; xhigh.Requests != 4 || len(xhigh.Backends) != 2 || xhigh.Backends[0].Model != "" || xhigh.Backends[0].Requests != 3 || xhigh.Backends[1].Model != "m" {
 		t.Fatalf("xhigh = %+v", xhigh)
 	}
 	// Unqualified names match what Request Events already shows this owner.
@@ -140,7 +140,7 @@ func TestCoworkerRoutingDistributionRejectsOtherRoles(t *testing.T) {
 	}
 	config := keeperapi.AuthConfig{Enabled: true, LoginPassword: coworkerTestPassword, SessionTTL: time.Hour}
 	viewerRouter := keeperapi.NewRouter(nil, nil, nil, nil, config, keeperapi.NewAuthHandler(config, sessions), "",
-		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{DB: h.db, Upstream: h.client}})
+		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{DB: h.db, Upstream: h.client, Pseudonyms: h.providers.Pseudonyms}})
 
 	for name, response := range map[string]int{
 		"anonymous":  coworkerGet(t, h.router, routingDistributionPath, nil).Code,
@@ -150,5 +150,45 @@ func TestCoworkerRoutingDistributionRejectsOtherRoles(t *testing.T) {
 		if response != http.StatusUnauthorized {
 			t.Fatalf("%s status = %d, want 401", name, response)
 		}
+	}
+}
+
+func TestCoworkerRoutingDistributionServedOnReadOnlyMirror(t *testing.T) {
+	harness, router := newMirrorAdminHarness(t)
+	inventory := fixedInventorySource{
+		Auths: []cpa.InventoryAuth{{ID: "mirror-login.json", AuthIndex: "mirror-index-1", Name: "mirror-login.json", Provider: "claude"}},
+	}
+	if err := refreshCoworkerInventoryCache(context.Background(), inventory, nil, unsafe.Pointer(harness.providers.AccountsCache)); err != nil {
+		t.Fatalf("refresh inventory: %v", err)
+	}
+	owner, other := coworkerOwnerGroupKey("kid1"), coworkerOwnerGroupKey("kid2")
+	seed := func(id int64, groupKey, model string) {
+		alias := "low"
+		event := entities.UsageEvent{ID: id, APIGroupKey: groupKey, ModelAlias: &alias, Model: model, AuthIndex: "mirror-index-1", Timestamp: time.Now().Add(-time.Hour)}
+		if err := harness.db.Create(&event).Error; err != nil {
+			t.Fatalf("seed event: %v", err)
+		}
+	}
+	seed(1, owner, "sonnet")
+	seed(2, other, "other-owner-model")
+
+	cookie := coworkerLoginCookieFor(t, router, coworkerTestUserKey)
+	response := coworkerGet(t, router, routingDistributionPath, cookie)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, needle := range []string{"other-owner-model", "mirror-index-1", "mirror-login"} {
+		if strings.Contains(body, needle) {
+			t.Fatalf("response leaks %q: %s", needle, body)
+		}
+	}
+	var decoded routingDistributionBody
+	if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	low := decoded.Tiers[0]
+	if low.Alias != "low" || low.Requests != 1 || len(low.Backends) != 1 || low.Backends[0].Provider != "claude" || low.Backends[0].Model != "sonnet" {
+		t.Fatalf("low = %+v, body %s", low, body)
 	}
 }

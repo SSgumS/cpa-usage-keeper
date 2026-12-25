@@ -73,13 +73,48 @@ describe('windowLabel', () => {
     expect(windowLabel(window({ id: 'rate-limit-secondary' }))).toBe('Rate limit Secondary');
     expect(windowLabel(window({ id: 'limit-1', duration_seconds: 18000 }))).toBe('5h');
     expect(windowLabel(window({ id: 'limit-2', duration_seconds: 604800 }))).toBe('Weekly');
-    expect(windowLabel(window({ id: 'limit-1' }))).toBe('Limit 1');
   });
 
   it('humanises unknown ids and never leaves snake_case or underscores behind', () => {
     const label = windowLabel(window({ id: 'future_quota_pool' })) ?? '';
     expect(label).toBe('Future quota pool');
     expect(label).not.toMatch(/[_-]/);
+  });
+
+  it('names a Codex additional window from its Credit Manager label without the role suffix', () => {
+    const translate = (key: string) => key;
+    expect(windowLabel(window({ id: 'additional-codex_bengalfox-primary', label: 'GPT-5.3-Codex-Spark primary', duration_seconds: 18000 }), translate))
+      .toBe('GPT-5.3-Codex-Spark 5h');
+    expect(windowLabel(window({ id: 'additional-codex_bengalfox-secondary', label: 'GPT-5.3-Codex-Spark secondary', duration_seconds: 604800 }), translate))
+      .toBe('GPT-5.3-Codex-Spark Weekly');
+  });
+
+  it('keeps the role of a named Codex additional window when no duration is known', () => {
+    const translate = (key: string) => key;
+    expect(windowLabel(window({ id: 'additional-codex_bengalfox-secondary', label: 'GPT-5.3-Codex-Spark secondary' }), translate))
+      .toBe('GPT-5.3-Codex-Spark Secondary');
+  });
+
+  it('treats an unnamed Codex additional window as generic, never showing its id or the fallback name', () => {
+    const translate = (key: string) => key;
+    expect(windowLabel(window({ id: 'additional-additional-1-primary', label: 'additional-1 primary', duration_seconds: 18000 }), translate))
+      .toBe('coworker.accounts.additional_limit 5h');
+    expect(windowLabel(window({ id: 'additional-additional-1-primary', label: 'additional-1 primary' }), translate))
+      .toBe('coworker.accounts.additional_limit Primary');
+    expect(windowLabel(window({ id: 'additional-additional-1-primary', label: 'additional-1 primary' }))).toBeUndefined();
+  });
+
+  it('uses the generic name when the upstream name is not a plain shape', () => {
+    const translate = (key: string) => key;
+    expect(windowLabel(window({ id: 'additional-codex_x-primary', label: 'alice@example.com primary', duration_seconds: 18000 }), translate))
+      .toBe('coworker.accounts.additional_limit 5h');
+  });
+
+  it('labels a numbered limit with no duration or name as a translated quota number', () => {
+    const translate = (key: string, options?: Record<string, unknown>) => `${key}(${options?.number ?? ''})`;
+    expect(windowLabel(window({ id: 'limit-1' }), translate)).toBe('coworker.accounts.quota_numbered(1)');
+    expect(windowLabel(window({ id: 'limit-2' }), translate)).toBe('coworker.accounts.quota_numbered(2)');
+    expect(windowLabel(window({ id: 'limit-1' }))).toBeUndefined();
   });
 
   it('returns undefined for ids that cannot be made readable, so the caller uses a generic label', () => {

@@ -45,9 +45,12 @@ func CountUsageEventRoutingDistribution(db *gorm.DB, owner string, aliases []str
 
 func usageRoutingDistributionQuery(db *gorm.DB, read usageEventTimeRead, owner string, aliases []string, start, end time.Time) *gorm.DB {
 	// CPA stores the requested model as sent, including a thinking suffix such as
-	// high(8192), so the suffix is cut to find the tier.
+	// high(8192), so the suffix is cut to find the tier. A client may also send a
+	// routing prefix ("prefix/low"); CPA prefixes cannot contain "/", so the text
+	// after the first "/" is the alias.
 	const spaces = "char(9, 10, 11, 12, 13, 32)"
-	const requested = "LOWER(TRIM(model_alias, " + spaces + "))"
+	const trimmed = "LOWER(TRIM(model_alias, " + spaces + "))"
+	const requested = "(CASE WHEN INSTR(" + trimmed + ", '/') > 0 THEN SUBSTR(" + trimmed + ", INSTR(" + trimmed + ", '/') + 1) ELSE " + trimmed + " END)"
 	const aliasSQL = "(CASE WHEN " + requested + " LIKE '%)' AND INSTR(" + requested + ", '(') > 0" +
 		" THEN RTRIM(SUBSTR(" + requested + ", 1, INSTR(" + requested + ", '(') - 1), " + spaces + ")" +
 		" ELSE " + requested + " END)"

@@ -58,6 +58,11 @@ and a server-owned session scope, not an Admin key or browser-selected key.
   provider-group names are removed, and a slash-qualified name is sent only when
   the inventory lists it. A CPA login `prefix` stays visible because clients must
   type it, so it must not hold a private name.
+- Provider names use an allow list (`coworkerQuotaProviderTypes` in the backend,
+  which includes `interactions`). Any other name is replaced by a keyed `acct-…`
+  label, so a login, account or provider-group name, or a forged
+  `openai-compatibility/<name>`, never reaches the browser. Openai-compatible groups
+  use their keyed `openai-compatibility/acct-…` label from the same snapshot.
 - Colors follow the backend across tiers and views where possible, but seven
   slots exist. Uniqueness inside one doughnut wins over a stable color. The
   legend always lists every backend, even when small slices fold into "Other".
@@ -65,12 +70,25 @@ and a server-owned session scope, not an Admin key or browser-selected key.
   (`components/usage/credentials`, `SubscriptionBadge`, `ProviderBrandIcon`), so
   a prop change there affects this page. Percentages mean remaining quota.
 - Credit Manager sends raw window ids or Chinese text as labels. Labels are
-  derived from the window id and duration, and unknown ids are humanized; the
-  upstream label is not rendered. Windows without a computable percentage stay
-  visible with a reason.
+  derived from the window id and duration, and unknown ids are humanized. A Codex
+  additional window shows its upstream limit name, without Credit Manager's
+  "primary" or "secondary" suffix, only when that name has a plain shape and is not
+  the "additional-<number>" fallback; otherwise it shows the generic "Additional
+  limit" label. A numbered limit with no duration or name shows "Quota <number>".
+  Windows without a computable percentage stay visible with a reason.
 - API-provider cards list the models of the whole group. Only the tier view
   follows overrides set on a single key.
 - Older servers send no `state` or `reason`; the `standby` flag is the fallback.
 - Routing warnings name a non-`cpa-native` Credit Manager strategy, a CPA
   strategy other than `weighted-round-robin`, and unknown strategies. Raw
   upstream messages and unknown fields are never rendered.
+
+## Accepted limits
+
+- Per-login alias overrides (`model_aliases` in an auth file) are not read by the
+  inventory. The tier view follows only the global OAuth alias table and the
+  models of provider groups.
+- A Codex additional limit name is checked by shape only (letters, digits, spaces
+  and `.+()-`, up to 40 characters). The page cannot tell an upstream name from an
+  account name of the same shape, so the backend must keep account names out of
+  window labels.

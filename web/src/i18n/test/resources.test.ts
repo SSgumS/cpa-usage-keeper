@@ -50,3 +50,11 @@ describe('i18n resources', () => {
     ]))).toEqual(expected);
   });
 });
+
+describe('plural resources', () => {
+  it('reads the singular English form for one observed request', async () => {
+    await i18n.changeLanguage('en');
+    expect(i18n.t('coworker.accounts.routing_observed_requests', { count: 1 })).toBe('1 request');
+    expect(i18n.t('coworker.accounts.routing_observed_requests', { count: 3 })).toBe('3 requests');
+  });
+});

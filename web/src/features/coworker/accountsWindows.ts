@@ -41,7 +41,14 @@ const WEEK_SECONDS = 7 * DAY_SECONDS;
 const MONTH_SECONDS_SET = new Set([30 * DAY_SECONDS, 365 * DAY_SECONDS / 12]);
 const FIVE_HOUR_SECONDS = 5 * HOUR_SECONDS;
 const ROLE_SUFFIX = /-(primary|secondary)$/;
-const NUMBERED_LIMIT = /^limit-\d+$/;
+const ADDITIONAL_LIMIT = /^additional-/;
+// Upstream limit names pass only in a plain ASCII shape, without account-like punctuation.
+const SAFE_LIMIT_NAME = /^[A-Za-z0-9][A-Za-z0-9 .+()-]{0,39}$/;
+// Credit Manager labels a Codex additional window "<name> primary" or "<name> secondary".
+const CREDIT_MANAGER_ROLE = /\s+(primary|secondary)$/;
+// Credit Manager names a limit without a feature as "additional-<number>"; that is no name.
+const UNNAMED_ADDITIONAL = /^additional-\d+$/;
+const NUMBERED_LIMIT = /^limit-(\d+)$/;
 const ASCII_ONLY = /^[\x20-\x7e]*$/;
 
 export type QuotaCapacity = 'known' | 'unknown' | 'inconsistent';
@@ -103,6 +110,15 @@ function productWindowLabel(window: ConnectedAccountWindow, duration: string | u
   return period ? `${product} · ${period}` : product;
 }
 
+// Codex additional limits are named by an upstream id that must never be shown.
+// A plain upstream name is used without Credit Manager's role suffix; otherwise the generic name is.
+function additionalLimitBase(window: ConnectedAccountWindow, translate?: Translate): string | undefined {
+  const raw = typeof window.label === 'string' ? window.label.trim() : '';
+  const name = raw.replace(CREDIT_MANAGER_ROLE, '').trim();
+  if (SAFE_LIMIT_NAME.test(name) && !UNNAMED_ADDITIONAL.test(name)) return name;
+  return translate?.('coworker.accounts.additional_limit');
+}
+
 export function antigravityQuotaGroupKey(id: string): string | undefined {
   const trimmed = id.trim();
   return ANTIGRAVITY_GROUP_PREFIXES.find(([prefix]) => trimmed.startsWith(prefix))?.[1];
@@ -119,8 +135,11 @@ export function windowLabel(window: ConnectedAccountWindow, translate?: Translat
   const role = ROLE_SUFFIX.exec(id);
   const family = role ? id.slice(0, role.index) : id;
   // Numbered limits (limit-1) are anonymous; the duration alone names them when known.
-  if (duration && NUMBERED_LIMIT.test(family)) return duration;
-  const base = humanise(family);
+  const numbered = NUMBERED_LIMIT.exec(family);
+  if (duration && numbered) return duration;
+  const base = ADDITIONAL_LIMIT.test(family) ? additionalLimitBase(window, translate)
+    : numbered ? translate?.('coworker.accounts.quota_numbered', { number: Number(numbered[1]) })
+      : humanise(family);
   if (!base) return undefined;
   if (duration) return `${base} ${duration}`;
   if (role) return `${base} ${role[1].charAt(0).toUpperCase()}${role[1].slice(1)}`;

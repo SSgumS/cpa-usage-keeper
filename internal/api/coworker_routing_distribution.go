@@ -117,6 +117,9 @@ func buildRoutingDistributionTiers(rows []repository.UsageRoutingRow, snapshot *
 }
 
 // snapshotModelGuard is the guard built from the snapshot's inventory.
-func snapshotModelGuard(_ *connectedInventorySnapshot) connectedModelGuard {
-	return connectedModelGuard{}
+func snapshotModelGuard(snapshot *connectedInventorySnapshot) connectedModelGuard {
+	if snapshot == nil {
+		return connectedModelGuard{}
+	}
+	return snapshot.modelGuard
 }

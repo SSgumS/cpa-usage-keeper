@@ -239,7 +239,7 @@ var coworkerQuotaProviderTypes = map[string]bool{
 	"vertex": true, "aistudio": true, "antigravity": true, "kimi": true, "kimi-ai": true, "kimi.ai": true,
 	"kimi.com": true, "xai": true, "copilot": true, "devin": true, "meta": true,
 	"openai-compatibility": true, "openai": true, "anthropic": true, "gemini-cli": true,
-	"qwen": true, "iflow": true, "kimi-code": true, "vertex-ai": true,
+	"qwen": true, "iflow": true, "kimi-code": true, "vertex-ai": true, "interactions": true,
 }
 
 func safeQuotaOnlyProvider(provider string, pseudonyms *coworkerupstream.Pseudonymizer) string {

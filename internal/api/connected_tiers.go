@@ -78,10 +78,18 @@ type routedOutage struct {
 	identities map[string]struct{}
 }
 
+// routedClaim identifies one credential's claim on one target at one priority.
+// The same credential under another target or priority is a separate route.
+type routedClaim struct {
+	identity string
+	target   routedTargetKey
+	priority int
+}
+
 type routedTierBuilder struct {
 	targets []routedTarget
 	outages map[routedTargetKey]*routedOutage
-	counted map[string]struct{}
+	counted map[routedClaim]struct{}
 }
 
 // computeRoutedTiers starts from configuration, so a backend CPA cannot route to
@@ -89,7 +97,7 @@ type routedTierBuilder struct {
 func computeRoutedTiers(inventory cpa.ConnectedInventory) []connectedRoutedTier {
 	tiers := make([]connectedRoutedTier, 0, len(connectedTierAliases))
 	for _, alias := range connectedTierAliases {
-		builder := &routedTierBuilder{outages: map[routedTargetKey]*routedOutage{}, counted: map[string]struct{}{}}
+		builder := &routedTierBuilder{outages: map[routedTargetKey]*routedOutage{}, counted: map[routedClaim]struct{}{}}
 		builder.addOAuth(alias, inventory)
 		builder.addProviderGroups(alias, inventory.ProviderGroups)
 		tiers = append(tiers, connectedRoutedTier{Alias: alias, Backends: builder.backends()})
@@ -112,10 +120,20 @@ func (b *routedTierBuilder) addOAuth(alias string, inventory cpa.ConnectedInvent
 	for _, auth := range inventory.Auths {
 		channel := strings.ToLower(strings.TrimSpace(auth.Provider))
 		logins[channel] = append(logins[channel], auth)
+		if _, ok := configured[channel]; ok {
+			continue
+		}
 		// A login can register the alias with no configured target (per-login
 		// override or a native model), which leaves the upstream model unknown.
-		if _, ok := configured[channel]; !ok && loginOutageReason(alias, auth) == "" {
-			b.addEligible(auth.Provider, nil, credentialKey(auth.AuthIndex, auth.ID), weightOrDefault(auth.Weight), priorityOrZero(auth.Priority))
+		identity := credentialKey(auth.AuthIndex, auth.ID)
+		outage := loginOutageReason(alias, auth)
+		if outage == "" {
+			b.addEligible(auth.Provider, nil, identity, weightOrDefault(auth.Weight), priorityOrZero(auth.Priority))
+			continue
+		}
+		if registersAlias(alias, auth) {
+			priority := priorityOrZero(auth.Priority)
+			b.addOutage(auth.Provider, []string{""}, outage, &priority, []string{identity})
 		}
 	}
 	for channel, entries := range configured {
@@ -197,18 +215,26 @@ func loginOutageReason(alias string, auth cpa.InventoryAuth) connectedBackendRea
 	if auth.Disabled {
 		return connectedReasonDisabled
 	}
-	for _, model := range auth.Models {
-		if model != alias {
-			continue
-		}
-		// Applies under every CPA strategy: shares are defined by weights, and
-		// the page warns when the strategy is not weighted.
-		if weightOrDefault(auth.Weight) <= 0 {
-			return connectedReasonZeroWeight
-		}
-		return ""
+	if !registersAlias(alias, auth) {
+		return connectedReasonNotRegistered
 	}
-	return connectedReasonNotRegistered
+	// Applies under every CPA strategy: shares are defined by weights, and
+	// the page warns when the strategy is not weighted.
+	if weightOrDefault(auth.Weight) <= 0 {
+		return connectedReasonZeroWeight
+	}
+	return ""
+}
+
+// registersAlias matches models the way CPA matches requested names: ignoring
+// case and surrounding space.
+func registersAlias(alias string, auth cpa.InventoryAuth) bool {
+	for _, model := range auth.Models {
+		if tierAliasMatches(model, alias) {
+			return true
+		}
+	}
+	return false
 }
 
 // addProviderGroups evaluates every key with its own settings, merged over the
@@ -219,6 +245,9 @@ func (b *routedTierBuilder) addProviderGroups(alias string, groups []cpa.Invento
 	labels := providerGroupLabels(groups)
 	for index, group := range groups {
 		rotates := group.Type == connectedOpenAICompatibilityType
+		// A group with neither keys nor an auth index has no credential in CPA, so
+		// nothing can route through it unless it is OpenAI-compatible.
+		noCredential := !rotates && len(group.Keys) == 0 && group.AuthIndex == ""
 		for position, member := range groupMembers(group, index) {
 			models, excluded, level := group.Models, group.ExcludedModels, priorityOrZero(group.Priority)
 			if rotates {
@@ -241,6 +270,9 @@ func (b *routedTierBuilder) addProviderGroups(alias string, groups []cpa.Invento
 			}
 			weight := weightOrDefault(member.weight)
 			identities := []string{member.identity}
+			if noCredential {
+				identities = nil
+			}
 			switch {
 			case group.Disabled:
 				b.addOutage(labels[index], names.used, connectedReasonDisabled, &level, identities)
@@ -248,6 +280,8 @@ func (b *routedTierBuilder) addProviderGroups(alias string, groups []cpa.Invento
 				b.addOutage(labels[index], names.used, connectedReasonNotRegistered, &level, identities)
 			case weight <= 0:
 				b.addOutage(labels[index], names.used, connectedReasonZeroWeight, &level, identities)
+			case noCredential:
+				b.addOutage(labels[index], names.used, connectedReasonNoLogin, &level, identities)
 			default:
 				b.addEligible(labels[index], names.used, member.identity, weight, level)
 			}
@@ -261,7 +295,8 @@ func aliasedTargetNames(alias string, models []cpa.InventoryModelAlias, rotates 
 	var names []string
 	winner := -1
 	for _, model := range models {
-		if !tierAliasMatches(model.Alias, alias) {
+		// An entry without an alias is published under its own name.
+		if !tierAliasMatches(model.Alias, alias) && !(model.Alias == "" && tierAliasMatches(model.Name, alias)) {
 			continue
 		}
 		if winner < 0 && model.Name != "" {
@@ -309,19 +344,22 @@ func modelExcluded(model string, patterns []string) bool {
 
 // addEligible records one credential's claim. Its weight splits across the
 // names, which are several only for a rotating credential. No name means the
-// upstream model is unknown.
+// upstream model is unknown. A claim already recorded for the same target and
+// priority counts once, so a credential listed twice does not gain weight.
 func (b *routedTierBuilder) addEligible(provider string, names []string, identity string, weight float64, priority int) {
-	if _, duplicate := b.counted[identity]; duplicate {
-		weight = 0
-	}
-	b.counted[identity] = struct{}{}
 	if len(names) == 0 {
 		names = []string{""}
 	}
 	for _, name := range names {
+		key := routedTargetKey{provider: provider, model: name}
+		share := weight / float64(len(names))
+		claim := routedClaim{identity: identity, target: key, priority: priority}
+		if _, duplicate := b.counted[claim]; duplicate {
+			share = 0
+		}
+		b.counted[claim] = struct{}{}
 		b.targets = append(b.targets, routedTarget{
-			key: routedTargetKey{provider: provider, model: name}, identity: identity,
-			weight: weight / float64(len(names)), priority: priority,
+			key: key, identity: identity, weight: share, priority: priority,
 		})
 	}
 }

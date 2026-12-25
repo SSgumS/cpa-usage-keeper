@@ -8,13 +8,17 @@ import (
 
 func TestQuotaWindowCarriesDurationAndAllowlistedScope(t *testing.T) {
 	duration := int64(18000)
+	pseudonyms, err := NewPseudonymizer([]byte(strings.Repeat("w", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	account := pseudonymize(authQuotasItem{Windows: []authQuotasWindow{
 		{ID: "five_hour", Scope: "account", DurationSeconds: &duration},
 		{ID: "a", Scope: "model"},
 		{ID: "b", Scope: "model_pool", ScopeID: "private-scope-id"},
 		{ID: "c", Scope: "product"},
 		{ID: "d", Scope: "someone@example.com"},
-	}})
+	}}, pseudonyms)
 	for i, want := range []string{"account", "model", "model_pool", "product", ""} {
 		if account.Windows[i].Scope != want {
 			t.Fatalf("window %d scope = %q, want %q", i, account.Windows[i].Scope, want)

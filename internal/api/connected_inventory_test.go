@@ -38,7 +38,7 @@ func weightedInventory(groups ...cpa.InventoryProviderGroup) cpa.ConnectedInvent
 	return cpa.ConnectedInventory{ProviderGroups: groups, CPAStrategy: connectedCPAWeightedRoundRobin}
 }
 
-func tierBackendsFor(t *testing.T, snapshot connectedInventorySnapshot, alias string) []connectedTierBackend {
+func tierBackendsFor(t *testing.T, snapshot connectedInventorySnapshot, alias string) []connectedRoutedBackend {
 	t.Helper()
 	if snapshot.tiers == nil {
 		t.Fatalf("tiers omitted, want alias %q computed", alias)
@@ -150,7 +150,7 @@ func TestOtherTiersSurviveUndeterminableAlias(t *testing.T) {
 
 	snapshot := buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative)
 
-	if high := tierBackendsFor(t, snapshot, "high"); len(high) != 1 || high[0].Model != "" {
+	if high := tierBackendsFor(t, snapshot, "high"); len(high) != 2 || high[0].Model != "m1" || high[0].Share != 1 || high[1].Reason != connectedReasonShadowed {
 		t.Fatalf("high = %+v, want unresolved target", high)
 	}
 }
@@ -212,8 +212,12 @@ func TestOAuthAliasRegistrationAndUnresolvedTarget(t *testing.T) {
 	snapshot := buildTestConnectedSnapshot(inventory, "")
 	low := tierBackendsFor(t, snapshot, "low")
 	high := tierBackendsFor(t, snapshot, "high")
-	if len(low) != 1 || low[0].Model != "sonnet" || len(high) != 1 || high[0].Model != "" || len(tierBackendsFor(t, snapshot, "med")) != 0 {
+	if len(low) != 1 || low[0].Model != "sonnet" || len(high) != 1 || high[0].Model != "" {
 		t.Fatalf("unexpected registered alias shares: %+v", snapshot.tiers)
+	}
+	med := tierBackendsFor(t, snapshot, "med")
+	if len(med) != 1 || med[0].State != connectedBackendUnavailable || med[0].Reason != connectedReasonNotRegistered || med[0].Share != 0 {
+		t.Fatalf("med = %+v, want the unregistered target listed", med)
 	}
 }
 
@@ -320,5 +324,22 @@ func TestQuotaOnlyProviderDoesNotExposePrivateName(t *testing.T) {
 		if ambiguous || len(items) != 2 || items[0].Provider == "private-name" || items[1].Provider != "gemini" {
 			t.Fatalf("items=%+v ambiguous=%v", items, ambiguous)
 		}
+	}
+}
+
+func TestBackendsMadeIdenticalByLabelProtectionMerge(t *testing.T) {
+	inventory := weightedInventory(cpa.InventoryProviderGroup{
+		Type: connectedOpenAICompatibilityType,
+		Models: []cpa.InventoryModelAlias{
+			{Name: "a@example.com", Alias: "low"},
+			{Name: "b@example.com", Alias: "low"},
+		},
+		Keys: []cpa.InventoryProviderKey{{AuthIndex: "k1"}},
+	})
+
+	backends := tierBackendsFor(t, buildTestConnectedSnapshot(inventory, connectedRoutingStrategyCPANative), "low")
+
+	if len(backends) != 1 || backends[0].Model != "" || backends[0].Share != 1 || backends[0].Accounts != 1 {
+		t.Fatalf("backends = %+v, want one merged row", backends)
 	}
 }

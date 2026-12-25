@@ -281,6 +281,31 @@ recovery set and current installs remain upgradeable.
   controller offers neither action and says that no tested pair is recorded.
   Journal-directed recovery needs no pair only when the installed files match
   the current package.
+- **Direct upgrade.** The guided controller offers no upgrade in this build (see
+  Tested release pairs), so an installed keeper is updated with the release's own
+  scripts. From an elevated PowerShell 7, in a folder outside the installed
+  application and work-data folders that holds the release's Windows amd64 ZIP and
+  `checksums.txt`:
+
+  ```powershell
+  $zip = Join-Path (Get-Location) 'cpa-usage-keeper_<tag>_windows_amd64.zip'
+  $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+  Select-String -LiteralPath .\checksums.txt -SimpleMatch (Split-Path $zip -Leaf)
+  # Stop unless $sha equals the ZIP's row above.
+  Unblock-File -LiteralPath $zip
+  Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path (Get-Location) 'release') -Force
+  $bundle = Join-Path (Get-Location) 'release\cpa-usage-keeper_<tag>_windows_amd64\coworker-deploy'
+  & (Join-Path $bundle 'Upgrade-CoworkerKeeper.ps1') -KeeperZipPath $zip -KeeperSha256 $sha
+  ```
+
+  The upgrade saves the program, scripts and database as one recovery point, swaps
+  them, restarts, and runs the deployment checks. If a check fails, it returns to the
+  previous version with the saved database. If it is interrupted, run
+  `& (Join-Path $bundle 'Rollback-CoworkerKeeper.ps1') -RecoverInterrupted` from the
+  same `coworker-deploy` folder; it restores the saved set and completes the journal
+  only after `/readyz`. A later manual rollback needs `-RecoveryDir` to pick a point
+  other than the newest, and `-RestoreDatabase` only when the upgrade migrated the
+  schema, because that also restores the coworker database snapshot.
 
 - **Trust.** Verify the zip against the release `checksums.txt` before
   extracting. The release publishes `Start-CoworkerDeployment.ps1` beside the ZIP
