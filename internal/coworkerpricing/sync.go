@@ -3,6 +3,7 @@ package coworkerpricing
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"cpa-usage-keeper/internal/coworkerupstream"
@@ -23,6 +24,11 @@ type SyncRunner struct {
 	mainPairs func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)
 	// settlement runs after each successful snapshot replacement.
 	settlement func(ctx context.Context) error
+	// correction runs after a successful refresh of the Run loop only.
+	correction func(ctx context.Context) error
+	// mu keeps fetch, replace and settlement together: overlapping RefreshNow and Run calls
+	// could otherwise store an older answer over a newer one.
+	mu sync.Mutex
 }
 
 func NewSyncRunner(client *coworkerupstream.Client, store *SnapshotStore, interval time.Duration) *SyncRunner {
@@ -43,6 +49,36 @@ func (r *SyncRunner) SetSettlement(settle func(ctx context.Context) error) {
 	r.settlement = settle
 }
 
+// SetCorrection wires the one-time cost correction. RefreshNow never runs it, so it cannot use up
+// the bounded startup warmup, and it runs outside the refresh mutex.
+func (r *SyncRunner) SetCorrection(correct func(ctx context.Context) error) {
+	r.correction = correct
+}
+
+// SnapshotCoversLocalNames reports whether the stored snapshot answers for every requested name
+// found locally and in Main.
+func (r *SyncRunner) SnapshotCoversLocalNames(ctx context.Context) bool {
+	snapshot, found, err := r.store.Current()
+	if err != nil || !found {
+		return false
+	}
+	var items []coworkerupstream.EffectiveItem
+	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
+		return false
+	}
+	pairs, err := LocalPairs(ctx, r.store.DB(), r.mainPairs)
+	if err != nil {
+		logrus.WithError(err).Warn("local coworker pricing pair resolution failed")
+		return false
+	}
+	for _, pair := range pairs {
+		if _, ok := findEffectiveItem(items, pair.Model); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // RefreshNow performs one synchronous refresh before the background loop
 // starts. This is what makes insertion-time pricing honest on a cold install:
 // cost is computed once at insert and never rewritten, so backfill that ran
@@ -60,7 +96,11 @@ func (r *SyncRunner) Run(ctx context.Context) error {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
 	for {
-		r.refreshOnce(ctx)
+		if err := r.refreshOnce(ctx); err == nil && r.correction != nil {
+			if err := r.correction(ctx); err != nil && ctx.Err() == nil {
+				logrus.WithError(err).Warn("coworker cost correction failed; retrying on the next refresh")
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -86,10 +126,21 @@ func (r *SyncRunner) cachedPairs() ([]coworkerupstream.EffectivePair, error) {
 		logrus.Warn("cached coworker pricing pairs are malformed; rebuilding from local pairs")
 		return nil, nil
 	}
-	return pairs, nil
+	// Older snapshots hold provider-specific items; their names are asked once, without a provider.
+	seen := make(map[string]struct{}, len(pairs))
+	names := pairs[:0]
+	for _, pair := range pairs {
+		if _, exists := seen[pair.Model]; !exists {
+			seen[pair.Model] = struct{}{}
+			names = append(names, coworkerupstream.EffectivePair{Model: pair.Model})
+		}
+	}
+	return names, nil
 }
 
 func (r *SyncRunner) refreshOnce(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var db *gorm.DB
 	if r.store != nil {
 		db = r.store.DB()

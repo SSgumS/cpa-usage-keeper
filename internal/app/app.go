@@ -351,6 +351,14 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			refreshReadState()
 			return nil
 		})
+		corrector := coworkerpricing.NewCorrector(coworkerpricing.CorrectorOptions{
+			Store:      pricingSnapshotStore,
+			DB:         db,
+			Gate:       usageAggregationRunner,
+			StaleAfter: cfg.PricingStaleAfter,
+			AfterSlice: refreshReadState,
+		})
+		pricingSync.SetCorrection(corrector.Run)
 		// 主库在启动期可能缺席：打开器只创建惰性连接，同步调度器每轮重试；
 		// 路由装配与本地读取完全不依赖主库连接。
 		scheduler := coworkersync.NewSchedulerWithOpener(func(ctx context.Context) (*coworkersync.SourceReader, error) {
@@ -358,6 +366,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		}, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
 			WarmupPricing:      func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
 			AfterRound:         refreshReadState,
+			PricingCovers:      pricingSync.SnapshotCoversLocalNames,
 			Interval:           cfg.SyncInterval,
 			ReadOverlap:        cfg.SyncReadOverlap,
 			StaleAfter:         cfg.SyncStaleAfter,
@@ -370,13 +379,13 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		// 计价配对来自本地待定价/临时行与主库已有配对的并集：插入时计价
 		// 不可变，主库缺席时本地配对仍保证可对账行继续请求报价。
 		pricingSync.SetMainPairs(func(ctx context.Context) ([]coworkerupstream.EffectivePair, error) {
-			pairs, err := scheduler.DistinctProviderModels(ctx)
+			names, err := scheduler.DistinctRequestedNames(ctx)
 			if err != nil {
 				return nil, err
 			}
-			effective := make([]coworkerupstream.EffectivePair, 0, len(pairs))
-			for _, pair := range pairs {
-				effective = append(effective, coworkerupstream.EffectivePair{Provider: pair.Provider, Model: pair.Model})
+			effective := make([]coworkerupstream.EffectivePair, 0, len(names))
+			for _, name := range names {
+				effective = append(effective, coworkerupstream.EffectivePair{Model: name})
 			}
 			return effective, nil
 		})

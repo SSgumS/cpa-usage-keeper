@@ -258,7 +258,12 @@ func dedupeEffectivePairs(pairs []EffectivePair) []EffectivePair {
 	seen := make(map[string]struct{}, len(pairs))
 	out := make([]EffectivePair, 0, len(pairs))
 	for _, pair := range pairs {
-		normalized := EffectivePair{Provider: strings.TrimSpace(pair.Provider), Model: pair.Model}
+		// credit-manager trims both names before it answers and rejects a blank model, so send
+		// what it will echo: one odd name must not fail the whole round.
+		normalized := EffectivePair{Provider: strings.TrimSpace(pair.Provider), Model: strings.TrimSpace(pair.Model)}
+		if normalized.Model == "" {
+			continue
+		}
 		key := effectivePairKey(normalized.Provider, normalized.Model)
 		if _, exists := seen[key]; exists {
 			continue

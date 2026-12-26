@@ -17,6 +17,11 @@ import (
 const (
 	settlementPageSize = 1000
 	currentEventTable  = "usage_events"
+	// pricedEventColumns is every column that pricing and repricing read; settlement and correction
+	// share it because a column missing from it prices wrongly without an error.
+	pricedEventColumns = "id, provider, model, model_alias, executor_type, service_tier, " +
+		"input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, " +
+		"cost_usd, cost_available, cost_status, pricing_revision"
 )
 
 // AggregationGate is the pause/catch-up seam owned by the poller; settlement
@@ -109,7 +114,7 @@ func (s *Settler) Run(ctx context.Context) error {
 		if table != currentEventTable {
 			limit = math.MaxInt64
 		}
-		if err := s.settlePages(ctx, table, snapshot, items, limit, now); err != nil {
+		if err := s.settlePages(ctx, table, snapshot, items, limit); err != nil {
 			return err
 		}
 	}
@@ -137,15 +142,14 @@ func (s *Settler) hasCandidateRows(ctx context.Context) (bool, error) {
 }
 
 // settlePages reprices the open rows of one local event table up to and including maxID.
-func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapshot, items []coworkerupstream.EffectiveItem, maxID int64, now time.Time) error {
-	engine := &CostEngine{}
+func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapshot, items []coworkerupstream.EffectiveItem, maxID int64) error {
 	for afterID := int64(0); afterID < maxID; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var page []entities.UsageEvent
 		if err := s.db.Clauses(dbresolver.Read).WithContext(ctx).Table(table).
-			Select("id, provider, model, effective_service_tier, input_tokens, output_tokens, cached_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, cost_available, cost_status").
+			Select(pricedEventColumns).
 			Where("id > ? AND id <= ?", afterID, maxID).
 			Where("COALESCE(cost_status, '') IN ?", []string{CostStatusProvisional, CostStatusPending}).
 			Order("id ASC").Limit(settlementPageSize).Find(&page).Error; err != nil {
@@ -157,7 +161,7 @@ func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapsh
 		updates := make([]repository.CoworkerCostSettlement, 0, len(page))
 		for i := range page {
 			event := page[i]
-			cost, status := engine.costForItems(&event, items, snapshot.Revision, now)
+			cost, status := costForItems(&event, items)
 			update := repository.CoworkerCostSettlement{
 				EventID:    event.ID,
 				CostUSD:    0,
@@ -169,7 +173,7 @@ func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapsh
 				update.CostAvailable = true
 			}
 			if snapshot.Revision != "" {
-				revision := snapshot.Revision
+				revision := billedRevision(snapshot.Revision)
 				update.PricingRevision = &revision
 			}
 			updates = append(updates, update)
@@ -188,16 +192,13 @@ func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapsh
 // costForItems applies the fresh-answer matrix against decoded snapshot items:
 // a valid priced answer is final, a valid non-price answer (disabled/denied/
 // per_image/overflow) is unknown, and absence remains pending.
-func (e *CostEngine) costForItems(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem, revision string, now time.Time) (int64, string) {
-	item, ok := findEffectiveItem(items, event.Provider, event.Model)
-	if !ok {
+func costForItems(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem) (int64, string) {
+	cost, found, usable := priceEvent(event, items)
+	switch {
+	case !found:
 		return 0, CostStatusPending
+	case !usable:
+		return 0, CostStatusUnknown
 	}
-	if item.Allowed && item.Price != nil && item.Price.BillingMode != billingPerImage {
-		cost, usable := usableRateCost(event, item, tokenUsageOf(event))
-		if usable {
-			return cost, CostStatusFinal
-		}
-	}
-	return 0, CostStatusUnknown
+	return cost, CostStatusFinal
 }

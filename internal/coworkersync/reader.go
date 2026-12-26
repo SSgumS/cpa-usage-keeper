@@ -592,22 +592,13 @@ func (r *SourceReader) readMaxID(ctx context.Context, table string) (int64, erro
 	return maxID.Int64, nil
 }
 
-// ProviderModelPair is one distinct provider/model combination seen in the
-// source event tables; the pricing sync resolves exactly these pairs against
-// the credit-manager effective contract.
-type ProviderModelPair struct {
-	Provider string
-	Model    string
-}
-
-// ReadDistinctProviderModels returns the union of provider/model pairs across
-// active and archive lanes, most recent first. A non-positive limit returns
-// every distinct pair: pricing batches later in chunks of at most 1000, so a
-// truncating read here would silently drop older models from the union.
-// Reading from the source — not from coworker events — is mandatory:
-// insertion-time pricing is immutable, so pairs discovered only after events
-// were copied would leave the entire first backfill unpriced forever.
-func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int) ([]ProviderModelPair, error) {
+// ReadDistinctRequestedNames returns the model names clients asked for (model_alias, or model when
+// there is none) across active and archive lanes, most recent first. A non-positive limit returns
+// every name: pricing batches later in chunks of at most 1000, so a truncating read here would
+// silently drop older models from the union.
+// Reading from the source — not from coworker events — is mandatory: names discovered only after
+// events were copied would leave the entire first backfill unpriced.
+func (r *SourceReader) ReadDistinctRequestedNames(ctx context.Context, limit int) ([]string, error) {
 	if err := r.requireEventSchema(); err != nil {
 		return nil, err
 	}
@@ -620,28 +611,34 @@ func (r *SourceReader) ReadDistinctProviderModels(ctx context.Context, limit int
 		tables = append(tables, "usage_events_archive")
 	}
 	seen := make(map[string]bool)
-	var out []ProviderModelPair
+	var out []string
 	for _, table := range tables {
-		// 按 id 倒序取最近出现的配对：冷启动回填与新型号上线都只在最新事件里，
-		// 超过 1000 上限时截断最远历史而不是覆盖不到当前流量。
+		// model_alias is not part of the required source columns.
+		var aliasColumns int
+		if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'model_alias'`, table).Scan(&aliasColumns); err != nil {
+			return nil, fmt.Errorf("inspect %s columns: %w", table, err)
+		}
+		name := "COALESCE(model, '')"
+		if aliasColumns > 0 {
+			name = "COALESCE(NULLIF(TRIM(model_alias), ''), model, '')"
+		}
 		rows, err := r.db.QueryContext(ctx, fmt.Sprintf(
-			`SELECT COALESCE(provider, ''), COALESCE(model, ''), MAX(id) AS last_id FROM %s GROUP BY provider, model ORDER BY last_id DESC`, table))
+			`SELECT %s AS requested_name, MAX(id) AS last_id FROM %s GROUP BY requested_name ORDER BY last_id DESC`, name, table))
 		if err != nil {
-			return nil, fmt.Errorf("read distinct provider/model from %s: %w", table, err)
+			return nil, fmt.Errorf("read distinct requested names from %s: %w", table, err)
 		}
 		for rows.Next() {
-			var provider, model string
+			var requested string
 			var lastID int64
-			if err := rows.Scan(&provider, &model, &lastID); err != nil {
+			if err := rows.Scan(&requested, &lastID); err != nil {
 				rows.Close()
-				return nil, fmt.Errorf("scan provider/model pair: %w", err)
+				return nil, fmt.Errorf("scan requested name: %w", err)
 			}
-			key := provider + "\x00" + model
-			if seen[key] || model == "" {
+			if seen[requested] || requested == "" {
 				continue
 			}
-			seen[key] = true
-			out = append(out, ProviderModelPair{Provider: provider, Model: model})
+			seen[requested] = true
+			out = append(out, requested)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {

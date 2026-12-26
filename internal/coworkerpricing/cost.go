@@ -48,7 +48,7 @@ func (e *CostEngine) CostForEvent(event *entities.UsageEvent) (int64, string, st
 		return 0, CostStatusPending, ""
 	}
 	cost, status := e.costForSnapshot(event, snapshot, e.now())
-	return cost, status, snapshot.Revision
+	return cost, status, billedRevision(snapshot.Revision)
 }
 
 // costForSnapshot resolves one event against an already-loaded snapshot,
@@ -58,36 +58,42 @@ func (e *CostEngine) costForSnapshot(event *entities.UsageEvent, snapshot Snapsh
 	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
 		return 0, CostStatusPending
 	}
-	item, ok := findEffectiveItem(items, event.Provider, event.Model)
+	cost, found, usable := priceEvent(event, items)
 	if snapshot.Age(now) > e.staleAfter {
-		if !ok {
-			return 0, CostStatusPending
-		}
-		cost, usable := usableRateCost(event, item, tokenUsageOf(event))
-		if !usable {
+		if !found || !usable {
 			return 0, CostStatusPending
 		}
 		return cost, CostStatusProvisional
 	}
-	if !ok {
-		// Absence from a valid fresh answer means the pair was not asked yet.
+	if !found {
+		// Absence from a valid fresh answer means the name was not asked yet.
 		return 0, CostStatusPending
 	}
-	cost, usable := usableRateCost(event, item, tokenUsageOf(event))
 	if !usable {
 		return 0, CostStatusUnknown
 	}
 	return cost, CostStatusFinal
 }
 
-// usableRateCost returns a priced amount for an allowed item with an explicit
-// non-per-image price; per-image and arithmetic overflow are not honestly
-// priceable from the coworker event stream.
-func usableRateCost(event *entities.UsageEvent, item coworkerupstream.EffectiveItem, usage tokenUsage) (int64, bool) {
+// priceEvent prices one stored event as credit-manager billed it: by the requested name and from
+// the host counters. found reports whether items answer for that name at all.
+func priceEvent(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem) (cost int64, found, usable bool) {
+	name := requestedName(event)
+	item, found := findEffectiveItem(items, name)
+	if !found {
+		return 0, false, false
+	}
+	cost, usable = usableRateCost(item, rawUsageOf(event), name, event.ServiceTier)
+	return cost, true, usable
+}
+
+// usableRateCost returns a priced amount for an allowed item with an explicit price; a non-zero
+// per-image price (the event has no image count) and arithmetic overflow are not priceable.
+func usableRateCost(item coworkerupstream.EffectiveItem, usage tokenUsage, name, serviceTier string) (int64, bool) {
 	if !item.Allowed || item.Price == nil {
 		return 0, false
 	}
-	if item.Price.BillingMode == billingPerImage {
+	if item.Price.BillingMode == billingPerImage && item.Price.PerImage != 0 {
 		return 0, false
 	}
 	switch item.Status {
@@ -95,25 +101,21 @@ func usableRateCost(event *entities.UsageEvent, item coworkerupstream.EffectiveI
 	default:
 		return 0, false
 	}
-	price := selectTieredPrice(*item.Price, item.Tiers, usage, event.EffectiveServiceTier)
-	cost, overflow := costMicroUSD(usage, price, event.Model, event.Provider)
+	price := selectTieredPrice(*item.Price, item.Tiers, usage, serviceTier)
+	// credit-manager settles with an empty provider, so an unset mode follows the requested name.
+	cost, overflow := costMicroUSD(usage, price, name, "")
 	if overflow {
 		return 0, false
 	}
 	return cost, true
 }
 
-func findEffectiveItem(items []coworkerupstream.EffectiveItem, provider, model string) (coworkerupstream.EffectiveItem, bool) {
-	provider = strings.TrimSpace(provider)
+// findEffectiveItem matches by name only: credit-manager ignores the provider when it picks a rule.
+func findEffectiveItem(items []coworkerupstream.EffectiveItem, model string) (coworkerupstream.EffectiveItem, bool) {
+	// Items carry the names as they were asked, which is trimmed of all whitespace.
+	model = strings.TrimSpace(model)
 	for _, item := range items {
-		if item.Model == model && strings.TrimSpace(item.Provider) == provider {
-			return item, true
-		}
-	}
-	// Empty provider in the event matches the initial-settlement path meaning:
-	// contract pairs with empty provider apply.
-	for _, item := range items {
-		if item.Model == model && strings.TrimSpace(item.Provider) == "" {
+		if item.Model == model {
 			return item, true
 		}
 	}
@@ -122,16 +124,6 @@ func findEffectiveItem(items []coworkerupstream.EffectiveItem, provider, model s
 
 type tokenUsage struct {
 	input, output, cached, cacheRead, cacheCreation, images int64
-}
-
-func tokenUsageOf(event *entities.UsageEvent) tokenUsage {
-	return tokenUsage{
-		input:         event.InputTokens,
-		output:        event.OutputTokens,
-		cached:        event.CachedTokens,
-		cacheRead:     event.CacheReadTokens,
-		cacheCreation: event.CacheCreationTokens,
-	}
 }
 
 const (

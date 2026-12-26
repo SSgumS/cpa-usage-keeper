@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -250,7 +251,111 @@ func TestStaleSnapshotSurvivesRestart(t *testing.T) {
 	engine := NewCostEngine(restarted, 180*time.Second)
 	engine.now = func() time.Time { return fetchedAt.Add(time.Hour) }
 	cost, status, revision := engine.CostForEvent(&entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1_000_000})
-	if status != CostStatusProvisional || cost != 2_000_000 || revision != "sha256:before-restart" {
+	if status != CostStatusProvisional || cost != 2_000_000 || revision != "billed-v1:sha256:before-restart" {
 		t.Fatalf("restarted stale snapshot = cost=%d status=%q revision=%q, want provisional 2000000 at sha256:before-restart", cost, status, revision)
+	}
+}
+
+// Snapshots written by the previous version hold one item per provider; they are asked once by name.
+func TestSyncRefreshCollapsesCachedProviderPairs(t *testing.T) {
+	db := openSettlementDB(t)
+	store := NewSnapshotStore(db)
+	item := `"status":"priced","allowed":true,"rule_id":"r","price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}`
+	cached := []byte(`[{"provider":"anthropic","model":"m",` + item + `},{"provider":"openai","model":"m",` + item + `}]`)
+	if err := store.Replace("sha256:old", cached, time.Now()); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	var asked []coworkerupstream.EffectivePair
+	server, _ := echoPricingServer(t, func(int64) string { return "sha256:new" }, func(items []coworkerupstream.EffectivePair) []coworkerupstream.EffectivePair {
+		asked = items
+		return items
+	})
+	runner := NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Minute)
+	if err := runner.RefreshNow(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if want := []coworkerupstream.EffectivePair{{Model: "m"}}; !slices.Equal(asked, want) {
+		t.Fatalf("asked %v, want %v", asked, want)
+	}
+}
+
+// A slow earlier refresh must not replace the snapshot of a later one.
+func TestConcurrentRefreshesKeepTheNewerSnapshot(t *testing.T) {
+	store := NewSnapshotStore(openSettlementDB(t))
+	arrived := make(chan struct{})
+	server, _ := echoPricingServer(t, func(request int64) string {
+		if request == 1 {
+			close(arrived)
+			time.Sleep(200 * time.Millisecond)
+		}
+		return fmt.Sprintf("sha256:%d", request)
+	}, nil)
+	runner := NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Minute)
+	first := make(chan error, 1)
+	go func() { first <- runner.RefreshNow(context.Background()) }()
+	<-arrived
+	if err := runner.RefreshNow(context.Background()); err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	snapshot, _, err := store.Current()
+	if err != nil || snapshot.Revision != "sha256:2" {
+		t.Fatalf("revision = %q err=%v, want sha256:2", snapshot.Revision, err)
+	}
+}
+
+// The startup warmup calls RefreshNow, so only the Run loop may run the correction.
+func TestCorrectionRunsFromTheRunLoopOnly(t *testing.T) {
+	store := NewSnapshotStore(openSettlementDB(t))
+	server, _ := echoPricingServer(t, func(int64) string { return "sha256:1" }, nil)
+	runner := NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Hour)
+	ran := make(chan struct{}, 2)
+	runner.SetCorrection(func(context.Context) error {
+		ran <- struct{}{}
+		return nil
+	})
+	if err := runner.RefreshNow(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("RefreshNow ran the correction")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Errorf("Run never ran the correction")
+	}
+	cancel()
+	<-done
+}
+
+// credit-manager trims names before it answers, so a name with other whitespace must not fail the
+// round's coverage check.
+func TestSyncRefreshAcceptsNamesWithSurroundingWhitespace(t *testing.T) {
+	db := openSettlementDB(t)
+	store := NewSnapshotStore(db)
+	server, _ := echoPricingServer(t, func(int64) string { return "sha256:trim" }, func(items []coworkerupstream.EffectivePair) []coworkerupstream.EffectivePair {
+		out := make([]coworkerupstream.EffectivePair, len(items))
+		for i, item := range items {
+			out[i] = coworkerupstream.EffectivePair{Provider: item.Provider, Model: strings.TrimSpace(item.Model)}
+		}
+		return out
+	})
+	runner := NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Minute)
+	runner.SetMainPairs(func(context.Context) ([]coworkerupstream.EffectivePair, error) {
+		return []coworkerupstream.EffectivePair{{Model: "odd\t"}, {Model: "odd"}, {Model: "\n"}}, nil
+	})
+	if err := runner.RefreshNow(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	engine := NewCostEngine(store, 180*time.Second)
+	alias := "odd\t"
+	if _, status, _ := engine.CostForEvent(&entities.UsageEvent{Model: "m", ModelAlias: &alias, InputTokens: 1}); status != CostStatusFinal {
+		t.Fatalf("status = %q, want final", status)
 	}
 }

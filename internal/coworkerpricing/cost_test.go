@@ -121,7 +121,7 @@ func TestCostEngineStaleBoundaryDeterministic(t *testing.T) {
 	fresh := engineWithSnapshot(t, "sha256:fresh", pricedItemsJSON(t, 1_000_000), fixedNow.Add(-180*time.Second))
 	fresh.now = func() time.Time { return fixedNow }
 	cost, status, revision := fresh.CostForEvent(event)
-	if status != CostStatusFinal || cost != 1000 || revision != "sha256:fresh" {
+	if status != CostStatusFinal || cost != 1000 || revision != "billed-v1:sha256:fresh" {
 		t.Fatalf("exactly 180 seconds old must still price: cost=%d status=%q revision=%q", cost, status, revision)
 	}
 
@@ -131,7 +131,7 @@ func TestCostEngineStaleBoundaryDeterministic(t *testing.T) {
 	if status != CostStatusProvisional || cost != 1000 {
 		t.Fatalf("older than 180 seconds must stay provisional at prior rate: cost=%d status=%q", cost, status)
 	}
-	if revision != "sha256:stale" {
+	if revision != "billed-v1:sha256:stale" {
 		t.Fatalf("stale snapshot revision must still be recorded, got %q", revision)
 	}
 }
@@ -148,7 +148,7 @@ func TestCostEngineUnavailableCases(t *testing.T) {
 
 	engine = engineWithSnapshot(t, "sha256:rev", pricedItemsJSON(t, 1_000_000), time.Now())
 	unknown := &entities.UsageEvent{Provider: "openai", Model: "gpt-unknown", InputTokens: 1000}
-	if _, status, revision := engine.CostForEvent(unknown); status != CostStatusPending || revision != "sha256:rev" {
+	if _, status, revision := engine.CostForEvent(unknown); status != CostStatusPending || revision != "billed-v1:sha256:rev" {
 		t.Fatalf("absent model pair must stay pending with revision attached: status=%q revision=%q", status, revision)
 	}
 
@@ -164,7 +164,7 @@ func TestCostEngineUnavailableCases(t *testing.T) {
 	}
 	engine = engineWithSnapshot(t, "sha256:img", encoded, time.Now())
 	imageEvent := &entities.UsageEvent{Provider: "openai", Model: "gpt-image"}
-	if _, status, revision := engine.CostForEvent(imageEvent); status != CostStatusUnknown || revision != "sha256:img" {
+	if _, status, revision := engine.CostForEvent(imageEvent); status != CostStatusUnknown || revision != "billed-v1:sha256:img" {
 		t.Fatalf("per-image events cannot be honestly priced without image counts: status=%q revision=%q", status, revision)
 	}
 }
@@ -181,7 +181,7 @@ func TestRevisionChangeRefreshesSnapshotWithoutRewritingHistory(t *testing.T) {
 	event := &entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1000}
 
 	costBefore, statusBefore, revisionBefore := engine.CostForEvent(event)
-	if statusBefore != CostStatusFinal || revisionBefore != "sha256:rev1" {
+	if statusBefore != CostStatusFinal || revisionBefore != "billed-v1:sha256:rev1" {
 		t.Fatalf("rev1 pricing failed: cost=%d status=%q revision=%q", costBefore, statusBefore, revisionBefore)
 	}
 
@@ -189,13 +189,13 @@ func TestRevisionChangeRefreshesSnapshotWithoutRewritingHistory(t *testing.T) {
 		t.Fatalf("replace rev2: %v", err)
 	}
 	costAfter, statusAfter, revisionAfter := engine.CostForEvent(event)
-	if statusAfter != CostStatusFinal || revisionAfter != "sha256:rev2" {
+	if statusAfter != CostStatusFinal || revisionAfter != "billed-v1:sha256:rev2" {
 		t.Fatalf("rev2 pricing failed: cost=%d status=%q revision=%q", costAfter, statusAfter, revisionAfter)
 	}
 	if costAfter != 2*costBefore {
 		t.Fatalf("new snapshot must price new events with new rates: before=%d after=%d", costBefore, costAfter)
 	}
-	if costBefore != 1000 || revisionBefore != "sha256:rev1" {
+	if costBefore != 1000 || revisionBefore != "billed-v1:sha256:rev1" {
 		t.Fatalf("previously computed cost and revision are immutable: cost=%d revision=%q", costBefore, revisionBefore)
 	}
 	snapshot, found, err := store.Current()
@@ -256,7 +256,7 @@ func (s *effectivePricingServer) handler() http.Handler {
 }
 
 func completeEffectiveBody(revision string, inputPrice int64) string {
-	return fmt.Sprintf(`{"revision":%q,"items":[{"provider":"anthropic","model":"claude-test","status":"priced","allowed":true,"rule_id":"rule-1","price":{"input":%d,"output":%d,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`, revision, inputPrice, inputPrice)
+	return fmt.Sprintf(`{"revision":%q,"items":[{"provider":"","model":"claude-test","status":"priced","allowed":true,"rule_id":"rule-1","price":{"input":%d,"output":%d,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`, revision, inputPrice, inputPrice)
 }
 
 func runRefresh(t *testing.T, store *SnapshotStore, upstream *httptest.Server) {
@@ -293,10 +293,10 @@ func TestFailedOrMalformedFetchRetainsPreviousSnapshot(t *testing.T) {
 	assertRetained("upstream 500")
 
 	upstream.status = http.StatusOK
-	upstream.body = `{"revision":"sha256:broken","items":[{"provider":"anthropic","model":"claude-test","status":"priced","allowed":true}]}`
+	upstream.body = `{"revision":"sha256:broken","items":[{"provider":"","model":"claude-test","status":"priced","allowed":true}]}`
 	assertRetained("priced item missing price")
 
-	upstream.body = `{"revision":"sha256:broken","items":[{"provider":"anthropic","model":"claude-test","status":"mystery","allowed":true,"price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
+	upstream.body = `{"revision":"sha256:broken","items":[{"provider":"","model":"claude-test","status":"mystery","allowed":true,"price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
 	assertRetained("unknown status")
 
 	upstream.body = `{"items":[]}`
@@ -326,7 +326,7 @@ func TestDefaultPricedRuleIDNullContract(t *testing.T) {
 	server := httptest.NewServer(upstream.handler())
 	t.Cleanup(server.Close)
 
-	upstream.body = `{"revision":"sha256:drift","items":[{"provider":"anthropic","model":"claude-test","status":"default_priced","allowed":true,"rule_id":"rule-9","price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
+	upstream.body = `{"revision":"sha256:drift","items":[{"provider":"","model":"claude-test","status":"default_priced","allowed":true,"rule_id":"rule-9","price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
 	runRefresh(t, store, server)
 	if _, found, err := store.Current(); err != nil || found {
 		t.Fatalf("default_priced with rule_id must fail the round: found=%v err=%v", found, err)
@@ -336,7 +336,7 @@ func TestDefaultPricedRuleIDNullContract(t *testing.T) {
 	if err := store.Replace("sha256:previous", pricedItemsJSON(t, 1_000_000), time.Now()); err != nil {
 		t.Fatalf("seed previous snapshot: %v", err)
 	}
-	upstream.body = `{"revision":"sha256:default","items":[{"provider":"anthropic","model":"claude-test","status":"default_priced","allowed":true,"rule_id":null,"price":{"input":1000000,"output":1000000,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
+	upstream.body = `{"revision":"sha256:default","items":[{"provider":"","model":"claude-test","status":"default_priced","allowed":true,"rule_id":null,"price":{"input":1000000,"output":1000000,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`
 	runRefresh(t, store, server)
 	snapshot, found, err := store.Current()
 	if err != nil || !found || snapshot.Revision != "sha256:default" {
@@ -345,7 +345,7 @@ func TestDefaultPricedRuleIDNullContract(t *testing.T) {
 
 	engine := NewCostEngine(store, 180*time.Second)
 	cost, status, revision := engine.CostForEvent(&entities.UsageEvent{Provider: "anthropic", Model: "claude-test", InputTokens: 1000})
-	if status != CostStatusFinal || cost != 1000 || revision != "sha256:default" {
+	if status != CostStatusFinal || cost != 1000 || revision != "billed-v1:sha256:default" {
 		t.Fatalf("default card must price events: cost=%d status=%q revision=%q", cost, status, revision)
 	}
 }
@@ -370,5 +370,70 @@ func TestStoreReplaceRejectsIncompleteShape(t *testing.T) {
 	}
 	if _, found, err := store.Current(); err != nil || found {
 		t.Fatalf("rejected candidates must leave store empty: found=%v err=%v", found, err)
+	}
+}
+
+func TestCostEngineBilledUsage(t *testing.T) {
+	const usd = 1_000_000
+	alias := "xhigh"
+	rate := coworkerupstream.EffectivePriceDimensions{Input: 10 * usd, Output: 20 * usd, CacheRead: 1 * usd, CacheCreation: 2 * usd, AccountingMode: accountingInputExcludesCache}
+	item := func(model string, price coworkerupstream.EffectivePriceDimensions, tiers ...coworkerupstream.EffectiveTier) coworkerupstream.EffectiveItem {
+		return coworkerupstream.EffectiveItem{Model: model, Status: "priced", Allowed: true, Price: &price, Tiers: tiers}
+	}
+	noMode := rate
+	noMode.AccountingMode = ""
+	items := []coworkerupstream.EffectiveItem{
+		item("claude-opus-5-5", coworkerupstream.EffectivePriceDimensions{Input: 4 * usd}),
+		item("xhigh", rate),
+		item("tiered", rate, coworkerupstream.EffectiveTier{Kind: "context", Threshold: 1000, Price: coworkerupstream.EffectivePriceDimensions{Input: 100 * usd}}),
+		item("high", rate),
+		item("plain", noMode),
+		item("svc", rate, coworkerupstream.EffectiveTier{Kind: "service", Service: "priority", Price: coworkerupstream.EffectivePriceDimensions{Input: 50 * usd}}),
+		item("free-image", coworkerupstream.EffectivePriceDimensions{BillingMode: billingPerImage}),
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		t.Fatalf("encode items: %v", err)
+	}
+	engine := engineWithSnapshot(t, "sha256:billed", encoded, time.Now())
+	claude := func(model string, input, read, creation int64) entities.UsageEvent {
+		return entities.UsageEvent{Provider: "claude", ExecutorType: "ClaudeExecutor", Model: model,
+			InputTokens: input + read + creation, CachedTokens: read, CacheReadTokens: read, CacheCreationTokens: creation}
+	}
+	aliased := claude("claude-opus-5-5", 100, 0, 0)
+	aliased.ModelAlias = &alias
+	codex := entities.UsageEvent{Provider: "codex", ExecutorType: "CodexExecutor", Model: "high", InputTokens: 100, CachedTokens: 40, CacheReadTokens: 40}
+	upstreamClaude := claude("claude-x", 0, 0, 0)
+	plain := "plain"
+	upstreamClaude.ModelAlias, upstreamClaude.ExecutorType, upstreamClaude.Provider = &plain, "CodexExecutor", "claude"
+	upstreamClaude.InputTokens, upstreamClaude.CacheReadTokens, upstreamClaude.CachedTokens = 100, 40, 40
+	requestedTier := claude("svc", 100, 0, 0)
+	requestedTier.ServiceTier, requestedTier.EffectiveServiceTier = "priority", "default"
+	answeredTier := claude("svc", 100, 0, 0)
+	answeredTier.ServiceTier, answeredTier.EffectiveServiceTier = "default", "priority"
+	failed := claude("xhigh", 100, 0, 0)
+	failed.Failed = true
+
+	for name, tc := range map[string]struct {
+		event entities.UsageEvent
+		want  int64
+	}{
+		"read and creation charged once":         {claude("xhigh", 100, 300, 40), 1000 + 300 + 80},
+		"folded cache does not raise the tier":   {claude("tiered", 500, 600, 0), 500*100 + 600}, // raw context is 1100
+		"below the tier on raw usage":            {claude("tiered", 100, 500, 0), 1000 + 500},
+		"cache write only also billed as read":   {entities.UsageEvent{Provider: "claude", ExecutorType: "ClaudeExecutor", Model: "xhigh", InputTokens: 140, CacheCreationTokens: 40}, 1000 + 40 + 80},
+		"antigravity without reasoning":          {entities.UsageEvent{Provider: "antigravity", ExecutorType: "AntigravityExecutor", Model: "xhigh", OutputTokens: 57, ReasoningTokens: 50}, 140},
+		"alias picks the rule":                   {aliased, 1000},
+		"codex under excludes mode":              {codex, 1000 + 40},
+		"empty mode inferred from the requested": {upstreamClaude, 600 + 40},
+		"requested service tier":                 {requestedTier, 5000},
+		"answered service tier ignored":          {answeredTier, 1000},
+		"failed events priced":                   {failed, 1000},
+		"free per image":                         {entities.UsageEvent{Model: "free-image"}, 0},
+	} {
+		cost, status, revision := engine.CostForEvent(&tc.event)
+		if cost != tc.want || status != CostStatusFinal || revision != "billed-v1:sha256:billed" {
+			t.Errorf("%s: cost=%d status=%q revision=%q, want %d final", name, cost, status, revision, tc.want)
+		}
 	}
 }

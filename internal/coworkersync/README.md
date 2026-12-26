@@ -34,7 +34,7 @@ Main SQLite; web request paths read only Coworker SQLite (ref: DL-002).
   aggregated projection, or reconciliation deletes missing events, affected
   rollup buckets are repaired in the event transaction with aggregation paused.
   Repair includes old and new timestamps and is bounded to affected buckets.
-- Event cost history is immutable: replayed conflicts update only
+- Source replay never changes cost history: replayed conflicts update only
   source-mutable columns and never rewrite `cost_micro_usd`, the legacy
   aggregation-compatible `cost_usd` projection, `cost_available`, or
   `pricing_revision` (ref: DL-006). `cost_micro_usd` is the authoritative exact
@@ -137,6 +137,10 @@ inserts the moved events again and counts them twice. The automatic rollback of
 `Upgrade-CoworkerKeeper.ps1` restores the database itself; a rollback that keeps
 the current data does not.
 
+A newer build corrects stored costs once (see `internal/coworkerpricing`). A
+build without that correction keeps the corrected rows, writes new rows with its
+own formula, and the next upgrade corrects exactly those.
+
 ## Known limits
 
 - Live quota and inspection results exist only in main's memory. Quota cards show
@@ -170,5 +174,7 @@ startup and cleanup remove only marked staging directories (ref: DL-011).
 Security and historical correctness outrank availability: failed or partial
 rounds keep the last complete state and surface staleness through
 `sync_state` freshness instead of fabricating partial fresh data. Pricing
-warmup is a single bounded attempt (120s default); its failure is logged and
-does not block backfill or reconcile (ref: DL-006).
+warmup is a single bounded attempt (120s default), made before a backfill or
+reconcile and whenever the stored snapshot lacks a requested name found locally
+or in main, as after an upgrade; its failure is logged and
+does not block startup (ref: DL-006).

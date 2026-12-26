@@ -17,7 +17,9 @@ import (
 	keeperapp "cpa-usage-keeper/internal/app"
 	"cpa-usage-keeper/internal/config"
 	"cpa-usage-keeper/internal/coworkerpricing"
+	"cpa-usage-keeper/internal/coworkersync"
 	"cpa-usage-keeper/internal/entities"
+	"cpa-usage-keeper/internal/overview"
 	"cpa-usage-keeper/internal/quota"
 	"cpa-usage-keeper/internal/repository"
 )
@@ -571,7 +573,7 @@ func TestCoworkerSettlementReloadsRecentCache(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/credit-manager/pricing/effective") {
-			_, _ = io.WriteString(w, `{"revision":"sha256:settle","items":[{"provider":"anthropic","model":"claude-settle","status":"priced","allowed":true,"rule_id":"rule-1","price":{"input":4000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`)
+			_, _ = io.WriteString(w, `{"revision":"sha256:settle","items":[{"provider":"","model":"claude-settle","status":"priced","allowed":true,"rule_id":"rule-1","price":{"input":4000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -606,5 +608,167 @@ func TestCoworkerSettlementReloadsRecentCache(t *testing.T) {
 			t.Fatalf("recent cache never showed the settled cost: cached=%v events=%d", cached, len(events))
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A stored final row written by the previous formula is corrected by the Run loop and reaches the
+// recent cache.
+func TestCoworkerCorrectionReloadsRecentCache(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/credit-manager/pricing/effective") {
+			_, _ = io.WriteString(w, `{"revision":"sha256:settle","items":[{"provider":"","model":"claude-settle","status":"priced","allowed":true,"rule_id":"rule-1","price":{"input":4000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(upstream.Close)
+	cfg := coworkerResilienceConfig(t, upstream.URL)
+	cfg.SyncInterval = time.Hour
+
+	db, err := repository.OpenDatabase(cfg)
+	if err != nil {
+		t.Fatalf("open seed database: %v", err)
+	}
+	old, available, final := 9.0, true, coworkerpricing.CostStatusFinal
+	eventTime := time.Now().Add(-5 * time.Minute)
+	if err := db.Create(&entities.UsageEvent{EventKey: "settle-1", APIGroupKey: "key-a", Provider: "anthropic", Model: "claude-settle", AuthType: "oauth", AuthIndex: "idx-1",
+		Timestamp: eventTime, InputTokens: 1_000_000, TotalTokens: 1_000_000, CostUSD: &old, CostAvailable: &available, CostStatus: &final}).Error; err != nil {
+		t.Fatalf("seed final event: %v", err)
+	}
+	var seeded []entities.UsageEvent
+	if err := db.Find(&seeded).Error; err != nil {
+		t.Fatalf("load seeded events: %v", err)
+	}
+	hourly, daily, maxID, err := overview.BuildRows(seeded)
+	if err != nil {
+		t.Fatalf("build overview rows: %v", err)
+	}
+	if err := repository.ApplyUsageOverviewAggregationPage(context.Background(), db, 0, maxID, hourly, daily, time.Now()); err != nil {
+		t.Fatalf("seed overview: %v", err)
+	}
+	closeDatabasePoolTestDB(t, db)
+	cfg.AppPort = freeLoopbackPort(t)
+
+	app, baseURL, _ := startPricingRuntime(t, cfg)
+	waitPricingRuntimePhase(t, baseURL, "ready")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		events, cached := app.RecentUsageCache.EventsSince(eventTime.Add(-time.Minute), "")
+		if cached && len(events) == 1 && events[0].CostUSD != nil && *events[0].CostUSD == 4 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recent cache never showed the corrected cost: cached=%v events=%d", cached, len(events))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+type seedCost struct{}
+
+func (seedCost) CostForEvent(*entities.UsageEvent) (int64, string, string) {
+	return 1, coworkerpricing.CostStatusFinal, "billed-v1:seed"
+}
+
+// The stored snapshot of an upgraded install lacks requested names and no backfill is due, so only
+// the coverage check holds the first round back until prices are warm.
+func TestCoworkerUpgradeWarmsPricesBeforeTheFirstInsert(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/credit-manager/pricing/effective") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Items []struct {
+				Model string `json:"model"`
+			} `json:"items"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		parts := make([]string, 0, len(body.Items))
+		for _, item := range body.Items {
+			parts = append(parts, fmt.Sprintf(`{"provider":"","model":%q,"status":"priced","allowed":true,"rule_id":"r","price":{"input":1000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}`, item.Model))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"revision":"sha256:new","items":[`+strings.Join(parts, ",")+`]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	cfg := coworkerResilienceConfig(t, upstream.URL)
+	cfg.RequestTimeout = 30 * time.Second // the held pricing request must not time out
+	cfg.MainSQLitePath = filepath.Join(cfg.WorkDir, "main.db")
+	source := createResilienceSourceDB(t, cfg.MainSQLitePath)
+	if _, err := source.Exec(`ALTER TABLE usage_events ADD COLUMN model_alias TEXT`); err != nil {
+		t.Fatalf("add alias column: %v", err)
+	}
+	insertResilienceSourceEvent(t, source, 1, time.Now().Add(-10*time.Minute))
+
+	// The state the previous version leaves: backfill done and a snapshot of upstream names.
+	db, err := repository.OpenDatabase(cfg)
+	if err != nil {
+		t.Fatalf("open seed database: %v", err)
+	}
+	reader, err := coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
+	if err != nil {
+		t.Fatalf("open source: %v", err)
+	}
+	previous := coworkersync.NewScheduler(reader, db, seedCost{}, nil, coworkersync.SchedulerOptions{
+		Interval: time.Minute, ReadOverlap: 30 * time.Minute, StaleAfter: 15 * time.Minute, PageSize: 100, WorkDir: cfg.WorkDir,
+	})
+	if err := previous.RunRound(context.Background()); err != nil {
+		t.Fatalf("previous version round: %v", err)
+	}
+	if err := previous.Close(); err != nil {
+		t.Fatalf("close previous scheduler: %v", err)
+	}
+	old := []byte(`[{"provider":"anthropic","model":"claude-resilience","status":"priced","allowed":true,"price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`)
+	if err := coworkerpricing.NewSnapshotStore(db).Replace("sha256:old", old, time.Now()); err != nil {
+		t.Fatalf("seed old snapshot: %v", err)
+	}
+	closeDatabasePoolTestDB(t, db)
+	insertResilienceSourceEvent(t, source, 2, time.Now().Add(-5*time.Minute))
+	if _, err := source.Exec(`UPDATE usage_events SET model_alias = 'xhigh' WHERE id = 2`); err != nil {
+		t.Fatalf("set alias: %v", err)
+	}
+	cfg.AppPort = freeLoopbackPort(t)
+
+	_, baseURL, _ := startPricingRuntime(t, cfg)
+	waitPricingRuntimePhase(t, baseURL, "ready")
+	read, err := repository.OpenReadDatabase(cfg)
+	if err != nil {
+		t.Fatalf("open read database: %v", err)
+	}
+	t.Cleanup(func() { closeDatabasePoolTestDB(t, read) })
+	load := func() []entities.UsageEvent {
+		var rows []entities.UsageEvent
+		if err := read.Where("source_event_id = ?", 2).Find(&rows).Error; err != nil {
+			t.Fatalf("load event: %v", err)
+		}
+		return rows
+	}
+	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		if rows := load(); len(rows) != 0 {
+			t.Fatalf("row inserted as %v before prices were warm", *rows[0].CostStatus)
+		}
+	}
+	once.Do(func() { close(release) })
+	for until := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if rows := load(); len(rows) == 1 {
+			if *rows[0].CostStatus != coworkerpricing.CostStatusFinal || *rows[0].PricingRevision != "billed-v1:sha256:new" {
+				t.Fatalf("row = %v %v, want final at the new revision", *rows[0].CostStatus, rows[0].PricingRevision)
+			}
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatalf("row never arrived")
+		}
 	}
 }

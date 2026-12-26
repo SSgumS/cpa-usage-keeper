@@ -32,6 +32,7 @@ Read-only sync of events, keys, identities, quota observations and error events 
 | `beta09_upgrade_test.go` | In-place upgrade of a beta09 database; needs `BETA09_UPGRADE_DIR` | Verifying upgrade changes |
 | `continuity_test.go` | Restart, regressed source, reused ids, archive moves | Verifying continuity handling |
 | `source_outage_test.go` | Lazy source open, outage recovery, same-file guard, bounded warmup tests | Verifying source independence behavior |
+| `requested_names_test.go` | Requested names read from main, upgrade warmup and coverage check | Verifying which names are quoted and first pricing after an upgrade |
 | `staging_test.go` | Staging marker cleanup, free-space refusal, distinct-pair read tests | Verifying staging and pair-read behavior |
 | `load_test.go` | Backfill and busy-cycle load gate (rollout gate 1) | Running or tuning the quota load gate |
 | `phase0_contract_test.go` | Phase-0 snapshot contract proofs (identity stability, ledger, mapping) | Re-validating source assumptions |

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -391,6 +392,8 @@ func TestCostEngineStatusMatrix(t *testing.T) {
 		{"fresh disabled unknown", `[{"provider":"anthropic","model":"m","status":"disabled","allowed":false}]`, 0, "anthropic", "m", CostStatusUnknown, 0},
 		{"fresh absent pending", `[{"provider":"anthropic","model":"other","status":"priced","allowed":true,"price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`, 0, "anthropic", "m", CostStatusPending, 0},
 		{"stale priced provisional", `[{"provider":"anthropic","model":"m","status":"priced","allowed":true,"price":{"input":1000000,"output":1000000,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`, 181 * time.Second, "anthropic", "m", CostStatusProvisional, 1_000_000},
+		{"alias priced final", `[{"provider":"","model":"xhigh","status":"priced","allowed":true,"price":{"input":1000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`, 0, "anthropic", "m", CostStatusFinal, 1_000_000},
+		{"alias absent pending", `[{"provider":"","model":"m","status":"priced","allowed":true,"price":{"input":1000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`, 0, "anthropic", "m", CostStatusPending, 0},
 		{"stale absent pending", `[{"provider":"anthropic","model":"other","status":"priced","allowed":true,"price":{"input":1,"output":1,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`, 181 * time.Second, "anthropic", "m", CostStatusPending, 0},
 	}
 	for _, tc := range cases {
@@ -401,8 +404,13 @@ func TestCostEngineStatusMatrix(t *testing.T) {
 			}
 			engine := NewCostEngine(store, 180*time.Second)
 			engine.now = func() time.Time { return fixedNow }
-			cost, status, revision := engine.CostForEvent(&entities.UsageEvent{Provider: tc.provider, Model: tc.model, InputTokens: 1_000_000})
-			if status != tc.wantStatus || cost != tc.wantCost || revision != "sha256:rev" {
+			event := &entities.UsageEvent{Provider: tc.provider, Model: tc.model, InputTokens: 1_000_000}
+			if strings.HasPrefix(tc.name, "alias") {
+				alias := "xhigh"
+				event.ModelAlias = &alias
+			}
+			cost, status, revision := engine.CostForEvent(event)
+			if status != tc.wantStatus || cost != tc.wantCost || revision != "billed-v1:sha256:rev" {
 				t.Fatalf("got cost=%d status=%q revision=%q, want cost=%d status=%q", cost, status, revision, tc.wantCost, tc.wantStatus)
 			}
 		})
@@ -457,11 +465,11 @@ func TestLocalPairsOrdersByStatusThenRecencyWithoutOmissions(t *testing.T) {
 		t.Fatalf("local pairs: %v", err)
 	}
 	want := []coworkerupstream.EffectivePair{
-		{Provider: "openai", Model: "gpt-pending"},
-		{Provider: "anthropic", Model: "claude-prov"},
-		{Provider: "xai", Model: "grok"},
-		{Provider: "anthropic", Model: "claude-old"},
-		{Provider: "google", Model: "gemini"},
+		{Model: "gpt-pending"},
+		{Model: "claude-prov"},
+		{Model: "grok"},
+		{Model: "claude-old"},
+		{Model: "gemini"},
 	}
 	if len(pairs) != len(want) {
 		t.Fatalf("pairs = %v, want %v: no omissions or repeats", pairs, want)
@@ -541,10 +549,10 @@ func TestLocalPairsPutsCurrentEventsBeforeArchivedOnes(t *testing.T) {
 		t.Fatalf("local pairs: %v", err)
 	}
 	want := []coworkerupstream.EffectivePair{
-		{Provider: "xai", Model: "grok-archived"},
-		{Provider: "anthropic", Model: "claude-both"},
-		{Provider: "openai", Model: "gpt-current"},
-		{Provider: "google", Model: "gemini-archived"},
+		{Model: "grok-archived"},
+		{Model: "claude-both"},
+		{Model: "gpt-current"},
+		{Model: "gemini-archived"},
 	}
 	if !slices.Equal(pairs, want) {
 		t.Fatalf("pairs = %v, want %v", pairs, want)
@@ -560,5 +568,78 @@ func archiveSettlementEvents(t *testing.T, db *gorm.DB, condition string, value 
 	}
 	if err := db.Exec("DELETE FROM usage_events WHERE "+condition, value).Error; err != nil {
 		t.Fatalf("remove archived events: %v", err)
+	}
+}
+
+func TestLocalPairsGroupByRequestedName(t *testing.T) {
+	db := openSettlementDB(t)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	ids := []int64{
+		seedSettlementEvent(t, db, "xai", "upstream-archived", CostStatusFinal, 100, now),
+		seedSettlementEvent(t, db, "anthropic", "upstream-a", CostStatusFinal, 100, now.Add(time.Second)),
+		seedSettlementEvent(t, db, "openai", "upstream-b", CostStatusFinal, 100, now.Add(2*time.Second)),
+		seedSettlementEvent(t, db, "openai", "plain", CostStatusFinal, 100, now.Add(3*time.Second)),
+	}
+	for i, alias := range []string{"low", "xhigh", " xhigh ", "  "} {
+		if err := db.Model(&entities.UsageEvent{}).Where("id = ?", ids[i]).Update("model_alias", alias).Error; err != nil {
+			t.Fatalf("set alias: %v", err)
+		}
+	}
+	archiveSettlementEvents(t, db, "model = ?", "upstream-archived")
+
+	pairs, err := LocalPairs(context.Background(), db, nil)
+	if err != nil {
+		t.Fatalf("local pairs: %v", err)
+	}
+	want := []coworkerupstream.EffectivePair{{Model: "plain"}, {Model: "xhigh"}, {Model: "low"}}
+	if !slices.Equal(pairs, want) {
+		t.Fatalf("pairs = %v, want %v", pairs, want)
+	}
+}
+
+// Settlement reads stored rows through a column list; a missing column would price one handler
+// differently from the insert without any error.
+func TestSettlementPricesEveryHandlerAsInsertDoes(t *testing.T) {
+	db := openSettlementDB(t)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store := NewSnapshotStore(db)
+	rate := `"price":{"input":1000000,"output":3000000,"reasoning":0,"cached":0,"cache_read":7000000,"cache_creation":11000000,"accounting_mode":"input_excludes_cache"},"tiers":[{"kind":"service","service":"priority","price":{"input":13000000,"output":17000000,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]`
+	items := `[{"provider":"","model":"requested","status":"priced","allowed":true,` + rate + `}]`
+	if err := store.Replace("sha256:x", []byte(items), now); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	alias := "requested"
+	base := entities.UsageEvent{APIGroupKey: "key-a", Model: "upstream", ModelAlias: &alias, ServiceTier: "priority", Timestamp: now.Add(-time.Hour),
+		InputTokens: 1000, OutputTokens: 500, ReasoningTokens: 70, CachedTokens: 200, CacheReadTokens: 200, CacheCreationTokens: 30, TotalTokens: 1500}
+	engine := NewCostEngine(store, 180*time.Second)
+	engine.now = func() time.Time { return now }
+	want := map[int64]int64{}
+	for _, executor := range []string{"ClaudeExecutor", "GeminiExecutor", "AntigravityExecutor", "CodexExecutor", "KimiExecutor", "OpenAICompatExecutor", ""} {
+		event := base
+		event.ExecutorType, event.Provider, event.EventKey = executor, "claude", "handler-"+executor
+		cost, _, _ := engine.CostForEvent(&event)
+		zero, unavailable, pending := 0.0, false, CostStatusPending
+		event.CostUSD, event.CostAvailable, event.CostStatus = &zero, &unavailable, &pending
+		if err := db.Create(&event).Error; err != nil {
+			t.Fatalf("seed event: %v", err)
+		}
+		want[event.ID] = cost
+	}
+	var events []entities.UsageEvent
+	if err := db.Find(&events).Error; err != nil {
+		t.Fatalf("load events: %v", err)
+	}
+	seedOverviewForEvents(t, db, events, now)
+	settler := NewSettler(SettlerOptions{Store: store, DB: db, Gate: &fakeSettlementGate{}, StaleAfter: 180 * time.Second, Now: func() time.Time { return now }})
+	if err := settler.Run(context.Background()); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	if err := db.Order("id").Find(&events).Error; err != nil {
+		t.Fatalf("load events: %v", err)
+	}
+	for _, event := range events {
+		if event.CostMicroUSD == nil || *event.CostMicroUSD != want[event.ID] || event.PricingRevision == nil || *event.PricingRevision != "billed-v1:sha256:x" {
+			t.Errorf("executor %q settled %v (%v), insert price %d", event.ExecutorType, event.CostMicroUSD, event.PricingRevision, want[event.ID])
+		}
 	}
 }

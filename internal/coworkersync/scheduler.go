@@ -50,6 +50,7 @@ type Scheduler struct {
 	mainSQLitePath string
 	coworkerPath   string
 	warmupPricing  func(ctx context.Context) error
+	pricingCovers  func(ctx context.Context) bool
 	warmupTimeout  time.Duration
 	clock          func() time.Time
 	afterRound     func()
@@ -80,6 +81,9 @@ type SchedulerOptions struct {
 	// events are priced from a real snapshot. Insertion-time cost is immutable,
 	// so backfill that ran without a snapshot would stay unpriced forever.
 	WarmupPricing func(ctx context.Context) error
+	// PricingCovers reports whether the stored snapshot answers for every requested model name. A
+	// startup without backfill or reconcile warms up too when it does not, as after an upgrade.
+	PricingCovers func(ctx context.Context) bool
 	// WorkDir is the service-private data root; staging lives below it.
 	WorkDir string
 	// MainSQLitePath and CoworkerSQLitePath are compared on every source open
@@ -130,7 +134,8 @@ func NewSchedulerWithOpener(opener SourceOpener, db *gorm.DB, cost CostCalculato
 		interval: options.Interval, readOverlap: options.ReadOverlap,
 		staleAfter: options.StaleAfter, repairLookback: options.RepairLookback,
 		pageSize: options.PageSize, warmupPricing: options.WarmupPricing,
-		workDir: options.WorkDir, mainSQLitePath: options.MainSQLitePath,
+		pricingCovers: options.PricingCovers,
+		workDir:       options.WorkDir, mainSQLitePath: options.MainSQLitePath,
 		coworkerPath: options.CoworkerSQLitePath, warmupTimeout: options.PricingWarmupTimeout,
 		mainPath: options.MainSQLitePath,
 		leases:   map[*SourceReader]int{}, retired: map[*SourceReader]bool{},
@@ -553,7 +558,11 @@ func (s *Scheduler) runStartup(ctx context.Context, _ *SourceReader) error {
 	if err != nil {
 		return err
 	}
-	if (needsReconcile || needsBackfill) && s.warmupPricing != nil {
+	warmup := needsReconcile || needsBackfill
+	if !warmup && s.pricingCovers != nil {
+		warmup = !s.pricingCovers(ctx)
+	}
+	if warmup && s.warmupPricing != nil {
 		if err := s.runPricingWarmup(ctx); err != nil {
 			s.setErrorClass(ErrorClassPricing)
 			logrus.WithError(err).Warn("coworker pricing warmup failed; continuing startup data transfer")
@@ -1218,9 +1227,9 @@ func (s *Scheduler) markRepairCompleted(lookback time.Duration) error {
 		repairStateTable, now, AdapterVersion, int64(lookback), now).Error
 }
 
-// DistinctProviderModels exposes Main distinct provider/model pairs for the
+// DistinctRequestedNames exposes Main's distinct requested model names for the
 // pricing union; a closed or unavailable source returns ErrSourceUnavailable.
-func (s *Scheduler) DistinctProviderModels(ctx context.Context) ([]ProviderModelPair, error) {
+func (s *Scheduler) DistinctRequestedNames(ctx context.Context) ([]string, error) {
 	src := s.acquireSource()
 	if src == nil {
 		return nil, ErrSourceUnavailable
@@ -1230,11 +1239,11 @@ func (s *Scheduler) DistinctProviderModels(ctx context.Context) ([]ProviderModel
 	if err := src.ValidateSourceSchema(ctx); err != nil {
 		return nil, distinctPairsError(err)
 	}
-	pairs, err := src.ReadDistinctProviderModels(ctx, 0)
+	names, err := src.ReadDistinctRequestedNames(ctx, 0)
 	if err != nil {
 		return nil, distinctPairsError(err)
 	}
-	return pairs, nil
+	return names, nil
 }
 
 func distinctPairsError(err error) error {

@@ -581,9 +581,9 @@ Each coworker event carries `cost_status` beside `cost_available`:
 | `cost_status` | Amount | Meaning |
 | --- | --- | --- |
 | `final` | present | Priced from a fresh snapshot (`priced`, `default_priced`, `allowed_zero`, or an explicit zero) |
-| `unknown` | absent | A valid fresh answer says the model has no price (`disabled`, `denied`, `per_image`, or overflow) |
-| `provisional` | present at the last known rate | Snapshot is stale but still carries a priced item for the same provider and model |
-| `pending` | absent | The fresh snapshot lacks the pair, or there is no snapshot or usable prior rate |
+| `unknown` | absent | A valid fresh answer says the model has no price (`disabled`, `denied`, a non-zero `per_image`, or overflow) |
+| `provisional` | present at the last known rate | Snapshot is stale but still carries a priced item for the same requested model |
+| `pending` | absent | The fresh snapshot lacks the requested model, or there is no snapshot or usable prior rate |
 
 Legacy rows with `cost_status=NULL` derive `final` or `unknown` from
 `cost_available`.
@@ -596,12 +596,25 @@ previous snapshot is replaced only after all batches validate.
 
 After each successful snapshot replacement, settlement reprices only
 `provisional` and `pending` rows through a conditional update, so repeated
-sync rounds are no-ops and `final`/`unknown` rows never change. Priced rows
+sync rounds are no-ops and settlement never changes `final`/`unknown` rows. Priced rows
 become `final`; a valid answer without a price becomes `unknown`; rows still
 absent stay `pending`. The same transaction applies generic overview hourly
 and daily cost and unavailable-count deltas and marks affected quota cycles
 `cost_stale`, exactly once, under the aggregation runner pause and catch-up.
 Replayed source rows never write cost columns or `cost_status`.
+
+A cost is priced as Credit Manager billed it: by the model the client requested
+and from the raw host token counts.
+
+After an upgrade that changes the formula, the keeper corrects stored `final` and
+`unknown` rows once, after the settler, a slice per price refresh. Pages stay
+available and figures move from old to corrected, newest first; quota cards
+change at the end. A row whose price is now unavailable keeps its amount. The
+Keeper Logs page shows the start, the progress and a summary with USD before and
+after, so mention the changed totals to users. A rollback keeps corrected rows;
+rows the older build writes are corrected by the next upgrade, and
+`Rollback-CoworkerKeeper.ps1 -RestoreDatabase` brings back the old values, which
+the next upgrade corrects again.
 
 ## Offline login and key authority
 
