@@ -73,21 +73,21 @@ $script:ManagerRolledBackPrefix = 'Upgrade rolled back:'
 # recovered source release without asking for its ZIP.
 $script:ManagerTestedReleasePairs = @(
     [pscustomobject]@{
-        SourceTag       = 'v2.2.3-coworker-beta09'
-        TargetTag       = 'v2.2.3-coworker-beta10'
+        SourceTag       = 'v2.2.3-coworker-beta10'
+        TargetTag       = 'v2.2.3-coworker-beta11'
         SourceInventory = [ordered]@{
-            'cpa-usage-keeper.exe'                                = '931c38fa84b6633636e2030213429cfb17136bab68ef8588a19eeacefcf07a6b'
-            'coworker-deploy/CoworkerKeeper.Common.ps1'           = '57cdea7b2950d070733a0941fae340fd79843a048d775b5568c1e1f419fb701a'
+            'cpa-usage-keeper.exe'                                = 'bd00a947694d058a87c5592b80277784383900f0362cf2cd5f64d34df27cab79'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'           = 'a20fd909b37f1f6e0a5ef9c9bc4ded3f6b8b0dd1c8b1619897dfe6d8389e7259'
             'coworker-deploy/Register-CoworkerKeeperService.ps1'  = '9bb48ec4579638aae0c8f946e3709c8e79044f31ef2d7ba9aab8d59f35e9eea2'
             'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
             'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
             'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
-            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = 'ae12f581e41926a29d8391147dc519b23bb4bc37cf6ff5180f5b89f16286cdc4'
-            'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '2106875e2465311672d60ed13b1422dbe4d637911ce221de3c4d0d9b3ae9bca2'
+            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = '52b8b63b13e49acadcc7f7ba5f1a7749912b9afc61c0569dad327189500d355b'
+            'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '637d742202f7228978a8192633ba016dc3c321b25f505055f9fdff05a2f49f96'
             'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
             'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
             'coworker-deploy/Update-CreditManagerDll.ps1'         = '4a4a4356b326f3da0a7fdbfacca0c9e58ce13ec3cf67a26367c2e60d41697296'
-            'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
+            'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = '419948a091facbbfd867813667ddb47926b17c704e137679715ea9541da66273'
         }
     }
 )
