@@ -26,6 +26,8 @@ it('offers OIDC only on the enabled administrator tab and disables it during sub
   const props = { onPasswordSubmit: vi.fn(), onAPIKeySubmit: vi.fn(), onOIDCLogin: login, oidcEnabled: true };
   await act(async () => root.render(<LoginPage {...props} />));
   const oidcButton = () => [...container.querySelectorAll('button')].find((button) => button.textContent === 'auth.oidc_login_submit');
+  expect(oidcButton()).toBeUndefined();
+  await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === 'auth.admin_tab')!.click());
   expect(oidcButton()).toBeDefined();
   await act(async () => oidcButton()!.click());
   expect(login).toHaveBeenCalledTimes(1);

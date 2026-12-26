@@ -8,7 +8,7 @@ import { LoginPage } from '../LoginPage'
 
 const noop = async () => undefined
 
-describe('LoginPage API key tab', () => {
+describe('LoginPage tabs', () => {
   let container: HTMLDivElement
   let root: Root
 
@@ -26,6 +26,19 @@ describe('LoginPage API key tab', () => {
   })
 
   const tabLabels = () => Array.from(container.querySelectorAll('[role="tab"]')).map((tab) => tab.textContent?.trim())
+
+  const selectedTab = () => container.querySelector(`[role="tablist"][aria-label="${i18n.t('auth.login_method')}"] [aria-selected="true"]`)?.textContent?.trim()
+
+  it('opens on the coworker tab', async () => {
+    await act(async () => root.render(<LoginPage onPasswordSubmit={noop} onAPIKeySubmit={noop} onCoworkerKeySubmit={noop} />))
+    expect(selectedTab()).toBe(i18n.t('auth.coworker_tab'))
+  })
+
+  it('opens on the administrator tab when an administrator sign-in error must be shown', async () => {
+    await act(async () => root.render(<LoginPage adminError="sso denied" onPasswordSubmit={noop} onAPIKeySubmit={noop} onCoworkerKeySubmit={noop} />))
+    expect(selectedTab()).toBe(i18n.t('auth.admin_tab'))
+    expect(container.textContent).toContain('sso denied')
+  })
 
   it('offers the API key tab by default', async () => {
     await act(async () => root.render(<LoginPage onPasswordSubmit={noop} onAPIKeySubmit={noop} onCoworkerKeySubmit={noop} />))

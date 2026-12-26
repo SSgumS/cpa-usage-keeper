@@ -66,7 +66,8 @@ export function LoginPage({ loading = false, apiKeyLoginEnabled = true, oidcEnab
   const { t } = useTranslation();
   const theme = useThemeStore((state) => state.theme);
   const setTheme = useThemeStore((state) => state.setTheme);
-  const [mode, setMode] = useState<LoginMode>('admin');
+  // A failed single sign-on redirect arrives as adminError, which only the admin tab shows.
+  const [mode, setMode] = useState<LoginMode>(adminError ? 'admin' : 'coworker');
   const [password, setPassword] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [coworkerKey, setCoworkerKey] = useState('');
