@@ -1,27 +1,31 @@
 #!/usr/bin/env bash
 # Releases a coworker beta from WSL. Every gate must pass before the tag is pushed:
-# 1. bump and commit the KeeperVersion pin; this commit is the only one that can be tagged,
+# 1. bump and commit the KeeperVersion pin and the manager's tested pair (generated from the newest
+#    published source ZIP); this commit is the only one that can be tagged,
 # 2. run the Go and PowerShell tests on Linux,
 # 3. run the PowerShell suites on this machine's Windows as administrator, then rehearse the guided upgrade
-#    there with the real release ZIPs under a second service identity, and delete every temporary file,
+#    there from the newest published beta below the built version, with the real release ZIPs under a
+#    second service identity, and delete every temporary file,
 # 4. push coworker and the tag, then wait for the release run and check its files.
 # The release run repeats the full CI and publishes only if it passes, so no separate CI run is started.
 # A failed run is fixed, committed and run again with the same tag. Running it again on an already
 # tagged commit goes straight to the release run.
 # Nothing here asks for a click: it must work while the owner is away. Windows rights come from the
 # scheduled task that --setup registers once.
+# --test-only and --rehearse build the next beta in a temporary copy; the tracked pin stays.
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
 
 usage="usage: scripts/release-coworker.sh v2.M.P-coworker-betaNN | --test-only | --rehearse | --setup
   --test-only  Linux and Windows tests and the upgrade rehearsal; nothing is committed or published
-  --rehearse   only the upgrade rehearsal (real release ZIPs, second service identity, two elevated runs)
+  --rehearse   only the upgrade rehearsal (real release ZIPs, second service identity, one elevated run)
   --setup      register the elevated test task once (one administrator click)"
 pin_file=deploy/coworker/windows/CoworkerKeeper.Common.ps1
 suites=deploy/coworker/windows/tests/Invoke-CoworkerTests.ps1
 task=CpaCoworkerTests
-# Source releases of the rehearsal; keep in step with the manager's tested pairs.
-rehearsal_sources=(v2.2.3-coworker-beta09 v2.2.3-coworker-beta08)
+manager_file=deploy/coworker/windows/Manage-CoworkerKeeper.ps1
+# A rehearsal slower than this is warned about.
+rehearsal_target_seconds=480
 rehearsal_repo=https://github.com/SSgumS/cpa-usage-keeper
 rehearsal_cache=$HOME/.cache/cpa-coworker-rehearsal
 mingw=$HOME/.cache/cpa-mingw
@@ -41,7 +45,22 @@ case "${1:-}" in
 esac
 [[ $# -eq 1 ]] || die "$usage"
 
-win_powershell() { (cd /mnt/c && pwsh.exe -NoProfile "$@") | tr -d '\r'; }
+# WSL sometimes fails to start a Windows program ("accept4 failed 110"); nothing ran then, so retry.
+win_powershell() {
+  local out err attempt code
+  err=$(mktemp)
+  for attempt in 1 2 3 4 5; do
+    code=0
+    out=$(cd /mnt/c && pwsh.exe -NoProfile "$@" 2>"$err") || code=$?
+    if (( code == 0 )) && [[ -n $out ]]; then break; fi
+    grep -qF 'accept4 failed 110' "$err" <(printf '%s\n' "$out") || break
+    (( attempt == 5 )) || sleep $((attempt * 2))
+  done
+  cat "$err" >&2
+  rm -f "$err"
+  [[ -z $out ]] || printf '%s\n' "$out" | tr -d '\r'
+  return "$code"
+}
 task_exists() { (cd /mnt/c && schtasks.exe /query /tn "$task") >/dev/null 2>&1; }
 task_running() { (cd /mnt/c && schtasks.exe /query /tn "$task" /fo csv /nh) | grep -q '"Running"'; }
 
@@ -101,12 +120,45 @@ refuse_older_run() {
   [[ -z $other ]] || die "release run $other for an older $tag is still going; wait for it or cancel it"
 }
 
+# A published release and its checksum list, checked. A release published again keeps its name, so the
+# checksum list is read every run; the kept ZIP is used only while it matches.
+fetch_release() {
+  local tag_name=$1 out=$2 zip="cpa-usage-keeper_${1}_windows_amd64.zip" dir=$rehearsal_cache/$1
+  local url=$rehearsal_repo/releases/download/$1
+  mkdir -p "$dir" "$out"
+  curl -fsSL --retry 5 -o "$dir/checksums.txt.part" "$url/checksums.txt" ||
+    die "could not download checksums.txt of $tag_name"
+  mv "$dir/checksums.txt.part" "$dir/checksums.txt"
+  if ! (cd "$dir" && grep -F "  $zip" checksums.txt | sha256sum -c --status -) 2>/dev/null; then
+    curl -fsSL --retry 5 -o "$dir/$zip.part" "$url/$zip" || die "could not download $zip of $tag_name"
+    mv "$dir/$zip.part" "$dir/$zip"
+    (cd "$dir" && grep -F "  $zip" checksums.txt | sha256sum -c --quiet -) ||
+      die "$dir/$zip does not match its published checksum"
+  fi
+  cp "$dir/$zip" "$dir/checksums.txt" "$out/"
+}
+
+# Writes the version being built into a Common script and the tested pair into a manager script; the
+# pair's hashes come from the checksum-verified source ZIP in the given folder.
+set_version() {
+  local common=$1 manager=$2 source_dir=$3
+  [[ $(grep -c "^\$script:KeeperVersion = '" "$common") -eq 1 ]] || die "expected exactly one KeeperVersion pin in $common"
+  sed -i "s/^\(\$script:KeeperVersion = '\)[^']*'/\1$build_tag'/" "$common"
+  [[ $(sed -n "s/^\$script:KeeperVersion = '\([^']*\)'.*/\1/p" "$common") == "$build_tag" ]] || die 'the KeeperVersion pin was not updated'
+  PAIR_MANAGER=$(realpath "$manager") PAIR_ZIP=$source_dir/cpa-usage-keeper_${source_tag}_windows_amd64.zip \
+    PAIR_SOURCE=$source_tag PAIR_TARGET=$build_tag pwsh -NoProfile -Command '
+    $ErrorActionPreference = "Stop"
+    . ./scripts/CoworkerReleasePair.ps1
+    Set-CoworkerTestedReleasePair -ManagerPath $env:PAIR_MANAGER -SourceZip $env:PAIR_ZIP -SourceTag $env:PAIR_SOURCE -TargetTag $env:PAIR_TARGET' ||
+    die "could not write the tested pair from $source_tag"
+}
+
 # resume: 0 = full release, 1 = tag already on HEAD, 2 = already published from HEAD.
 resume=0
 step 'Preflight'
+command -v gh >/dev/null || die 'gh is not on PATH'
+slug=$(git remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')
 if (( ! test_only )); then
-  command -v gh >/dev/null || die 'gh is not on PATH'
-  slug=$(git remote get-url origin | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')
   [[ $(git branch --show-current) == coworker ]] || die 'check out the coworker branch first'
   [[ -z $(git status --porcelain) ]] || die 'commit or remove the uncommitted changes first'
   git fetch -q origin coworker
@@ -133,14 +185,30 @@ if (( ! resume )); then
   done
   task_exists || die "the $task scheduled task is missing; run: scripts/release-coworker.sh --setup (one administrator click)"
 
+  # The version being built and the source release of its upgrade.
+  published=$(published_tags) || die 'could not list the published releases'
+  selection=$(PUBLISHED=$published BUILD_TAG=$tag pwsh -NoProfile -Command '
+    $ErrorActionPreference = "Stop"
+    . ./scripts/CoworkerReleasePair.ps1
+    $selected = Get-CoworkerReleaseSelection -PublishedTags ($env:PUBLISHED -split "\n") -Tag $env:BUILD_TAG
+    "$($selected.Source) $($selected.Target)"') || die 'could not pick the source release'
+  read -r source_tag build_tag <<<"$selection"
+
   if (( ! test_only )); then
-    step "Pin KeeperVersion to $tag"
-    [[ $(pinned_version | wc -l) -eq 1 ]] || die "expected exactly one KeeperVersion pin in $pin_file"
-    if [[ $(pinned_version) != "$tag" ]]; then
-      sed -i "s/^\(\$script:KeeperVersion = '\)[^']*'/\1$tag'/" "$pin_file"
-      git commit -q -m "fix(deploy): bump coworker KeeperVersion pin to ${tag##*-}" "$pin_file"
+    step "Pin KeeperVersion to $tag, upgrading from $source_tag"
+    payload_source=$(mktemp -d)
+    # The pin and the pair are committed together or not changed at all, so the same command can run
+    # again. The preflight saw both files unchanged.
+    trap 'rm -rf "$payload_source"; git checkout -q HEAD -- "$pin_file" "$manager_file"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    fetch_release "$source_tag" "$payload_source"
+    set_version "$pin_file" "$manager_file" "$payload_source"
+    if ! git diff --quiet -- "$pin_file" "$manager_file"; then
+      git commit -q -m "fix(deploy): bump coworker KeeperVersion pin to ${tag##*-}" "$pin_file" "$manager_file"
     fi
-    [[ $(pinned_version) == "$tag" ]] || die 'the KeeperVersion pin was not updated'
+    rm -rf "$payload_source"
+    trap - EXIT INT TERM
   fi
 fi
 sha=$(git rev-parse HEAD)
@@ -182,25 +250,9 @@ ensure_mingw() {
   "$mingw_cc" --version >/dev/null || die 'the Windows cross compiler does not run'
 }
 
-# A published release and its checksum list, checked, kept between runs.
-fetch_release() {
-  local tag_name=$1 out=$2 zip="cpa-usage-keeper_${1}_windows_amd64.zip" dir=$rehearsal_cache/$1 file
-  mkdir -p "$dir" "$out"
-  for file in "$zip" checksums.txt; do
-    if [[ ! -s $dir/$file ]]; then
-      curl -fsSL --retry 5 -o "$dir/$file.part" "$rehearsal_repo/releases/download/$tag_name/$file" ||
-        die "could not download $file of $tag_name"
-      mv "$dir/$file.part" "$dir/$file"
-    fi
-  done
-  (cd "$dir" && grep -F "  $zip" checksums.txt | sha256sum -c --quiet -) ||
-    die "$dir/$zip does not match its published checksum"
-  cp "$dir/$zip" "$dir/checksums.txt" "$out/"
-}
-
 # The target release as the release job would pack it, built from the working tree.
 build_target() {
-  local version=$1 out=$2 base_zip=$3 build=$4
+  local version=$1 out=$2 base_zip=$3 build=$4 scripts=$5
   local name="cpa-usage-keeper_${version}_windows_amd64"
   step "Linux: cross-build $version"
   ensure_mingw
@@ -212,11 +264,11 @@ build_target() {
     go build -trimpath -ldflags="-s -w -X cpa-usage-keeper/internal/version.Version=${version}" -o "$build/cpa-usage-keeper.exe" ./cmd/server/main.go
   bash scripts/build-coworker-deploy-parser.sh "$build/coworker-deploy-parser.exe" >/dev/null
   mkdir -p "$out"
-  python3 - "$base_zip" "$out/$name.zip" "$name" "$build" <<'PY'
+  python3 - "$base_zip" "$out/$name.zip" "$name" "$build" "$scripts" <<'PY'
 import glob, hashlib, os, sys, zipfile
 
-base_path, out_path, name, build = sys.argv[1:]
-deploy = 'deploy/coworker/windows/'
+base_path, out_path, name, build, scripts = sys.argv[1:]
+deploy = scripts + '/'
 
 
 def read(path):
@@ -342,16 +394,15 @@ PY
 }
 
 rehearsal_prepare() {
-  local out=$1 version build tag_name
-  version=$(pinned_version)
-  grep -qE "TargetTag[[:space:]]*=[[:space:]]*'${version//./\\.}'" deploy/coworker/windows/Manage-CoworkerKeeper.ps1 ||
-    die "no tested pair targets $version; add it to the manager before releasing"
-  step 'Linux: published source releases'
-  for tag_name in "${rehearsal_sources[@]}"; do
-    fetch_release "$tag_name" "$out/${tag_name##*-}"
-  done
+  local out=$1 build
+  step "Linux: published source release $source_tag"
+  fetch_release "$source_tag" "$out/source"
+  # The deployment scripts of the target are copies that carry the version being built.
   build=$(mktemp -d)
-  build_target "$version" "$out/target" "$out/${rehearsal_sources[0]##*-}/cpa-usage-keeper_${rehearsal_sources[0]}_windows_amd64.zip" "$build"
+  mkdir "$build/scripts"
+  cp deploy/coworker/windows/*.ps1 "$build/scripts/"
+  set_version "$build/scripts/${pin_file##*/}" "$build/scripts/${manager_file##*/}" "$out/source"
+  build_target "$build_tag" "$out/target" "$out/source/cpa-usage-keeper_${source_tag}_windows_amd64.zip" "$build" "$build/scripts"
   build_main_database "$out" "$build"
   rm -rf "$build"
 }
@@ -361,7 +412,7 @@ check_event_counts() {
   python3 - "$1" "$2" "$3" <<'PY'
 import glob, os, sqlite3, sys
 
-main, out, part = sys.argv[1:]
+main, out, source = sys.argv[1:]
 
 
 def count(path):
@@ -374,9 +425,7 @@ def count(path):
 
 
 expected = count(main)
-names = [part + '-installed', part + '-upgraded']
-if part == 'beta09':
-    names += ['recovered-interruption', 'undone', 'recovered-refresh']
+names = [source + '-installed', source + '-upgraded', 'recovered-interruption', 'undone', 'recovered-refresh']
 bad = []
 for name in names:
     path = os.path.join(out, name + '.db')
@@ -386,7 +435,7 @@ for name in names:
 if expected == 0 or bad:
     print('FAIL event counts differ from %d: %s' % (expected, ', '.join(bad)))
     sys.exit(1)
-print('PASS event count %d kept in every %s scenario' % (expected, part))
+print('PASS event count %d kept in every scenario from %s' % (expected, source))
 PY
 }
 
@@ -403,7 +452,7 @@ windows_folder() {
 
   mkdir -p "$work"
   rm -rf "$work/src" "$work/payload" "$work/out" "$work/started" "$work/running" "$work/done" "$work/exit.txt" \
-    "$work/suites.log" "$work/suites.err" "$work/cleanup.log" "$work/part.txt"
+    "$work/suites.log" "$work/suites.err" "$work/cleanup.log"
   mkdir "$work/src"
   local file
   git ls-files -z -co --exclude-standard -- cmd scripts deploy .github |
@@ -428,10 +477,10 @@ run_windows() {
   cat "$work/suites.log" "$work/suites.err" "$work/cleanup.log" 2>/dev/null | tr -d '\r' >"$log_dir/windows-$label.log" || true
   result=$(cat "$work/exit.txt" 2>/dev/null | tr -d '\r\n' || true)
   if [[ -d $work/out ]]; then cp -r "$work/out" "$log_dir/out" || true; fi
-  if [[ $label == rehearsal-* && $result == 0 ]]; then
-    check_event_counts "$work/payload/main.db" "$log_dir/out" "${label#rehearsal-}" || result=1
+  if [[ $label == rehearsal && $result == 0 ]]; then
+    check_event_counts "$work/payload/main.db" "$log_dir/out" "${source_tag##*-}" || result=1
   fi
-  grep -E '^(PASS|WARN|FAIL)|^[[:space:]]+FAIL' "$log_dir/windows-$label.log" || true
+  grep -E '^(PASS|WARN|FAIL|TIME)|^[[:space:]]+FAIL' "$log_dir/windows-$label.log" || true
   [[ ! -e $work/t && ! -e $work/src ]] ||
     die "the elevated $label run (exit ${result:-unknown}) left temporary files in $work; logs: $log_dir"
   remove_windows_files
@@ -485,13 +534,12 @@ PS1
   run_windows suites 17
 }
 
-# One elevated run of the rehearsal: the sandbox of one source release.
-rehearse_part() {
-  local payload=$1 part=$2
-  step "Windows: upgrade rehearsal from $part (elevated scheduled task)"
+# The rehearsal is one elevated run.
+rehearse() {
+  local payload=$1
+  step "Windows: upgrade rehearsal from $source_tag (elevated scheduled task)"
   windows_folder
   cp -r "$payload" "$work/payload"
-  printf '%s' "$part" >"$work/part.txt"
 
   # 15 minutes for the rehearsal and 3 for the cleanup, inside the task's 20 minute limit. The cleanup-only
   # call always runs, so a hung or failed rehearsal does not leave its service behind.
@@ -516,9 +564,8 @@ try {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $temp -Force | Out-Null
     $env:TEMP = $env:TMP = $temp
-    $part = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'part.txt') -Raw
     $code = Start-Rehearsal -Log 'suites' -Milliseconds 900000 -Arguments @(
-        '-Part', $part, '-Payload', "`"$(Join-Path $PSScriptRoot 'payload')`"", '-Out', "`"$(Join-Path $PSScriptRoot 'out')`"")
+        '-Payload', "`"$(Join-Path $PSScriptRoot 'payload')`"", '-Out', "`"$(Join-Path $PSScriptRoot 'out')`"")
 }
 finally {
     $cleanup = Start-Rehearsal -Log 'cleanup' -Milliseconds 180000 -Arguments @('-CleanupOnly')
@@ -529,17 +576,20 @@ finally {
 }
 PS1
 
-  run_windows "rehearsal-$part" 21
+  run_windows rehearsal 21
 }
 
-# Two task runs keep each inside the task's limit. The first that fails stops the release.
 windows_rehearsal() {
-  local payload
+  local payload started=$SECONDS prepared total
   payload=$(mktemp -d)
   rehearsal_prepare "$payload"
-  rehearse_part "$payload" beta09
-  rehearse_part "$payload" beta08
+  prepared=$((SECONDS - started))
+  rehearse "$payload"
   rm -rf "$payload"
+  total=$((SECONDS - started))
+  printf 'TIME Linux preparation %ss\nTIME Windows run %ss\nTIME rehearsal total %ss\n' "$prepared" "$((total - prepared))" "$total"
+  (( total <= rehearsal_target_seconds )) ||
+    printf 'WARN the rehearsal took %ss, more than %ss\n' "$total" "$rehearsal_target_seconds"
 }
 
 local_tests() {

@@ -90,24 +90,6 @@ $script:ManagerTestedReleasePairs = @(
             'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
         }
     }
-    [pscustomobject]@{
-        SourceTag       = 'v2.2.3-coworker-beta08'
-        TargetTag       = 'v2.2.3-coworker-beta10'
-        SourceInventory = [ordered]@{
-            'cpa-usage-keeper.exe'                                = 'b84215be294ccd7c03ac46c62d47ad1c8b8b01c832a6a041cd3ce951340131d9'
-            'coworker-deploy/CoworkerKeeper.Common.ps1'           = 'c2e9aa2e3c1790796c14c16e65f7ca322c02087ac08cf2ea5426fca13712f983'
-            'coworker-deploy/Register-CoworkerKeeperService.ps1'  = '5199a9f5cdb4ea1972d87fb3902966abf66584c5af2c71880ed73bf5836bad5c'
-            'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
-            'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
-            'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
-            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = 'ae12f581e41926a29d8391147dc519b23bb4bc37cf6ff5180f5b89f16286cdc4'
-            'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '2106875e2465311672d60ed13b1422dbe4d637911ce221de3c4d0d9b3ae9bca2'
-            'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
-            'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
-            'coworker-deploy/Update-CreditManagerDll.ps1'         = '4a4a4356b326f3da0a7fdbfacca0c9e58ce13ec3cf67a26367c2e60d41697296'
-            'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
-        }
-    }
 )
 $script:CoworkerActiveLanguage = 'en'
 

@@ -274,20 +274,19 @@ recovery set and current installs remain upgradeable.
   default also covers a domain network. The direct CLI also keeps the
   `-ApproveIncumbentDirectoryRead` switch and the `-PurgeData -ConfirmPurge`
   guard, which also refuses a config root not named `.cpa-usage-keeper-coworker`. Operator installs go through the guided controller. Run scripts from the release, not from the install folder, where other users may be able to write.
-- **Tested release pairs.** The controller offers an upgrade only for a source
-  release listed in `$script:ManagerTestedReleasePairs` in
-  `Manage-CoworkerKeeper.ps1` with this package as its target. Each entry pins the
-  SHA-256 of the 12 installed files as the published source ZIP holds them, so the
-  operator supplies no old ZIP, tag or checksum list. This release upgrades
-  `v2.2.3-coworker-beta09` and `v2.2.3-coworker-beta08`. One changed byte in an
-  installed file refuses the upgrade before any write. There is no guided
-  rollback.
-  - **Adding the next pair.** Take the hashes from the published source ZIP
-    (never from git: ZIP scripts are CRLF), add the entry and its tag to
-    `rehearsal_sources` in `scripts/release-coworker.sh`, the two source tags in
-    `windows/tests/Rehearse-CoworkerUpgrade.ps1`, then run
-    `scripts/release-coworker.sh --rehearse`. A release fails until a pair
-    targets its `KeeperVersion`.
+- **Tested release pair.** The controller offers an upgrade only from the one
+  source release in `$script:ManagerTestedReleasePairs` in
+  `Manage-CoworkerKeeper.ps1`: the newest coworker release published before this
+  one. The entry pins the SHA-256 of the 12 installed files as the published
+  source ZIP holds them, so the operator supplies no old ZIP, tag or checksum
+  list. One changed byte in an installed file refuses the upgrade before any
+  write. There is no guided rollback.
+  - **Adding the next pair.** Nothing to do by hand.
+    `scripts/release-coworker.sh <tag>` picks the newest published beta below the
+    tag, checks its ZIP against the published checksum, writes the tags and hashes
+    into the entry (never from git: ZIP scripts are CRLF) and commits it with the
+    `KeeperVersion` pin. `--rehearse` and `--test-only` do the same for the next
+    beta in a temporary copy and leave the tracked files unchanged.
 - **Guided upgrade.** Choose "Upgrade Coworker Keeper", read the summary and type
   `UPGRADE`; nothing else is asked. The service must be running. The current
   version must pass every check before downtime, and free space must hold the
@@ -374,7 +373,11 @@ commits the pin, runs the tests on Linux and on the local Windows, and only then
 pushes `coworker` and the tag; the release run repeats the full CI before it
 publishes; betas skip only the container image build. Between the two, the elevated task rehearses the guided upgrade with
 the real release ZIPs under a second service identity (`--rehearse` runs only
-that) and checks that the live deployment did not change. Its service,
+that) and checks that the live deployment did not change. The rehearsal is one
+elevated run from the newest published beta below the version being built, with a
+15 minute limit; it prints the seconds of each phase and warns above 8 minutes in
+total. Its sandbox keeper syncs every 3 seconds after the install, and a source
+release without the bulk firewall lookup gets it in the rewritten copy. Its service,
 firewall rule, processes, listeners and folders must be gone afterwards. Only a
 rehearsal service profile that Windows still holds loaded is a warning, and a
 later run removes it once unloaded. The Windows run is elevated, because several checks execute only for

@@ -21,6 +21,7 @@ $windowsDir = Split-Path -Parent $PSScriptRoot
 $launcherPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\scripts\Start-CoworkerDeployment.ps1'))
 . $launcherPath
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
+. ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\scripts\CoworkerReleasePair.ps1')))
 . (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 $script:realPairs = @($script:ManagerTestedReleasePairs)
 $script:realInstallScript = ${function:Invoke-CoworkerInstallScript}
@@ -475,43 +476,66 @@ $upgradable = @{ ServiceRunning = $true; TrustState = 'Untrusted'; TrustReasonKe
 # Pinned release pairs
 # ---------------------------------------------------------------------------
 
-Check 'pinned pairs: beta09 and beta08 to beta10, each with the twelve published hashes' {
-    $common = @{
-        'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
-        'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
-        'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
-        'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = 'ae12f581e41926a29d8391147dc519b23bb4bc37cf6ff5180f5b89f16286cdc4'
-        'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '2106875e2465311672d60ed13b1422dbe4d637911ce221de3c4d0d9b3ae9bca2'
-        'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
-        'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
-        'coworker-deploy/Update-CreditManagerDll.ps1'         = '4a4a4356b326f3da0a7fdbfacca0c9e58ce13ec3cf67a26367c2e60d41697296'
-        'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
+Check 'pinned pairs: one pair with twelve hashes, its source older than its target' {
+    Expect ($script:realPairs.Count -eq 1) "pair count $($script:realPairs.Count)"
+    $pair = $script:realPairs[0]
+    Expect ($pair.SourceInventory.Count -eq 12) "the pair lists $($pair.SourceInventory.Count) files"
+    foreach ($key in (Get-CoworkerRequiredInventoryKeys)) {
+        Expect ([string]$pair.SourceInventory[$key] -cmatch '^[0-9a-f]{64}$') "no SHA-256 for $key"
     }
-    $different = @{
-        'v2.2.3-coworker-beta09' = @{
-            'cpa-usage-keeper.exe'                                  = '931c38fa84b6633636e2030213429cfb17136bab68ef8588a19eeacefcf07a6b'
-            'coworker-deploy/CoworkerKeeper.Common.ps1'             = '57cdea7b2950d070733a0941fae340fd79843a048d775b5568c1e1f419fb701a'
-            'coworker-deploy/Register-CoworkerKeeperService.ps1'    = '9bb48ec4579638aae0c8f946e3709c8e79044f31ef2d7ba9aab8d59f35e9eea2'
-        }
-        'v2.2.3-coworker-beta08' = @{
-            'cpa-usage-keeper.exe'                                  = 'b84215be294ccd7c03ac46c62d47ad1c8b8b01c832a6a041cd3ce951340131d9'
-            'coworker-deploy/CoworkerKeeper.Common.ps1'             = 'c2e9aa2e3c1790796c14c16e65f7ca322c02087ac08cf2ea5426fca13712f983'
-            'coworker-deploy/Register-CoworkerKeeperService.ps1'    = '5199a9f5cdb4ea1972d87fb3902966abf66584c5af2c71880ed73bf5836bad5c'
+    Expect ((Compare-CoworkerReleaseTag -Left $pair.SourceTag -Right $pair.TargetTag) -lt 0) "$($pair.SourceTag) is not older than $($pair.TargetTag)"
+    $release = ConvertTo-CoworkerPairRelease -Pair $pair
+    Expect ($release.Tag -ceq $pair.SourceTag -and @($release.Inventory).Count -eq 12) 'the release object is wrong'
+}
+
+Check 'release selection: the newest published coworker beta below the built version is the source' {
+    $published = @('v2.2.3-coworker-beta08', 'v2.2.3-coworker-beta10', 'v2.2.3-coworker-beta09', 'v2.2.2-coworker-beta99', 'v2.9.0-beta01')
+    $next = Get-CoworkerReleaseSelection -PublishedTags $published
+    Expect ($next.Target -ceq 'v2.2.3-coworker-beta11' -and $next.Source -ceq 'v2.2.3-coworker-beta10') "next: $($next.Source) to $($next.Target)"
+    $named = Get-CoworkerReleaseSelection -PublishedTags $published -Tag 'v2.2.3-coworker-beta10'
+    Expect ($named.Target -ceq 'v2.2.3-coworker-beta10' -and $named.Source -ceq 'v2.2.3-coworker-beta09') "named: $($named.Source) to $($named.Target)"
+    $newBase = Get-CoworkerReleaseSelection -PublishedTags $published -Tag 'v2.10.0-coworker-beta01'
+    Expect ($newBase.Source -ceq 'v2.2.3-coworker-beta10') "new base: $($newBase.Source)"
+    Expect-Throw { Get-CoworkerReleaseSelection -PublishedTags $published -Tag 'v2.2.2-coworker-beta01' } 'no published coworker beta below'
+    Expect-Throw { Get-CoworkerReleaseSelection -PublishedTags @('v2.9.0-beta01') } 'no published coworker beta'
+    Expect-Throw { Get-CoworkerReleaseSelection -PublishedTags @('v2.2.3-coworker-beta99') } 'no next beta'
+}
+
+Check 'pair generation: the single entry takes the tags and the hashes of the source ZIP' {
+    $work = Join-Path $script:holdRecordRoot 'pair'
+    New-Item -ItemType Directory -Path $work | Out-Null
+    $manager = Join-Path $work 'Manage-CoworkerKeeper.ps1'
+    Copy-Item -LiteralPath (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1') -Destination $manager
+    $before = [IO.File]::ReadAllText($manager)
+    $keys = @($script:realPairs[0].SourceInventory.Keys)
+    $zip = Join-Path $work 'source.zip'
+    $expected = @{}
+    $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
+    try {
+        foreach ($key in @($keys) + @('coworker-deploy/Manage-CoworkerKeeper.ps1', 'README.md')) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes("content of $key")
+            $stream = $archive.CreateEntry("top/$key").Open()
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            $expected[$key] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
         }
     }
-    Expect ($script:realPairs.Count -eq 2) "pair count $($script:realPairs.Count)"
-    foreach ($tag in $different.Keys) {
-        $pair = @($script:realPairs | Where-Object { $_.SourceTag -ceq $tag })
-        Expect ($pair.Count -eq 1 -and $pair[0].TargetTag -ceq 'v2.2.3-coworker-beta10') "no single pair $tag to beta10"
-        $expected = $common + $different[$tag]
-        Expect ($pair[0].SourceInventory.Count -eq 12) "$tag lists $($pair[0].SourceInventory.Count) files"
-        foreach ($key in (Get-CoworkerRequiredInventoryKeys)) {
-            Expect ([string]$pair[0].SourceInventory[$key] -ceq $expected[$key]) "$tag pin differs for $key"
-        }
-        Expect ((Compare-CoworkerReleaseTag -Left $tag -Right $pair[0].TargetTag) -lt 0) "$tag is not older than its target"
-        $release = ConvertTo-CoworkerPairRelease -Pair $pair[0]
-        Expect ($release.Tag -ceq $tag -and $release.KeeperSha256 -ceq $expected['cpa-usage-keeper.exe'] -and @($release.Inventory).Count -eq 12) "$tag release object is wrong"
-    }
+    finally { $archive.Dispose() }
+    Set-CoworkerTestedReleasePair -ManagerPath $manager -SourceZip $zip -SourceTag 'v2.2.3-coworker-beta41' -TargetTag 'v2.2.3-coworker-beta42'
+    $written = [IO.File]::ReadAllText($manager)
+    $block = [regex]::Match($written, '(?ms)^\$script:ManagerTestedReleasePairs = @\(.*?^\)').Value
+    $pairs = @(& ([scriptblock]::Create($block + "`n`$script:ManagerTestedReleasePairs")))
+    Expect ($pairs.Count -eq 1 -and $pairs[0].SourceTag -ceq 'v2.2.3-coworker-beta41' -and $pairs[0].TargetTag -ceq 'v2.2.3-coworker-beta42') 'tags not written'
+    Expect ($pairs[0].SourceInventory.Count -eq 12) "$($pairs[0].SourceInventory.Count) files"
+    foreach ($key in $keys) { Expect ($pairs[0].SourceInventory[$key] -ceq $expected[$key]) "hash of $key" }
+    $strip = { param($Text) $Text -replace '[0-9a-f]{64}', 'H' -replace 'v2\.2\.3-coworker-beta\d\d', 'T' }
+    Expect ((& $strip $written) -ceq (& $strip $before)) 'more than the tags and hashes changed'
+
+    $short = Join-Path $work 'short.zip'
+    Copy-Item -LiteralPath $zip -Destination $short
+    $archive = [IO.Compression.ZipFile]::Open($short, 'Update')
+    try { $archive.GetEntry("top/$($keys[0])").Delete() } finally { $archive.Dispose() }
+    Expect-Throw { Set-CoworkerTestedReleasePair -ManagerPath $manager -SourceZip $short -SourceTag 'v2.2.3-coworker-beta43' -TargetTag 'v2.2.3-coworker-beta44' } 'installable files'
+    Expect ([IO.File]::ReadAllText($manager) -ceq $written) 'a refused ZIP changed the manager'
 }
 
 # ---------------------------------------------------------------------------

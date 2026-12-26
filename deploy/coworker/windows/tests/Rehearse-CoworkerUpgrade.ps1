@@ -11,15 +11,11 @@
     Not named Test-*.ps1, so the suite runner and CI never start it.
 
 .PARAMETER Payload
-    Folder prepared on Linux: beta08, beta09 and target (each a ZIP and checksums.txt), main.db and
-    main-noquota.db.
+    Folder prepared on Linux: source and target (each a ZIP and checksums.txt), main.db and
+    main-noquota.db. The source is the newest published coworker beta below the target.
 
 .PARAMETER Out
     Folder for logs and coworker database copies. It must lie outside the sandbox.
-
-.PARAMETER Part
-    The source release to rehearse from. beta09 also runs the failure scenarios. Each part is one
-    elevated run, so both fit the scheduled task's time limit.
 
 .PARAMETER CleanupOnly
     Removes what a rehearsal leaves behind, then exits.
@@ -28,7 +24,6 @@ param(
     [string] $Payload,
     [string] $Out,
     [switch] $CleanupOnly,
-    [ValidateSet('beta09', 'beta08')] [string] $Part = 'beta09',
     [ValidateSet('Main', 'Controller', 'Stub', 'Inspect')] [string] $Mode = 'Main',
     [string] $PlanPath
 )
@@ -40,7 +35,6 @@ $script:RehearsalScope = '10.255.255.254'
 $script:RehearsalPassword = 'rehearsal-login-password'
 $script:RehearsalKey = 'rehearsal-management-key'
 $script:RehearsalSelf = $PSCommandPath
-$script:SourceTags = @('v2.2.3-coworker-beta09', 'v2.2.3-coworker-beta08')
 $script:LiveServiceName = 'CPAUsageKeeperCoworker'
 $script:LiveFragments = @(
     'CPAUsageKeeperCoworker', '8317', '8318', '8319', 'Program Files\CLIProxyAPI', 'ProgramData\CPAUsageKeeperCoworker'
@@ -89,6 +83,20 @@ function Get-RehearsalIdentity {
     [pscustomobject]@{
         Key = 'help-text'; File = 'Manage-CoworkerKeeper.ps1'; Line = '''loc.fixAppRoot'''
         Fragment = 'C:\ProgramData\CPAUsageKeeperCoworker'; New = (Get-RehearsalPathText $Sandbox 'state').Replace('''', '''''')
+    }
+}
+
+# A source release without the bulk firewall lookup spends minutes per scan, so its two scans get the
+# same lookup here: bulk reads while a scan runs, answered through per-rule cmdlet stand-ins.
+function Get-RehearsalFirewallIdentity {
+    $proxies = @('function New-RehearsalFirewallIndex { $i = @{}; foreach ($k in ''Address'', ''Port'', ''Application'', ''Service'') { try { $m = @{}; foreach ($f in @(& "NetSecurity\Get-NetFirewall${k}Filter" -PolicyStore ActiveStore -ErrorAction Stop)) { $id = [string]$f.InstanceID; $m[$id] = if ($m.ContainsKey($id)) { $null } else { $f } }; $i[$k] = $m } catch { } }; return $i }')
+    foreach ($kind in 'Address', 'Port', 'Application', 'Service') {
+        $proxies += "function Get-NetFirewall${kind}Filter { [CmdletBinding()] param([Parameter(ValueFromPipeline)] `$Rule) process { `$id = [string]`$Rule.InstanceID; `$hit = if (`$id -and `$script:fwIndex -and `$script:fwIndex['$kind']) { `$script:fwIndex['$kind'][`$id] }; if (`$hit) { `$hit } else { `$Rule | NetSecurity\Get-NetFirewall${kind}Filter -ErrorAction SilentlyContinue } } }"
+    }
+    foreach ($name in 'Test-CoworkerPortCovered', 'Get-CoworkerForeignExposureNotice') {
+        $new = "function $name { `$script:fwIndex = New-RehearsalFirewallIndex; try { ${name}__inner @args } finally { `$script:fwIndex = `$null } }`r`nfunction ${name}__inner {"
+        if ($proxies) { $new = ($proxies -join "`r`n") + "`r`n" + $new; $proxies = @() }
+        [pscustomobject]@{ Key = "firewall-$name"; File = 'CoworkerKeeper.Common.ps1'; Line = "function $name {"; New = $new }
     }
 }
 
@@ -576,6 +584,8 @@ function Remove-RehearsalLeftovers {
         }
         catch {
             $script:RehearsalProfileError = $_.Exception.Message
+            # A profile Windows holds loaded does not unload within this run's patience; the check warns.
+            if ($userProfile -and $userProfile.Loaded) { break }
             Start-Sleep -Seconds 2
         }
     }
@@ -632,9 +642,9 @@ function Get-FreeRehearsalPort {
     throw 'no free port'
 }
 
-# Creates the sandbox, rewrites the three bundles, proves both barriers, then starts the stub.
+# Creates the sandbox, rewrites the two bundles, proves both barriers, then starts the stub.
 function New-RehearsalSandbox {
-    param([Parameter(Mandatory)] [string] $Sandbox, [Parameter(Mandatory)] [string] $SourceTag, [Parameter(Mandatory)] [string] $Launcher)
+    param([Parameter(Mandatory)] [string] $Sandbox, [Parameter(Mandatory)] [string] $Launcher)
     $port = Get-FreeRehearsalPort
     do { $stubPort = Get-FreeRehearsalPort } while ($stubPort -eq $port)
     foreach ($child in '', 'state', 'programdata', 'packages', 'profile\.cpa-usage-keeper', 'cpa\cpa-usage-keeper', 'plans') {
@@ -651,12 +661,12 @@ function New-RehearsalSandbox {
         $actual = (Get-FileHash -LiteralPath $zips[0].FullName).Hash.ToLowerInvariant()
         Expect ($row.Count -eq 1 -and $row[0].StartsWith($actual)) "checksums.txt does not match $($zips[0].Name)"
         $releases[$tag] = $zips[0].FullName
+        if ($folder.Name -ceq 'source') { $SourceTag = $tag }
+        if ($folder.Name -ceq 'target') { $target = $tag }
     }
-    $targets = @($releases.Keys | Where-Object { $_ -cnotin $script:SourceTags })
-    Expect ($releases.Count -eq 3 -and $targets.Count -eq 1) 'the payload must hold both source releases and one target'
-    $target = $targets[0]
+    Expect ($releases.Count -eq 2 -and $SourceTag -and $target) 'the payload must hold one source release and one target'
 
-    # Each real source ZIP must be exactly what the shipped manager pins.
+    # The real source ZIP must be exactly what the shipped manager pins.
     $archive = [IO.Compression.ZipFile]::OpenRead($releases[$target])
     try {
         $reader = [IO.StreamReader]::new(($archive.Entries | Where-Object { $_.Name -ceq 'Manage-CoworkerKeeper.ps1' }).Open())
@@ -667,16 +677,22 @@ function New-RehearsalSandbox {
 
     $packages = @{}
     $pinMap = @{}
-    foreach ($tag in $script:SourceTags) {
-        $hashes = Get-RehearsalZipHashes $releases[$tag]
-        foreach ($name in @($hashes.Keys | Where-Object { $_ -ceq 'cpa-usage-keeper.exe' -or $_ -cmatch '^coworker-deploy/(?!Manage-).*\.(ps1|exe)$' })) {
-            Expect ($manager.Contains("'$($hashes[$name])'")) "the manager does not pin $name of $tag"
-        }
-        $packages[$tag] = Join-Path $Sandbox "packages\$(Split-Path -Leaf $releases[$tag])"
-        $changed = Convert-RehearsalZip -Source $releases[$tag] -Destination $packages[$tag] -Identity $identity
-        foreach ($name in @($changed.Keys | Where-Object { $_ -cne 'coworker-deploy/Manage-CoworkerKeeper.ps1' })) {
-            $pinMap[$changed[$name].Old] = $changed[$name].New
-        }
+    $hashes = Get-RehearsalZipHashes $releases[$SourceTag]
+    foreach ($name in @($hashes.Keys | Where-Object { $_ -ceq 'cpa-usage-keeper.exe' -or $_ -cmatch '^coworker-deploy/(?!Manage-).*\.(ps1|exe)$' })) {
+        Expect ($manager.Contains("'$($hashes[$name])'")) "the manager does not pin $name of $SourceTag"
+    }
+    $archive = [IO.Compression.ZipFile]::OpenRead($releases[$SourceTag])
+    try {
+        $reader = [IO.StreamReader]::new(($archive.Entries | Where-Object { $_.Name -ceq 'CoworkerKeeper.Common.ps1' }).Open())
+        try { $sourceCommon = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    }
+    finally { $archive.Dispose() }
+    $sourceIdentity = @($identity)
+    if (-not $sourceCommon.Contains('function Get-CoworkerFirewallFilter')) { $sourceIdentity += @(Get-RehearsalFirewallIdentity) }
+    $packages[$SourceTag] = Join-Path $Sandbox "packages\$(Split-Path -Leaf $releases[$SourceTag])"
+    $changed = Convert-RehearsalZip -Source $releases[$SourceTag] -Destination $packages[$SourceTag] -Identity $sourceIdentity
+    foreach ($name in @($changed.Keys | Where-Object { $_ -cne 'coworker-deploy/Manage-CoworkerKeeper.ps1' })) {
+        $pinMap[$changed[$name].Old] = $changed[$name].New
     }
     $packages[$target] = Join-Path $Sandbox "packages\$(Split-Path -Leaf $releases[$target])"
     $null = Convert-RehearsalZip -Source $releases[$target] -Destination $packages[$target] -Identity $identity -PinMap $pinMap
@@ -855,9 +871,14 @@ function Invoke-RehearsalInstall {
     Assert-RehearsalInstalled $Box $Box.SourceTag
     Expect ($run.Last.State -ceq 'Running') "state after install is $($run.Last.State)"
     Assert-RehearsalEnvLoopback $Box
-    # beta08 and beta09 report no per-table state; their first copy of a few hundred rows takes seconds.
-    Wait-RehearsalReady $Box
-    Start-Sleep -Seconds 30
+    Wait-RehearsalMirror $Box
+    # The installed keeper keeps its interval; the upgraded one starts with this shorter one, so the
+    # mirror gate's sync rounds take seconds.
+    $envFile = Join-Path $Box.App '.env'
+    $text = [IO.File]::ReadAllText($envFile)
+    $short = [regex]::Replace($text, '(?m)^(SYNC_INTERVAL=[''"]?)60s', '${1}3s')
+    Expect ($short -cne $text) 'SYNC_INTERVAL=60s not found in the installed .env'
+    [IO.File]::WriteAllText($envFile, $short, [Text.UTF8Encoding]::new($false))
     Save-RehearsalDatabase $Box "$($Box.SourceTag -replace '.*-', '')-installed"
     Write-Host "PASS $($Box.SourceTag): guided install"
 }
@@ -945,13 +966,22 @@ function Invoke-RehearsalFailures {
     Write-Host 'PASS script refresh failure: Recover returns the previous version'
 }
 
+function Measure-RehearsalPhase {
+    param([string] $Name, [scriptblock] $Body)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try { & $Body }
+    finally { Write-Host "TIME $Name $([int]$clock.Elapsed.TotalSeconds)s" }
+}
+
 function Invoke-RehearsalMain {
     if (-not $IsWindows) { throw 'the rehearsal runs only on Windows' }
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'the rehearsal needs an elevated session' }
     $sandbox = Get-RehearsalSandbox
-    Remove-RehearsalLeftovers $sandbox
-    Assert-RehearsalGone $sandbox
+    Measure-RehearsalPhase 'leftover check' {
+        Remove-RehearsalLeftovers $sandbox
+        Assert-RehearsalGone $sandbox
+    }
     if ($CleanupOnly) { Write-Host 'PASS cleanup: nothing of a rehearsal is left beyond any warning above'; return 0 }
 
     Expect ([bool]$Payload -and [bool]$Out) '-Payload and -Out are required'
@@ -960,16 +990,15 @@ function Invoke-RehearsalMain {
     $launcher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\scripts\Start-CoworkerDeployment.ps1'))
     Expect (Test-Path -LiteralPath $launcher) "launcher not found at $launcher"
 
-    $before = Get-RehearsalFingerprint
+    $before = Measure-RehearsalPhase 'live fingerprint' { Get-RehearsalFingerprint }
     $failed = $false
     $script:LastLog = ''
     $box = $null
     try {
-        $source = @($script:SourceTags | Where-Object { $_.EndsWith("-$Part") })[0]
-        $box = New-RehearsalSandbox -Sandbox $sandbox -SourceTag $source -Launcher $launcher
-        Invoke-RehearsalInstall $box
-        if ($Part -ceq 'beta09') { Invoke-RehearsalFailures $box }
-        Invoke-RehearsalSuccess $box
+        $box = Measure-RehearsalPhase 'sandbox and barriers' { New-RehearsalSandbox -Sandbox $sandbox -Launcher $launcher }
+        Measure-RehearsalPhase 'install' { Invoke-RehearsalInstall $box }
+        Measure-RehearsalPhase 'failure scenarios' { Invoke-RehearsalFailures $box }
+        Measure-RehearsalPhase 'upgrade' { Invoke-RehearsalSuccess $box }
     }
     catch {
         $failed = $true
@@ -981,6 +1010,7 @@ function Invoke-RehearsalMain {
         }
     }
     finally {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         try {
             Remove-RehearsalLeftovers $sandbox
             $ports = @{}
@@ -998,6 +1028,7 @@ function Invoke-RehearsalMain {
             $failed = $true
             Write-Host "FAIL live deployment changed: $($changed -join '; ')"
         }
+        Write-Host "TIME cleanup and fingerprint $([int]$clock.Elapsed.TotalSeconds)s"
     }
     return [int]$failed
 }
