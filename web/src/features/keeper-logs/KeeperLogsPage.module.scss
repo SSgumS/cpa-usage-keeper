@@ -1,0 +1,79 @@
+@use '../../styles/variables' as *;
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.notice {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.error {
+  padding: 10px;
+  background-color: rgba($error-color, 0.1);
+  border: 1px solid var(--error-color);
+  border-radius: $radius-sm;
+  color: var(--error-color);
+  font-size: 12px;
+}
+
+.lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border-color);
+  color: var(--text-primary);
+
+  &[data-level='warn'] .level {
+    color: var(--warning-color, $warning-color);
+  }
+
+  &[data-level='error'] .level,
+  &[data-level='fatal'] .level,
+  &[data-level='panic'] .level {
+    color: var(--error-color);
+  }
+}
+
+.time,
+.mark {
+  color: var(--text-secondary);
+}
+
+.level {
+  min-width: 40px;
+  font-weight: 700;
+}
+
+.text {
+  flex: 1;
+  min-width: 240px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

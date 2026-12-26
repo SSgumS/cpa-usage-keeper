@@ -268,6 +268,7 @@ var mirrorUncomparedRoutes = map[string]string{
 	"/api/v1/key-overview":                               "key viewer route, not admin",
 	"/api/v1/key-overview/comparisons":                   "key viewer route, not admin",
 	"/api/v1/key-overview/realtime":                      "key viewer route, not admin",
+	"/api/v1/keeper-logs":                                "local keeper log",
 	"/api/v1/models":                                     "local Credit Manager catalog",
 	"/api/v1/status":                                     "local sync state",
 	"/api/v1/update/check":                               "local version check",

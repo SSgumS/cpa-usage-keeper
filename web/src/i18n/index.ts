@@ -1,5 +1,6 @@
 import i18n from 'i18next';
 import { rankingEn, rankingZh, rankingTw } from './ranking';
+import { keeperLogsEn, keeperLogsZh, keeperLogsTw } from './keeperLogs';
 import { initReactI18next } from 'react-i18next';
 
 const LANGUAGE_STORAGE_KEY = 'cpa-usage-keeper-language';
@@ -22,6 +23,7 @@ const resources = {
   en: {
     translation: {
       ranking: rankingEn,
+      keeper_logs: keeperLogsEn,
       common: {
         loading: 'Loading...',
         save: 'Save',
@@ -1555,6 +1557,7 @@ const resources = {
   zh: {
     translation: {
       ranking: rankingZh,
+      keeper_logs: keeperLogsZh,
       common: {
         loading: '加载中...',
         save: '保存',
@@ -3087,6 +3090,7 @@ const resources = {
   'zh-TW': {
     translation: {
       ranking: rankingTw,
+      keeper_logs: keeperLogsTw,
       common: {
         loading: '載入中...',
         save: '儲存',

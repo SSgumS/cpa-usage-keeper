@@ -8,6 +8,7 @@ export const USAGE_TAB_OPTIONS = [
   'ai-provider',
   'models',
   'settings',
+  'keeper-logs',
 ] as const;
 
 export type UsageTab = (typeof USAGE_TAB_OPTIONS)[number];
@@ -23,6 +24,7 @@ const USAGE_TAB_PATHS: Record<UsageTab, string> = {
   'ai-provider': '/ai-provider',
   models: '/models',
   settings: '/settings',
+  'keeper-logs': '/keeper-logs',
 };
 
 const USAGE_PATH_TABS = new Map<string, UsageTab>(

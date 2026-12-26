@@ -21,6 +21,7 @@ describe('usage page navigation', () => {
       ['ai-provider', '/ai-provider'],
       ['models', '/models'],
       ['settings', '/settings'],
+      ['keeper-logs', '/keeper-logs'],
     ] as const;
 
     for (const [tab, path] of mappings) {

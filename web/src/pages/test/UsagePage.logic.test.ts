@@ -759,6 +759,12 @@ describe('UsagePage tab labels', () => {
     expect(shouldShowRangeControls('ranking')).toBe(false);
     expect(shouldShowApiKeyFilter('ranking')).toBe(false);
   });
+  it('adds keeper logs after settings only when enabled, without usage filters', () => {
+    expect(getUsageTabOptions(key => key, false, true).map(tab => tab.value).slice(-2)).toEqual(['settings', 'keeper-logs']);
+    expect(getUsageTabOptions(key => key, true).some(tab => tab.value === 'keeper-logs')).toBe(false);
+    expect(shouldShowRangeControls('keeper-logs')).toBe(false);
+    expect(shouldShowApiKeyFilter('keeper-logs')).toBe(false);
+  });
   it('resolves tab labels through translation keys', () => {
     const labels = getUsageTabOptions((key) => `translated:${key}`).map((option) => option.label);
 

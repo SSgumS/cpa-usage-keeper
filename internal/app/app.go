@@ -523,6 +523,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 				CredentialPriority: credentialPriorityService,
 				RequestLogs:        requestLogService,
 				Models:             cpaClient,
+				KeeperLogs:         logging.NewReader(cfg),
 				Status: api.StatusRouteConfig{
 					RankingEnabled:             cfg.RankingEnabled,
 					CPAPublicURL:               cfg.CPAPublicURL,

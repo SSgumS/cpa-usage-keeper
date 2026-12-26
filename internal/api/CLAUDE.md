@@ -14,6 +14,7 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 | `coworker_usage.go` | Session owner, status, key label and freshness; admin `/status` with `coworker_sync` (state, tables, pricing age) | Changing coworker identity or sync status |
 | `coworker_identity_labels.go` | Owner pseudonyms for comparison rows, analysis compositions and session ids | Exposing identity-keyed data to coworkers |
 | `coworker_usage_scope.go` | Owner-locked dashboard routes, event filters, sessions and cost coverage | Changing shared coworker usage reads |
+| `keeper_logs.go` | `/keeper-logs` for the admin of a coworker install; pages the keeper's own log through `internal/logging/reader.go` and never logs | Changing the Keeper Logs endpoint |
 | `models_test.go` | Catalog and effective rate projection tests | Verifying read-only Models |
 | `coworker_quota.go` | Coworker personal quota and connected-accounts endpoints | Changing coworker quota reads |
 | `connected_accounts_sync.go` | Independent inventory and quota snapshot refresh runner | Changing accounts refresh cadence |

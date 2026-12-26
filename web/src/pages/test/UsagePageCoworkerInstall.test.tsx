@@ -100,6 +100,31 @@ describe('UsagePage on a coworker install', () => {
     await act(async () => root.unmount())
     container.remove()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  const keeperLogsLink = () => container.querySelector('a[href$="/keeper-logs"]')
+  const requestedKeeperLogs = () => vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes('/keeper-logs')).length
+
+  it('serves the Keeper Logs tab and reloads it from the Refresh button', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ state: 'empty', lines: [], older: null, newer: '', more: false, reset: false })))
+    window.history.replaceState(null, '', '/keeper-logs')
+    await act(async () => root.render(<UsagePage />))
+    expect(keeperLogsLink()?.textContent).toBe('Keeper Logs')
+    expect(container.textContent).toContain('No log files yet')
+    const before = requestedKeeperLogs()
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!.click())
+    expect(requestedKeeperLogs()).toBe(before + 1)
+  })
+
+  it('has no Keeper Logs tab on a main install and leaves its path', async () => {
+    // The overview this lands on reads endpoints the module mock leaves real.
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({}, { status: 503 })))
+    api.fetchStatus.mockResolvedValue({ ...coworkerInstallStatus, coworker_install: false, read_only: false, coworker_sync: undefined })
+    window.history.replaceState(null, '', '/keeper-logs')
+    await act(async () => root.render(<UsagePage />))
+    expect(keeperLogsLink()).toBeNull()
+    expect(window.location.pathname).toBe('/')
   })
 
   it('shows the catalog with Credit Manager prices and no editable pricing on the models tab', async () => {

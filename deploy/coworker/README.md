@@ -567,6 +567,10 @@ statistics, quota observations and error events into its own database every
   restores that set. Rolling back without restoring the database accepts the
   duplicate-insert risk knowingly.
 
+## Keeper Logs page
+
+The admin of a coworker install has a Keeper Logs tab showing the keeper's own application log (`cpa-usage-keeper-YYYY-MM-DD.log` in the log folder), newest first, with follow and older pages. The separate error log and the WinSW files are not shown. It needs `LOG_FILE_ENABLED`; a main install has neither the tab nor the route, and coworker sessions get 404. Configured secrets and common token shapes are masked when read; the files on disk are unchanged, and emails, paths and identifiers stay visible.
+
 ## Cost states and settlement
 
 Each coworker event carries `cost_status` beside `cost_available`:

@@ -13,6 +13,7 @@ API-level tests for admin, key-viewer, and coworker surfaces.
 | `coworker_admin_status_test.go` | Admin `/status` `coworker_sync`: healthy, first sync, source gone, broken table, stale price | Changing the admin sync status |
 | `coworker_identity_compositions_test.go` | Owner pseudonyms in comparisons and analysis compositions | Changing coworker compositions |
 | `coworker_redaction_test.go` | Response scanning for identifier/credential leaks across coworker GET routes | Verifying redaction guarantees |
+| `keeper_logs_test.go` | Keeper log access per role and install kind, states, no log line on failure | Changing the Keeper Logs endpoint |
 | `models_test.go` | Model catalog on main and coworker installs, Credit Manager prices | Changing model routes |
 | `coworker_usage_contract_test.go` | Cost status values, provisional/pending counters, freshness states | Changing coworker usage payloads |
 | `coworker_usage_scope_test.go`, `coworker_usage_shared_test.go` | Scoped reads, Admin parity, archive visibility and filter options | Checking owner-specific responses |

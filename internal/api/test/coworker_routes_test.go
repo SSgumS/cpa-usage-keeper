@@ -547,6 +547,7 @@ func TestCoworkerAdminAndRequestLogRoutesReturn404(t *testing.T) {
 
 	get404 := []string{
 		"/api/v1/status",
+		"/api/v1/keeper-logs",
 		"/api/v1/usage/events",
 		"/api/v1/usage/events/export",
 		"/api/v1/usage/events/1/request-log",

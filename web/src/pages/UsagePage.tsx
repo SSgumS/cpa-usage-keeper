@@ -3,6 +3,7 @@ import { CredentialFirstRevealContext, useFirstRevealGate, useFirstRevealRegistr
 import { CredentialEditModal } from '@/components/usage/credentials/CredentialEditModal';
 import type { SubscriptionRenewal } from '@/components/usage/credentials/CredentialSubscriptionTimer';
 import { UsageComparisonCharts } from '@/components/usage/UsageComparisonCharts';
+import { KeeperLogsPage, type KeeperLogsHandle } from '@/features/keeper-logs/KeeperLogsPage';
 import { SyncFreshnessBanner, adminSyncFreshness } from '@/features/coworker/shared';
 import { summarizeCostCoverage } from '@/components/usage/coworkerCostCoverage';
 import type { ModelSpeedRefreshSignal } from '@/components/usage/model-speed/modelSpeedAnimation';
@@ -102,6 +103,7 @@ const USAGE_TAB_LABEL_KEYS: Record<UsageTab, string> = {
   'ai-provider': 'usage_stats.tab_ai_provider',
   models: 'usage_stats.tab_models',
   settings: 'usage_stats.tab_settings',
+  'keeper-logs': 'keeper_logs.tab',
 };
 const USAGE_TAB_STORAGE_KEY = 'cli-proxy-usage-tab-v2';
 const REQUEST_EVENTS_DEFAULT_PAGE_SIZE = 50;
@@ -185,7 +187,7 @@ export const getCredentialSectionVisibility = (tab: UsageTab) => ({
   showAiProvider: tab === 'ai-provider',
 });
 
-export const shouldShowRangeControls = (tab: UsageTab) => tab !== 'ranking' && tab !== 'realtime' && tab !== 'settings' && tab !== 'models' && !getCredentialSectionVisibility(tab).enabled;
+export const shouldShowRangeControls = (tab: UsageTab) => tab !== 'ranking' && tab !== 'realtime' && tab !== 'settings' && tab !== 'models' && tab !== 'keeper-logs' && !getCredentialSectionVisibility(tab).enabled;
 
 export const shouldShowApiKeyFilter = (tab: UsageTab) => tab === 'realtime' || shouldShowRangeControls(tab);
 
@@ -657,8 +659,9 @@ export { normalizeUsageTabValue } from '@/lib/usageNavigation';
 export const getUsageTabOptions = (
   translate: Translate,
   rankingEnabled = false,
+  keeperLogsEnabled = false,
 ): Array<{ value: UsageTab; label: string }> =>
-  USAGE_TAB_OPTIONS.filter((value) => value !== 'ranking' || rankingEnabled).map((value) => ({
+  USAGE_TAB_OPTIONS.filter((value) => (value !== 'ranking' || rankingEnabled) && (value !== 'keeper-logs' || keeperLogsEnabled)).map((value) => ({
     value,
     label: translate(USAGE_TAB_LABEL_KEYS[value]),
   }));
@@ -990,6 +993,14 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
   const [statusRetryAttempt, setStatusRetryAttempt] = useState(0);
   const requestLogAccessEnabled = status?.cpa_request_log_access_enabled === true;
   const coworkerInstall = status?.coworker_install === true;
+  // Keeper Logs exists only for the admin of a coworker install.
+  const keeperLogsEnabled = !coworker && coworkerInstall;
+  const keeperLogsRef = useRef<KeeperLogsHandle>(null);
+  useEffect(() => {
+    if (coworker || selectedTab !== 'keeper-logs' || status === null || coworkerInstall) return;
+    window.history.replaceState(null, '', appPath('/') + cpamcEmbedSearch());
+    setActiveTab('overview');
+  }, [coworker, coworkerInstall, selectedTab, status]);
   // Controls stay hidden until the first status answer, so a coworker install never flashes them.
   const readOnly = Boolean(coworker) || status === null || status.read_only === true;
   // Prices come from Credit Manager on a coworker install, so the local price list is not read or shown.
@@ -1068,8 +1079,8 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
   const subscriptionQuotasRequestControllerRef = useRef<AbortController | null>(null);
 
   const tabOptions = useMemo(
-    () => getUsageTabOptions(t, rankingEnabled),
-    [t, rankingEnabled],
+    () => getUsageTabOptions(t, rankingEnabled, keeperLogsEnabled),
+    [t, rankingEnabled, keeperLogsEnabled],
   );
   const apiKeySelectOptions = useMemo(
     () => [
@@ -1822,6 +1833,10 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
     }
     if (activeTab === 'models') {
       await Promise.all([modelCatalogRef.current?.refresh(), pricingSettingsRef.current?.refresh()]);
+      return;
+    }
+    if (activeTab === 'keeper-logs') {
+      await keeperLogsRef.current?.refresh();
       return;
     }
     if (activeTab === 'settings') {
@@ -2619,6 +2634,7 @@ export function UsagePage({ onAuthRequired, rankingEnabled = false, coworker }: 
             )}
 
             {activeTab === 'ranking' && <RankingSection ref={rankingRef} timezone={statusTimeZone} joinDisabled={import.meta.env.MODE === 'demo'} onAuthRequired={onAuthRequired} />}
+            {activeTab === 'keeper-logs' && keeperLogsEnabled && <KeeperLogsPage ref={keeperLogsRef} onAuthRequired={onAuthRequired} />}
             {activeTab === 'models' && (
               <div className={styles.settingsSections}>
                 <ModelCatalog ref={modelCatalogRef} catalog={modelCatalog} coworker={Boolean(coworker)} />

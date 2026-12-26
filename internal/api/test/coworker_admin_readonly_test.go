@@ -34,6 +34,7 @@ const (
 // fails the sweep until it is classified here.
 var adminReadRoutes = map[string]string{
 	"/api/v1/auth/sessions":                              mirrorReadLocal,
+	"/api/v1/keeper-logs":                                mirrorReadLocal,
 	"/api/v1/models":                                     mirrorReadLocal,
 	"/api/v1/quota/auto-refresh/settings":                mirrorReadLocal,
 	"/api/v1/quota/claude-reset-grants/:auth_index":      mirrorReadRefused,

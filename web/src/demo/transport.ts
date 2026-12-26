@@ -1,4 +1,5 @@
 import { decodeLiveCursor, DemoData, encodeLiveCursor, LIVE_MAX_CURSOR_AGE_MS, liveScopeKey, type Bounds, type DemoEvent } from './data'
+import type { KeeperLogPage } from '@/features/keeper-logs/keeperLogsApi'
 import { demoIdentities, demoIdentityById } from './catalog'
 import { decimal, defaultPrice, DEEPSEEK_FLASH, priceEvent, pricingRuleFields } from './pricing'
 import { createRankingProxy, demoRankingStatus, type RankingFetch } from './ranking'
@@ -511,6 +512,7 @@ export function createDemoTransport(clock: () => number = Date.now, options: Dem
     if (!role) return error('Authentication required', 401)
     advanceQuotaRefresh()
     if (path === '/version' && method === 'GET') return json({ version, updateCheckEnabled: false } satisfies VersionResponse)
+    if (path === '/keeper-logs' && method === 'GET') return json({ state: 'disabled', lines: [], older: null, newer: '', more: false, reset: false } satisfies KeeperLogPage)
     if (path === '/status' && method === 'GET') return json({ running: true, sync_running: true, timezone: DEMO_TIMEZONE, cpa_request_log_access_enabled: false } satisfies StatusResponse)
     // 榜单、洞察与头像目录同时向管理员和 API Key 访客开放（对齐 internal/api/ranking.go）。
     if (path === '/ranking/insights/models' && method === 'GET') return ranking.insights(p.get('granularity') ?? 'day', p.get('refresh') === '1', signal)

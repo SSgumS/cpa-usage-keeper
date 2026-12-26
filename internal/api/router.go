@@ -100,6 +100,8 @@ type OptionalProviders struct {
 	RequestLogs            service.RequestLogProvider
 	Models                 service.ModelsFetcher
 	Status                 StatusRouteConfig
+	// KeeperLogs is served on a coworker install only.
+	KeeperLogs *logging.Reader
 }
 
 // newRouterEngine 为启动外壳和完整业务路由装配相同的可信代理与异常恢复设置。
@@ -158,6 +160,7 @@ func NewRouter(
 	var modelsProvider service.ModelsFetcher
 	var rankingProvider RankingProvider
 	var statusConfig StatusRouteConfig
+	var keeperLogs *logging.Reader
 	if len(optionalProviders) > 0 {
 		usageIdentityProvider = optionalProviders[0].UsageIdentity
 		costReadGate = optionalProviders[0].CostReadGate
@@ -175,6 +178,7 @@ func NewRouter(
 		modelsProvider = optionalProviders[0].Models
 		rankingProvider = optionalProviders[0].Ranking
 		statusConfig = optionalProviders[0].Status
+		keeperLogs = optionalProviders[0].KeeperLogs
 	}
 	authHandler.setCPAAPIKeyProvider(cpaAPIKeyProvider)
 	requestLogDownloadTokens := newRequestLogDownloadTokenStore()
@@ -204,6 +208,7 @@ func NewRouter(
 	if coworkerInstall {
 		adminProtected.Use(coworkerReadOnlyMiddleware(basePath))
 		registerUsageEventRequestLogDownloadTokenRoutes(adminProtected, requestLogProvider, requestLogDownloadTokens, statusConfig.CPARequestLogAccessEnabled)
+		registerKeeperLogsRoute(adminProtected, keeperLogs)
 	}
 	if len(optionalProviders) > 0 && optionalProviders[0].Coworker != nil {
 		registerCoworkerAdminStatusRoute(adminProtected, optionalProviders[0].Coworker, statusConfig)
