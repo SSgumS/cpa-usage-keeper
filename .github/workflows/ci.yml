@@ -157,7 +157,8 @@ jobs:
       - name: Run backend tests
         if: ${{ runner.os == 'Windows' }}
         shell: msys2 {0}
-        run: go test ./cmd/... ./internal/...
+        # Slow Windows runners take over 10 minutes, Go's default, on the largest package.
+        run: go test -timeout 15m ./cmd/... ./internal/...
 
   # Separate from backend so the suites run beside go test instead of after it, and a suite
   # failure no longer discards the Go cache that setup-go saves only on job success.
