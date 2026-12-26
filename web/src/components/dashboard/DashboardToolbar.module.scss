@@ -92,11 +92,12 @@
 .currentPage { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 32px; padding: 5px 12px; line-height: 20px; font-weight: 650; overflow-wrap: anywhere; }
 .collapse { color: var(--toolbar-muted); }
 .refresh { color: var(--toolbar-action); }
-.host[data-compact='true'] {
-  .dock { width: max-content; }
+.dock[data-compact='true'] {
+  width: max-content;
   .tabs { display: none; }
   .pageTrigger { display: inline-flex; }
 }
+.dock[data-tabs-fit='false'] .collapse { display: none; }
 
 .filters { display: flex; align-items: center; flex: 0 0 auto; width: max-content; max-width: 100%; min-width: 0; gap: 10px; }
 .filter, .filter > div { flex: 0 1 auto; width: max-content; max-width: 100%; min-width: 0; }
@@ -130,6 +131,7 @@
 
 .host[data-flow='split'] {
   .dock { display: grid; width: 100%; grid-template-columns: 44px minmax(0, 1fr) 44px; grid-template-areas: 'collapse navigation refresh' 'filters filters filters'; gap: 4px var(--toolbar-gap); border-radius: 24px; }
+  .dock[data-tabs-fit='false'] { grid-template-columns: minmax(0, 1fr) 44px; grid-template-areas: 'navigation refresh' 'filters filters'; }
   .collapse { grid-area: collapse; }
   .tabs, .pageTrigger { grid-area: navigation; }
   .pageTrigger { justify-self: start; }
@@ -174,10 +176,8 @@
 }
 @container (max-width: 900px) {
   .dock { --toolbar-inset: 12px; --toolbar-gap: 8px; }
-  .collapse { display: none; }
   .filter [data-time-range-trigger] > svg:not(:last-child) { display: none; }
   .filters { gap: 8px; }
-  .host[data-flow='split'] .dock { grid-template-columns: minmax(0, 1fr) 44px; grid-template-areas: 'navigation refresh' 'filters filters'; }
 }
 @container (max-width: 330px) { .dock { --toolbar-gap: 6px; } }
 

@@ -17,15 +17,15 @@ describe('DashboardToolbar', () => {
   afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.restoreAllMocks(); });
   const render = async (loading = false) => act(async () => root.render(<DashboardToolbar items={items} activeId="overview" onNavigate={navigate} onRefresh={refresh} refreshing={loading} filters={[<button key="filter" onClick={() => {}}>Existing filter</button>]} />));
 
-  it('starts collapsed and remembers an explicit expansion', async () => {
+  it('starts expanded and remembers an explicit collapse', async () => {
     await render();
-    expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('true');
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-collapse]')!.click());
     expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('false');
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-collapse]')!.click());
+    expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('true');
     await act(async () => root.unmount());
     root = createRoot(container);
     await render();
-    expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('false');
+    expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('true');
   });
 
   it('preserves real links, modified clicks and Space activation', async () => {
@@ -194,8 +194,97 @@ describe('DashboardToolbar', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
     await render();
-    expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('true');
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-collapse]')!.click());
     expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('false');
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-dashboard-collapse]')!.click());
+    expect(container.querySelector('[data-dashboard-toolbar]')?.getAttribute('data-collapsed')).toBe('true');
+  });
+
+  describe('fits tabs', () => {
+    let hostWidth = 0;
+    const resizeCallbacks = new Set<() => void>();
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => hostWidth);
+      // 假布局：箭头与刷新 100，下拉按钮 100 或每个 Tab 200，可见的筛选 300。
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        const navigation = this.dataset.compact === 'true' ? 100 : this.querySelectorAll('[data-dashboard-tabs] a').length * 200;
+        const controls = this.querySelector<HTMLElement>('[data-dashboard-filters]');
+        return new DOMRect(0, 0, 100 + navigation + (controls && controls.style.display !== 'none' ? 300 : 0), 0);
+      });
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private callback: () => void) {}
+        observe() { resizeCallbacks.add(this.callback); }
+        disconnect() { resizeCallbacks.delete(this.callback); }
+      });
+      vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { callback(0); return 0; });
+    });
+    afterEach(() => { resizeCallbacks.clear(); vi.unstubAllGlobals(); });
+    const host = () => container.querySelector<HTMLElement>('[data-dashboard-toolbar]')!;
+    const dock = () => host().firstElementChild as HTMLElement;
+    const shown = () => ({ compact: dock().dataset.compact, tabsFit: dock().dataset.tabsFit });
+    const tabs = { compact: 'false', tabsFit: 'true' };
+    const dropdown = { compact: 'true', tabsFit: 'false' };
+
+    it.each([
+      { width: 500, expected: tabs, flow: 'split' },
+      { width: 499, expected: dropdown, flow: 'split' },
+      { width: 1200, expected: tabs, flow: 'single' },
+    ])('judges the fit without filters at host width $width', async ({ width, expected, flow }) => {
+      hostWidth = width;
+      await render();
+      expect(shown()).toEqual(expected);
+      expect(host().dataset.flow).toBe(flow);
+    });
+
+    it('keeps a stored collapse while the tabs fit', async () => {
+      localStorage.setItem('keeper-dashboard-toolbar-collapsed', 'true');
+      hostWidth = 700;
+      await render();
+      expect(shown()).toEqual({ compact: 'true', tabsFit: 'true' });
+    });
+
+    it('keeps a stored collapse untouched while the tabs do not fit', async () => {
+      localStorage.setItem('keeper-dashboard-toolbar-collapsed', 'true');
+      hostWidth = 400;
+      await render();
+      expect(shown()).toEqual(dropdown);
+      expect(localStorage.getItem('keeper-dashboard-toolbar-collapsed')).toBe('true');
+    });
+
+    it('follows host resizes without writing storage', async () => {
+      hostWidth = 700;
+      await render();
+      expect(shown()).toEqual(tabs);
+      for (const [width, expected] of [[400, dropdown], [700, tabs]] as const) {
+        hostWidth = width;
+        await act(async () => resizeCallbacks.forEach((callback) => callback()));
+        expect(shown()).toEqual(expected);
+      }
+      expect(localStorage.length).toBe(0);
+    });
+
+    it('rechecks the fit when a tab appears later', async () => {
+      hostWidth = 550;
+      const show = (list: typeof items) => act(async () => root.render(<DashboardToolbar items={list} activeId="overview" onNavigate={navigate} onRefresh={refresh} />));
+      await show(items);
+      expect(shown()).toEqual(tabs);
+      await show([...items, { id: 'ranking', label: 'Ranking', href: '/cpa/ranking' }]);
+      expect(shown()).toEqual(dropdown);
+    });
+
+    it.each([
+      { width: 700, focused: '[data-dashboard-tabs] [aria-selected="true"]' },
+      { width: 400, focused: '[data-dashboard-page-trigger]' },
+    ])('hands navigation focus to the visible control at host width $width', async ({ width, focused }) => {
+      vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+      hostWidth = width;
+      function Pages() {
+        const [page, setPage] = useState('overview');
+        return <DashboardToolbar key={page} items={items} activeId={page} onNavigate={setPage} onRefresh={refresh} />;
+      }
+      await act(async () => root.render(<Pages />));
+      const next = container.querySelector<HTMLAnchorElement>('[data-dashboard-tabs] a[href="/cpa/analysis"]')!;
+      await act(async () => { next.focus(); next.click(); });
+      expect(document.activeElement).toBe(container.querySelector(focused));
+    });
   });
 });

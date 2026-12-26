@@ -29,7 +29,7 @@ interface DashboardToolbarProps<T extends string> {
 export function DashboardToolbar<T extends string>({ items, activeId, onNavigate, filters = [], onRefresh, refreshing = false, refreshDisabled = false }: DashboardToolbarProps<T>) {
   const { t, i18n } = useTranslation();
   const [collapsed, setCollapsed] = useState(() => {
-    try { return localStorage.getItem(COLLAPSED_STORAGE_KEY) !== 'false'; } catch { return true; }
+    try { return localStorage.getItem(COLLAPSED_STORAGE_KEY) === 'true'; } catch { return false; }
   });
   const [menuOpen, setMenuOpen] = useState(false);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -42,11 +42,12 @@ export function DashboardToolbar<T extends string>({ items, activeId, onNavigate
   const menuId = useId();
   const activeItem = items.find((item) => item.id === activeId) ?? items[0];
 
+  const itemLabels = items.map((item) => item.label).join('\n');
+
   const measure = useCallback(() => {
     const host = hostRef.current;
     const dock = dockRef.current;
     if (!host || !dock || !host.clientWidth) return;
-    host.dataset.compact = String(collapsed || host.clientWidth <= 900);
     // 用相同控件的自然宽度决定换行；不压缩查询值，也不重挂载有状态的筛选组件。
     const copy = dock.cloneNode(true) as HTMLDivElement;
     copy.classList.add(styles.measure);
@@ -55,7 +56,18 @@ export function DashboardToolbar<T extends string>({ items, activeId, onNavigate
     copy.setAttribute('aria-hidden', 'true');
     copy.querySelectorAll('[data-glass-surface], [data-dashboard-page-menu], [data-dashboard-selection]').forEach((node) => node.remove());
     copy.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'));
+    // 页面 Tab 能否放下只看箭头、全部 Tab 和刷新；筛选可以换到第二行，先不计入。
+    copy.dataset.compact = 'false';
+    copy.dataset.tabsFit = 'true';
+    const controls = copy.querySelector<HTMLElement>('[data-dashboard-filters]');
+    if (controls) controls.style.display = 'none';
     host.append(copy);
+    const tabsFit = copy.getBoundingClientRect().width <= host.clientWidth + .5;
+    if (controls) controls.style.display = '';
+    for (const element of [dock, copy]) {
+      element.dataset.compact = String(collapsed || !tabsFit);
+      element.dataset.tabsFit = String(tabsFit);
+    }
     const required = copy.getBoundingClientRect().width;
     const fields = copy.querySelectorAll<HTMLElement>('[data-dashboard-filter]');
     const widths = Array.from(fields, (field) => field.getBoundingClientRect().width);
@@ -92,6 +104,8 @@ export function DashboardToolbar<T extends string>({ items, activeId, onNavigate
     // Demo 使用一个随活动页移动的白色底片，不再给每个文字节点套胶囊。
     const activeTab = dock.querySelector<HTMLElement>('[data-dashboard-tabs] [aria-selected="true"]');
     if (activeTab?.offsetWidth && selectionRef.current) {
+      // 首次定位不过渡，否则每次加载底片都会从第一个 Tab 滑过来。
+      selectionRef.current.style.transition = selectionRef.current.style.width ? '' : 'none';
       selectionRef.current.style.width = `${activeTab.offsetWidth}px`;
       selectionRef.current.style.transform = `translateX(${activeTab.offsetLeft}px)`;
     }
@@ -103,7 +117,7 @@ export function DashboardToolbar<T extends string>({ items, activeId, onNavigate
     if (!sizeRef.current) sizeRef.current = handoff?.size ?? null;
     measure();
     if (handoff?.focusNavigation) {
-      const compact = collapsed || (hostRef.current?.clientWidth ?? 0) <= 900;
+      const compact = dockRef.current?.dataset.compact !== 'false';
       const target = compact ? triggerRef.current : dockRef.current?.querySelector<HTMLElement>('[data-dashboard-tabs] [aria-selected="true"]');
       target?.focus({ preventScroll: true });
     }
@@ -126,7 +140,7 @@ export function DashboardToolbar<T extends string>({ items, activeId, onNavigate
     if (controls) mutation.observe(controls, { subtree: true, childList: true, characterData: true });
     void document.fonts?.ready.then(() => { if (host.isConnected) measure(); });
     return () => { observer.disconnect(); mutation.disconnect(); cancelAnimationFrame(frame); };
-  }, [measure, collapsed, activeId, i18n.language, filters.length]);
+  }, [measure, collapsed, activeId, i18n.language, filters.length, itemLabels]);
 
   useLayoutEffect(() => {
     const dock = dockRef.current;
