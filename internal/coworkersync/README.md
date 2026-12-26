@@ -175,6 +175,7 @@ Security and historical correctness outrank availability: failed or partial
 rounds keep the last complete state and surface staleness through
 `sync_state` freshness instead of fabricating partial fresh data. Pricing
 warmup is a single bounded attempt (120s default), made before a backfill or
-reconcile and whenever the stored snapshot lacks a requested name found locally
-or in main, as after an upgrade; its failure is logged and
+reconcile and whenever the stored snapshot lacks a requested and backend pair found
+locally or in main, as after an upgrade or against a Credit Manager that does
+not resolve pairs; its failure is logged and
 does not block startup (ref: DL-006).

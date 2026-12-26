@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"cpa-usage-keeper/internal/coworkerupstream"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository"
+	"cpa-usage-keeper/internal/timeutil"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 	"gorm.io/plugin/dbresolver"
@@ -24,6 +26,10 @@ const (
 	// One refresh spends at most this long, which keeps the snapshot younger than its staleness
 	// limit so new events do not turn provisional while the correction runs.
 	correctionBudget = 60 * time.Second
+	// A price change older than this is not rechecked, and a row is rechecked when its time is
+	// within the staleness limit plus this grace after the change.
+	recheckLookback = 24 * time.Hour
+	recheckGrace    = 2 * time.Minute
 
 	// correctionRows selects the settled rows that an older formula wrote, by the missing stamp. Provisional and pending
 	// rows belong to the settler. A row without cost_usd or cost_available is excluded because its
@@ -57,6 +63,17 @@ type Corrector struct {
 	pass correctionPass
 	// excludedCounted keeps the excluded rows to one count per process.
 	excludedCounted bool
+	// walk counts what one walk could not decide.
+	walk correctionWalk
+	// lostRevision is the revision under which only rows of lost rules were left.
+	lostRevision string
+	loggedLost   map[string]bool
+	waitLogged   bool
+}
+
+type correctionWalk struct {
+	revision                 string
+	lost, unanswered, failed int64
 }
 
 // correctionPass accumulates one walk over all rows, which can span several refreshes.
@@ -64,6 +81,7 @@ type correctionPass struct {
 	started                                   bool
 	corrected, kept, zeroed, excluded, failed int64
 	beforeUSD, afterUSD, zeroedUSD            float64
+	byBasis                                   map[string]int64
 }
 
 func NewCorrector(options CorrectorOptions) *Corrector {
@@ -73,8 +91,16 @@ func NewCorrector(options CorrectorOptions) *Corrector {
 	return &Corrector{options: options, pageSize: correctionPageSize, pagesPerSlice: correctionPagesPerSlice}
 }
 
-// Run corrects rows for at most correctionBudget and continues from the stamps on the next call.
+// Run first rechecks the rows priced around a recent rule change. It then corrects rows for at most
+// correctionBudget and continues from the stamps on the next call.
 func (c *Corrector) Run(ctx context.Context) error {
+	// A recheck that keeps failing must not hold back the correction.
+	if err := c.recheckRuleChanges(ctx); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		logrus.WithError(err).Error("coworker cost recheck failed; retrying on the next refresh")
+	}
 	if c.done {
 		return nil
 	}
@@ -100,11 +126,22 @@ func (c *Corrector) slice(ctx context.Context, cursor *int64, started time.Time)
 		return false, fmt.Errorf("decode fresh pricing snapshot: %w", err)
 	}
 	if *cursor == math.MaxInt64 {
+		if c.lostRevision == snapshot.Revision {
+			return false, nil
+		}
 		pending, err := c.pending(ctx)
 		if err != nil || !pending {
 			c.done = err == nil
 			return false, err
 		}
+		c.walk = correctionWalk{revision: snapshot.Revision}
+	}
+	if !resolvesPairs(items) {
+		if !c.waitLogged {
+			c.waitLogged = true
+			logrus.Info("coworker cost correction waits: credit-manager does not resolve backend pricing yet")
+		}
+		return false, nil
 	}
 
 	resume, err := c.options.Gate.Pause(ctx)
@@ -167,6 +204,9 @@ func (c *Corrector) slice(ctx context.Context, cursor *int64, started time.Time)
 		return false, err
 	}
 	ran = true
+	if c.walk.lost > 0 && c.walk.unanswered == 0 && c.walk.failed == 0 && c.walk.revision == snapshot.Revision {
+		c.lostRevision = snapshot.Revision
+	}
 	c.finishPass()
 	return false, nil
 }
@@ -218,17 +258,129 @@ func (c *Corrector) loadPage(ctx context.Context, below, target int64) ([]entiti
 	return page, nil
 }
 
+// recheckRuleChanges reprices rows stamped by another revision whose time falls just after a recent
+// price change: an event priced between a rule change and the next refresh got the old price.
+func (c *Corrector) recheckRuleChanges(ctx context.Context) error {
+	now := c.options.Now()
+	snapshot, fresh, err := c.options.Store.Fresh(now, c.options.StaleAfter)
+	if err != nil || !fresh {
+		return err
+	}
+	var items []coworkerupstream.EffectiveItem
+	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
+		return fmt.Errorf("decode fresh pricing snapshot: %w", err)
+	}
+	boundaries := recentBoundaries(items, now.Add(-recheckLookback), now)
+	if len(boundaries) == 0 {
+		return nil
+	}
+	// The first look runs without a pause, so a refresh with nothing to write does not stop rollups.
+	writes, err := c.recheckWrites(ctx, boundaries, items, snapshot.Revision, math.MaxInt64)
+	if err != nil || len(writes) == 0 {
+		return err
+	}
+	resume, err := c.options.Gate.Pause(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		logrus.WithError(err).Info("coworker cost recheck waits for the next refresh")
+		return nil
+	}
+	defer func() {
+		if resume != nil {
+			resume()
+		}
+		if c.options.AfterSlice != nil {
+			c.options.AfterSlice()
+		}
+	}()
+	target, err := repository.LoadUsageAggregationTargetEventID(ctx, c.options.DB)
+	if err != nil {
+		return err
+	}
+	if err := c.options.Gate.CatchUpOverviewTo(ctx, target); err != nil {
+		return err
+	}
+	writes, err = c.recheckWrites(ctx, boundaries, items, snapshot.Revision, target)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(writes); start += c.pageSize {
+		if _, err := repository.ApplyCoworkerCostCorrectionBatch(ctx, c.options.DB, writes[start:min(start+c.pageSize, len(writes))]); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			logrus.WithError(err).Error("coworker cost recheck page failed; retrying on the next refresh")
+		}
+	}
+	logrus.WithField("rows", len(writes)).Info("coworker cost recheck after a price change")
+	_, err = repository.RecomputeCostStaleQuotaCycles(repository.WithQuotaCycleStampSuppressed(ctx), c.options.DB, c.options.Now(), target)
+	return err
+}
+
+// recentBoundaries lists, ascending, the moments in [from, to] at which any pair changed its price.
+func recentBoundaries(items []coworkerupstream.EffectiveItem, from, to time.Time) []int64 {
+	var out []int64
+	for _, item := range items {
+		for _, segment := range item.Segments {
+			if until := segment.UntilUnixMS; until != nil && *until >= from.UnixMilli() && *until <= to.UnixMilli() {
+				out = append(out, *until)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (c *Corrector) recheckWrites(ctx context.Context, boundaries []int64, items []coworkerupstream.EffectiveItem, revision string, maxID int64) ([]repository.CoworkerCostCorrection, error) {
+	var writes []repository.CoworkerCostCorrection
+	seen := map[int64]bool{}
+	window := c.options.StaleAfter + recheckGrace
+	for _, boundary := range boundaries {
+		from := time.UnixMilli(boundary)
+		var rows []entities.UsageEvent
+		if err := c.options.DB.Clauses(dbresolver.Read).WithContext(ctx).Table(currentEventTable).
+			Select(pricedEventColumns).
+			Where("timestamp >= ? AND timestamp <= ?", timeutil.FormatStorageTime(from), timeutil.FormatStorageTime(from.Add(window))).
+			Where("id <= ?", maxID).
+			Where("cost_status IN ? AND cost_usd IS NOT NULL AND cost_available IS NOT NULL", []string{CostStatusFinal, CostStatusUnknown}).
+			Where("pricing_revision LIKE ? AND pricing_revision NOT IN ?", billedRevisionPrefix+"%", []string{billedRevision(revision), keptRevision(revision)}).
+			Order("id ASC").Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("load rows to recheck: %w", err)
+		}
+		for i := range rows {
+			if seen[rows[i].ID] {
+				continue
+			}
+			seen[rows[i].ID] = true
+			if write, _, ok := correctionFor(&rows[i], items, revision); ok {
+				writes = append(writes, write)
+			}
+		}
+	}
+	return writes, nil
+}
+
 // correctPage writes one page. A page that fails to apply is logged and left unstamped for the next
 // refresh, so one bad bucket does not stop the other pages.
 func (c *Corrector) correctPage(ctx context.Context, page []entities.UsageEvent, items []coworkerupstream.EffectiveItem, revision string) error {
 	writes := make([]repository.CoworkerCostCorrection, 0, len(page))
 	byID := make(map[int64]int, len(page))
+	bases := make(map[int64]string, len(page))
 	for i := range page {
-		write, ok := correctionFor(&page[i], items, revision)
+		write, price, ok := correctionFor(&page[i], items, revision)
 		if !ok {
+			if price.ruleLost {
+				c.walk.lost++
+				c.logLost(requestedName(&page[i]))
+			} else {
+				c.walk.unanswered++
+			}
 			continue
 		}
 		byID[write.EventID] = len(writes)
+		bases[write.EventID] = price.basis
 		writes = append(writes, write)
 	}
 	if len(writes) == 0 {
@@ -244,6 +396,7 @@ func (c *Corrector) correctPage(ctx context.Context, page []entities.UsageEvent,
 			return err
 		}
 		c.pass.failed += int64(len(writes))
+		c.walk.failed += int64(len(writes))
 		logrus.WithError(err).WithFields(logrus.Fields{"first_id": page[len(page)-1].ID, "last_id": page[0].ID}).
 			Error("coworker cost correction page failed; retrying on the next refresh")
 		return nil
@@ -256,6 +409,10 @@ func (c *Corrector) correctPage(ctx context.Context, page []entities.UsageEvent,
 			c.pass.kept++
 		} else {
 			c.pass.corrected++
+			if c.pass.byBasis == nil {
+				c.pass.byBasis = map[string]int64{}
+			}
+			c.pass.byBasis[bases[id]]++
 			if after == 0 && write.ReadCostUSD != 0 {
 				c.pass.zeroed++
 				c.pass.zeroedUSD += write.ReadCostUSD
@@ -267,9 +424,20 @@ func (c *Corrector) correctPage(ctx context.Context, page []entities.UsageEvent,
 	return nil
 }
 
-// correctionFor decides what one stored row becomes. ok is false when the snapshot does not answer
-// for the requested name yet; the row then stays unstamped.
-func correctionFor(row *entities.UsageEvent, items []coworkerupstream.EffectiveItem, revision string) (repository.CoworkerCostCorrection, bool) {
+func (c *Corrector) logLost(name string) {
+	if c.loggedLost[name] {
+		return
+	}
+	if c.loggedLost == nil {
+		c.loggedLost = map[string]bool{}
+	}
+	c.loggedLost[name] = true
+	logrus.WithField("model", name).Warn("coworker cost correction keeps stored costs: the old price rule of this name was lost; create it again in credit-manager")
+}
+
+// correctionFor decides what one stored row becomes. ok is false when the row must stay as it is:
+// the snapshot does not answer for it yet, or its old rule is lost.
+func correctionFor(row *entities.UsageEvent, items []coworkerupstream.EffectiveItem, revision string) (repository.CoworkerCostCorrection, eventPrice, bool) {
 	status := ""
 	if row.CostStatus != nil {
 		status = *row.CostStatus
@@ -280,18 +448,19 @@ func correctionFor(row *entities.UsageEvent, items []coworkerupstream.EffectiveI
 		ReadCostUSD:            *row.CostUSD,
 		ReadRevision:           row.PricingRevision,
 	}
-	cost, found, usable := int64(0), false, false
+	var price eventPrice
 	name := requestedName(row)
 	if strings.TrimSpace(name) != "" {
-		if cost, found, usable = priceEvent(row, items); !found {
-			return write, false
+		if price = priceEvent(row, items); !price.found {
+			return write, price, false
 		}
 	}
 	stamp := billedRevision(revision)
-	if usable {
+	if price.usable {
+		cost := price.cost
 		write.CostMicroUSD, write.CostUSD, write.CostAvailable, write.CostStatus = &cost, float64(cost)/1_000_000, true, CostStatusFinal
 		write.PricingRevision = &stamp
-		return write, true
+		return write, price, true
 	}
 	// No usable price: a stored amount is worth more than none, and the kept stamp leaves it findable.
 	if status == "" {
@@ -304,7 +473,7 @@ func correctionFor(row *entities.UsageEvent, items []coworkerupstream.EffectiveI
 		stamp = keptRevision(revision)
 	}
 	write.KeepAmount, write.CostStatus, write.PricingRevision = true, status, &stamp
-	return write, true
+	return write, price, true
 }
 
 func (c *Corrector) finishPass() {
@@ -312,6 +481,7 @@ func (c *Corrector) finishPass() {
 		logrus.WithFields(logrus.Fields{
 			"corrected": c.pass.corrected, "kept": c.pass.kept, "moved_to_zero": c.pass.zeroed, "moved_to_zero_usd": c.pass.zeroedUSD,
 			"excluded": c.pass.excluded, "failed": c.pass.failed, "usd_before": c.pass.beforeUSD, "usd_after": c.pass.afterUSD,
+			"by_basis": c.pass.byBasis, "rule_lost": c.walk.lost,
 		}).Info("coworker cost correction summary")
 	}
 	c.pass = correctionPass{}

@@ -145,8 +145,8 @@ func TestOutageRecoveryImportsEveryRowExactlyOnce(t *testing.T) {
 	// window) accumulate while the scheduler keeps retrying.
 	outage.Store(true)
 	scheduler.dropSource()
-	if _, err := scheduler.DistinctRequestedNames(context.Background()); !errors.Is(err, ErrSourceUnavailable) {
-		t.Fatalf("DistinctRequestedNames during outage err = %v, want ErrSourceUnavailable", err)
+	if _, err := scheduler.DistinctRequestedPairs(context.Background()); !errors.Is(err, ErrSourceUnavailable) {
+		t.Fatalf("DistinctRequestedPairs during outage err = %v, want ErrSourceUnavailable", err)
 	}
 	waitForStatus(t, scheduler, 3*time.Second, func(s RuntimeStatus) bool { return !s.SourceAvailable })
 
@@ -288,22 +288,22 @@ func TestPricingWarmupBlockedStopsAtTimeoutAndContinues(t *testing.T) {
 	_ = scheduler.Close()
 }
 
-func TestDistinctRequestedNamesReturnsUnavailableWhenClosed(t *testing.T) {
+func TestDistinctRequestedPairsReturnsUnavailableWhenClosed(t *testing.T) {
 	sourcePath, sourceDB := createSourceDB(t, false)
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now(), "gpt-x", "req-1")
 	db := openTestCoworkerDB(t)
 	scheduler := newTestScheduler(t, sourcePath, db, &fakeCost{}, nil, 100)
-	pairs, err := scheduler.DistinctRequestedNames(context.Background())
+	pairs, err := scheduler.DistinctRequestedPairs(context.Background())
 	if err != nil {
-		t.Fatalf("DistinctRequestedNames: %v", err)
+		t.Fatalf("DistinctRequestedPairs: %v", err)
 	}
-	if len(pairs) != 1 || pairs[0] != "gpt-x" {
+	if len(pairs) != 1 || pairs[0].Model != "gpt-x" {
 		t.Fatalf("pairs = %+v, want one gpt-x pair", pairs)
 	}
 	if err := scheduler.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := scheduler.DistinctRequestedNames(context.Background()); !errors.Is(err, ErrSourceUnavailable) {
-		t.Fatalf("DistinctRequestedNames after close err = %v, want ErrSourceUnavailable", err)
+	if _, err := scheduler.DistinctRequestedPairs(context.Background()); !errors.Is(err, ErrSourceUnavailable) {
+		t.Fatalf("DistinctRequestedPairs after close err = %v, want ErrSourceUnavailable", err)
 	}
 }

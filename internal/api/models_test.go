@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,6 +36,7 @@ func (s *coworkerModelsCatalogStub) FetchModels(context.Context) (*response.Mode
 type effectivePricingFake struct {
 	mu        sync.Mutex
 	statuses  map[string]string
+	bases     map[string]string
 	failWith  int
 	requested []coworkerupstream.EffectivePair
 	server    *httptest.Server
@@ -57,7 +59,8 @@ func newEffectivePricingFake(t *testing.T, statuses map[string]string) *effectiv
 			t.Errorf("read upstream body: %v", err)
 		}
 		var request struct {
-			Items []coworkerupstream.EffectivePair `json:"items"`
+			Items   []coworkerupstream.EffectivePair        `json:"items"`
+			Resolve []coworkerupstream.EffectiveBackendPair `json:"resolve"`
 		}
 		if err := json.Unmarshal(body, &request); err != nil {
 			t.Errorf("decode upstream body: %v", err)
@@ -72,7 +75,7 @@ func newEffectivePricingFake(t *testing.T, statuses map[string]string) *effectiv
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(fake.answer(request.Items))
+		_ = json.NewEncoder(w).Encode(fake.resolving(fake.answer(request.Items), request.Resolve))
 	}))
 	t.Cleanup(fake.server.Close)
 	return fake
@@ -104,6 +107,43 @@ func (f *effectivePricingFake) answer(pairs []coworkerupstream.EffectivePair) ma
 		items = append(items, item)
 	}
 	return map[string]any{"revision": "sha256:0123456789abcdef", "items": items}
+}
+
+// resolving adds "resolved" when bases is set, as a credit-manager that prices by backend does.
+func (f *effectivePricingFake) resolving(answer map[string]any, pairs []coworkerupstream.EffectiveBackendPair) map[string]any {
+	if f.bases == nil {
+		return answer
+	}
+	resolved := make([]map[string]any, 0, len(pairs))
+	for _, pair := range pairs {
+		segment := map[string]any{"status": "unpriced", "basis": "none"}
+		if basis := f.bases[pair.Model]; basis != "" {
+			segment = map[string]any{"status": "priced", "basis": basis, "priced_model": pair.Model, "price": fullRates(1, 1)}
+		}
+		resolved = append(resolved, map[string]any{"model": pair.Model, "backend_model": pair.BackendModel, "segments": []any{segment}})
+	}
+	answer["resolved"] = resolved
+	return answer
+}
+
+func TestCoworkerModelsShowNoPriceForANameWithoutItsOwnRule(t *testing.T) {
+	catalog := &coworkerModelsCatalogStub{result: &response.ModelsResult{Payload: models.ModelsResponse{Object: "list", Data: []models.ModelInfo{
+		{ID: "own"}, {ID: "fallback"}, {ID: "alias"},
+	}}}}
+	fake := newEffectivePricingFake(t, map[string]string{"/alias": "allowed_zero"})
+	fake.bases = map[string]string{"own": "requested", "fallback": "default"}
+	upstream := coworkerupstream.NewClient(fake.server.URL, coworkerModelsTestAdminKey, 5*time.Second, false)
+
+	wire := decodeCoworkerModels(t, serveCoworkerModels(t, catalog, upstream))
+
+	got := map[string]string{}
+	for _, item := range wire.Prices.Items {
+		got[item.Model] = item.State
+	}
+	want := map[string]string{"own": "priced", "fallback": "priced", "alias": "unavailable"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("states = %v, want %v", got, want)
+	}
 }
 
 func fullRates(input, output int64) map[string]int64 {

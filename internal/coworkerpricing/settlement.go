@@ -19,7 +19,7 @@ const (
 	currentEventTable  = "usage_events"
 	// pricedEventColumns is every column that pricing and repricing read; settlement and correction
 	// share it because a column missing from it prices wrongly without an error.
-	pricedEventColumns = "id, provider, model, model_alias, executor_type, service_tier, " +
+	pricedEventColumns = "id, timestamp, provider, model, model_alias, executor_type, service_tier, " +
 		"input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_read_tokens, cache_creation_tokens, total_tokens, " +
 		"cost_usd, cost_available, cost_status, pricing_revision"
 )
@@ -161,7 +161,11 @@ func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapsh
 		updates := make([]repository.CoworkerCostSettlement, 0, len(page))
 		for i := range page {
 			event := page[i]
-			cost, status := costForItems(&event, items)
+			price := priceEvent(&event, items)
+			if price.ruleLost {
+				continue
+			}
+			cost, status := price.cost, settledStatus(price)
 			update := repository.CoworkerCostSettlement{
 				EventID:    event.ID,
 				CostUSD:    0,
@@ -189,16 +193,14 @@ func (s *Settler) settlePages(ctx context.Context, table string, snapshot Snapsh
 	return nil
 }
 
-// costForItems applies the fresh-answer matrix against decoded snapshot items:
-// a valid priced answer is final, a valid non-price answer (disabled/denied/
-// per_image/overflow) is unknown, and absence remains pending.
-func costForItems(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem) (int64, string) {
-	cost, found, usable := priceEvent(event, items)
+// settledStatus applies the fresh-answer matrix: a usable answer is final, a non-price answer
+// (disabled/denied/per_image/overflow) is unknown, and absence remains pending.
+func settledStatus(price eventPrice) string {
 	switch {
-	case !found:
-		return 0, CostStatusPending
-	case !usable:
-		return 0, CostStatusUnknown
+	case !price.found:
+		return CostStatusPending
+	case !price.usable:
+		return CostStatusUnknown
 	}
-	return cost, CostStatusFinal
+	return CostStatusFinal
 }

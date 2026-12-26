@@ -20,12 +20,13 @@ var correctionNow = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 // Rates make a corrected row differ from every seeded amount: input 4 USD per million tokens.
 const correctionItems = `[
-	{"provider":"","model":"priced","status":"priced","allowed":true,"price":{"input":4000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}},
-	{"provider":"","model":"free","status":"allowed_zero","allowed":true,"price":{"input":0,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}},
-	{"provider":"","model":"off","status":"disabled","allowed":false}]`
+	{"model":"priced","backend_model":"priced","segments":[{"status":"priced","basis":"requested","priced_model":"priced","price":{"input":4000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]},
+	{"model":"free","backend_model":"free","segments":[{"status":"unpriced","basis":"none"}]},
+	{"model":"off","backend_model":"off","segments":[{"status":"priced","basis":"requested","priced_model":"off","price":{"input":0,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0,"billing_mode":"per_image","per_image":40000}}]}]`
 
 type correctionRow struct {
 	model    string
+	backend  string // set: model is stored as the alias of a request served by backend
 	status   string // empty stores NULL
 	usd      float64
 	revision string // empty stores NULL
@@ -73,6 +74,9 @@ func seedCorrectionRow(t *testing.T, db *gorm.DB, key string, row correctionRow,
 	usd, available := row.usd, row.status == "final" || row.status == "provisional" || (row.status == "" && row.usd != 0)
 	event := entities.UsageEvent{EventKey: key, APIGroupKey: "key-a", Provider: "claude", Model: row.model, AuthType: "oauth", AuthIndex: "idx",
 		Timestamp: at, InputTokens: 1_000_000, TotalTokens: 1_000_000, CostUSD: &usd, CostAvailable: &available}
+	if row.backend != "" {
+		event.Model, event.ModelAlias = row.backend, &row.model
+	}
 	if row.status != "" {
 		event.CostStatus = &row.status
 	}
@@ -451,7 +455,7 @@ func TestCorrectionSkipsARowChangedSinceItWasRead(t *testing.T) {
 	if err := json.Unmarshal([]byte(correctionItems), &items); err != nil {
 		t.Fatalf("decode items: %v", err)
 	}
-	write, ok := correctionFor(&read, items, "sha256:now")
+	write, _, ok := correctionFor(&read, items, "sha256:now")
 	if !ok {
 		t.Fatalf("row must be writable")
 	}

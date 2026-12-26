@@ -22,7 +22,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestReadDistinctRequestedNamesUsesAliasAcrossBothTables(t *testing.T) {
+func TestReadDistinctRequestedPairsUsesAliasAcrossBothTables(t *testing.T) {
 	sourcePath, sourceDB := createSourceDB(t, true)
 	now := time.Now()
 	insertSourceEvent(t, sourceDB, "usage_events_archive", 1, now, "upstream-archived", "req-1")
@@ -44,17 +44,19 @@ func TestReadDistinctRequestedNamesUsesAliasAcrossBothTables(t *testing.T) {
 	}
 	defer reader.Close()
 	validateSourceForTest(t, reader)
-	names, err := reader.ReadDistinctRequestedNames(context.Background(), 0)
+	names, err := reader.ReadDistinctRequestedPairs(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("read names: %v", err)
 	}
-	if want := []string{"plain", "xhigh", "low"}; !slices.Equal(names, want) {
+	want := []coworkerupstream.EffectiveBackendPair{{Model: "plain", BackendModel: "plain"}, {Model: "xhigh", BackendModel: "upstream-b"},
+		{Model: "xhigh", BackendModel: "upstream-a"}, {Model: "low", BackendModel: "upstream-archived"}}
+	if !slices.Equal(names, want) {
 		t.Fatalf("names = %v, want %v", names, want)
 	}
 }
 
 // model_alias is optional in the source contract.
-func TestReadDistinctRequestedNamesWithoutAliasColumn(t *testing.T) {
+func TestReadDistinctRequestedPairsWithoutAliasColumn(t *testing.T) {
 	sourcePath, sourceDB := createSourceDB(t, false)
 	insertSourceEvent(t, sourceDB, "usage_events", 1, time.Now(), "upstream-a", "req-1")
 	if _, err := sourceDB.Exec(`ALTER TABLE usage_events DROP COLUMN model_alias`); err != nil {
@@ -66,8 +68,8 @@ func TestReadDistinctRequestedNamesWithoutAliasColumn(t *testing.T) {
 	}
 	defer reader.Close()
 	validateSourceForTest(t, reader)
-	names, err := reader.ReadDistinctRequestedNames(context.Background(), 0)
-	if err != nil || !slices.Equal(names, []string{"upstream-a"}) {
+	names, err := reader.ReadDistinctRequestedPairs(context.Background(), 0)
+	if err != nil || !slices.Equal(names, []coworkerupstream.EffectiveBackendPair{{Model: "upstream-a", BackendModel: "upstream-a"}}) {
 		t.Fatalf("names = %v err = %v, want upstream-a", names, err)
 	}
 }
@@ -128,7 +130,8 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 			return
 		}
 		var body struct {
-			Items []coworkerupstream.EffectivePair `json:"items"`
+			Items   []coworkerupstream.EffectivePair        `json:"items"`
+			Resolve []coworkerupstream.EffectiveBackendPair `json:"resolve"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		parts := make([]string, 0, len(body.Items))
@@ -136,7 +139,12 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 			name, _ := json.Marshal(pair.Model)
 			parts = append(parts, `{"provider":"`+pair.Provider+`","model":`+string(name)+`,"status":"priced","allowed":true,"rule_id":"r","price":{"input":1000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}`)
 		}
-		_, _ = io.WriteString(w, `{"revision":"sha256:new","items":[`+strings.Join(parts, ",")+`]}`)
+		resolved := make([]string, 0, len(body.Resolve))
+		for _, pair := range body.Resolve {
+			encoded, _ := json.Marshal(pair)
+			resolved = append(resolved, strings.TrimSuffix(string(encoded), "}")+`,"segments":[{"status":"priced","basis":"requested","rule_id":"r","priced_model":"m","price":{"input":1000000,"output":0,"reasoning":0,"cached":0,"cache_read":0,"cache_creation":0}}]}`)
+		}
+		_, _ = io.WriteString(w, `{"revision":"sha256:new","items":[`+strings.Join(parts, ",")+`],"resolved":[`+strings.Join(resolved, ",")+`]}`)
 	}))
 	t.Cleanup(server.Close)
 	f.runner = coworkerpricing.NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Minute)
@@ -153,14 +161,7 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 			PricingCovers: f.runner.SnapshotCoversLocalNames,
 		})
 	t.Cleanup(func() { _ = f.scheduler.Close() })
-	f.runner.SetMainPairs(func(ctx context.Context) ([]coworkerupstream.EffectivePair, error) {
-		names, err := f.scheduler.DistinctRequestedNames(ctx)
-		pairs := make([]coworkerupstream.EffectivePair, len(names))
-		for i, name := range names {
-			pairs[i] = coworkerupstream.EffectivePair{Model: name}
-		}
-		return pairs, err
-	})
+	f.runner.SetMainPairs(f.scheduler.DistinctRequestedPairs)
 	return f
 }
 

@@ -48,12 +48,12 @@ func echoPricingServer(t *testing.T, revisionFor func(request int64) string, mut
 	return server, &requests
 }
 
-func mainPairsOf(count int) func(context.Context) ([]coworkerupstream.EffectivePair, error) {
-	pairs := make([]coworkerupstream.EffectivePair, count)
+func mainPairsOf(count int) func(context.Context) ([]coworkerupstream.EffectiveBackendPair, error) {
+	pairs := make([]coworkerupstream.EffectiveBackendPair, count)
 	for i := range pairs {
-		pairs[i] = coworkerupstream.EffectivePair{Provider: "anthropic", Model: fmt.Sprintf("m-%04d", i)}
+		pairs[i] = coworkerupstream.EffectiveBackendPair{Model: fmt.Sprintf("m-%04d", i)}
 	}
-	return func(context.Context) ([]coworkerupstream.EffectivePair, error) { return pairs, nil }
+	return func(context.Context) ([]coworkerupstream.EffectiveBackendPair, error) { return pairs, nil }
 }
 
 // A refresh that runs before Main is open and before backfill has written local
@@ -82,7 +82,7 @@ func TestSyncRefreshKeepsCachedPairsWhenLocalPairsIncomplete(t *testing.T) {
 			wantRevision := "sha256:" + strings.Repeat("b", 64)
 			server, _ := echoPricingServer(t, func(int64) string { return wantRevision }, nil)
 			runner := NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Minute)
-			runner.SetMainPairs(func(context.Context) ([]coworkerupstream.EffectivePair, error) {
+			runner.SetMainPairs(func(context.Context) ([]coworkerupstream.EffectiveBackendPair, error) {
 				return nil, context.DeadlineExceeded
 			})
 
@@ -347,8 +347,8 @@ func TestSyncRefreshAcceptsNamesWithSurroundingWhitespace(t *testing.T) {
 		return out
 	})
 	runner := NewSyncRunner(coworkerupstream.NewClient(server.URL, "test-admin-key", 5*time.Second, false), store, time.Minute)
-	runner.SetMainPairs(func(context.Context) ([]coworkerupstream.EffectivePair, error) {
-		return []coworkerupstream.EffectivePair{{Model: "odd\t"}, {Model: "odd"}, {Model: "\n"}}, nil
+	runner.SetMainPairs(func(context.Context) ([]coworkerupstream.EffectiveBackendPair, error) {
+		return []coworkerupstream.EffectiveBackendPair{{Model: "odd\t"}, {Model: "odd"}, {Model: "\n"}}, nil
 	})
 	if err := runner.RefreshNow(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)

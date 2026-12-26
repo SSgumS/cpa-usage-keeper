@@ -603,8 +603,21 @@ and daily cost and unavailable-count deltas and marks affected quota cycles
 `cost_stale`, exactly once, under the aggregation runner pause and catch-up.
 Replayed source rows never write cost columns or `cost_status`.
 
-A cost is priced as Credit Manager billed it: by the model the client requested
-and from the raw host token counts.
+A cost is priced as Credit Manager billed it, from the raw host token counts: by
+the requested model's own price rule, otherwise by the rule of the model that
+served it, using the rule in force at the time of the request. A Credit Manager
+that does not resolve this is followed by requested name only, and the one-time
+correction of stored rows waits for it.
+
+Install order for switching aliases to backend pricing:
+
+1. Install the new Credit Manager. Aliases with their own rule cost the same.
+2. Upgrade the Coworker Keeper and let the correction finish (Keeper Logs shows
+   a summary).
+3. Add prices for the backend models listed on the Credit Manager pricing page.
+4. Delete the alias rules in the new Credit Manager. Never delete them while the
+   old Credit Manager runs; it keeps no copy. If Keeper Logs names a lost rule,
+   create that rule again with the old price.
 
 After an upgrade that changes the formula, the keeper corrects stored `final` and
 `unknown` rows once, after the settler, a slice per price refresh. Pages stay

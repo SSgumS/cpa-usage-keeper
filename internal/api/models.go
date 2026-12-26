@@ -182,7 +182,12 @@ func loadCatalogPrices(ctx context.Context, upstream *coworkerupstream.Client, c
 	for _, ref := range refs {
 		pairs = append(pairs, coworkerupstream.EffectivePair{Provider: ref.provider, Model: ref.model})
 	}
-	response, err := upstream.FetchEffectivePricingBatched(ctx, pairs)
+	// The backend is unknown for a catalog entry, so only the name itself is resolved.
+	resolve := make([]coworkerupstream.EffectiveBackendPair, 0, len(refs))
+	for _, ref := range refs {
+		resolve = append(resolve, coworkerupstream.EffectiveBackendPair{Model: ref.model})
+	}
+	response, err := upstream.FetchPricingBatched(ctx, pairs, resolve)
 	if err != nil {
 		logrus.WithError(err).Warn("coworker model pricing unavailable; serving catalog without prices")
 		return unavailable
@@ -191,10 +196,19 @@ func loadCatalogPrices(ctx context.Context, upstream *coworkerupstream.Client, c
 	for _, item := range response.Items {
 		effective[catalogPairKey(item.Provider, item.Model)] = item
 	}
+	// A name without an own rule costs what its backend costs, so its own answer is no price.
+	byBackend := map[string]bool{}
+	for _, pair := range response.Resolved {
+		switch pair.Segments[len(pair.Segments)-1].Basis {
+		case coworkerupstream.BasisRequested, coworkerupstream.BasisDefault:
+		default:
+			byBackend[pair.Model] = true
+		}
+	}
 	items := make([]coworkerModelPrice, 0, len(refs))
 	for _, ref := range refs {
 		item, found := effective[catalogPairKey(ref.provider, ref.model)]
-		if !found {
+		if !found || byBackend[strings.TrimSpace(ref.model)] {
 			items = append(items, coworkerModelPrice{Provider: ref.provider, Model: ref.model, State: coworkerModelPriceStateUnavailable})
 			continue
 		}

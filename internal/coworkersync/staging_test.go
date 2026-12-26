@@ -226,7 +226,7 @@ func TestReconcileStagingCleanedOnError(t *testing.T) {
 	}
 }
 
-func TestReadDistinctRequestedNamesZeroLimitReturnsAll(t *testing.T) {
+func TestReadDistinctRequestedPairsZeroLimitReturnsAll(t *testing.T) {
 	sourcePath, sourceDB := createSourceDB(t, false)
 	now := time.Now()
 	const pairs = 1005
@@ -239,14 +239,14 @@ func TestReadDistinctRequestedNamesZeroLimitReturnsAll(t *testing.T) {
 	}
 	defer reader.Close()
 	validateSourceForTest(t, reader)
-	all, err := reader.ReadDistinctRequestedNames(context.Background(), 0)
+	all, err := reader.ReadDistinctRequestedPairs(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("read distinct: %v", err)
 	}
 	if len(all) != pairs {
 		t.Fatalf("limit<=0 returned %d pairs, want all %d", len(all), pairs)
 	}
-	capped, err := reader.ReadDistinctRequestedNames(context.Background(), 10)
+	capped, err := reader.ReadDistinctRequestedPairs(context.Background(), 10)
 	if err != nil {
 		t.Fatalf("read distinct capped: %v", err)
 	}

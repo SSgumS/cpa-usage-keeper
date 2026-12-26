@@ -330,6 +330,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		pricingSync := coworkerpricing.NewSyncRunner(upstreamClient, pricingSnapshotStore, cfg.SyncInterval)
 		pricingSyncRunner = pricingSync
 		costCalculator := coworkerpricing.NewCostEngine(pricingSnapshotStore, cfg.PricingStaleAfter)
+		costCalculator.DistrustNameSnapshotsBefore(time.Now())
 		settler := coworkerpricing.NewSettler(coworkerpricing.SettlerOptions{
 			Store:      pricingSnapshotStore,
 			DB:         db,
@@ -378,17 +379,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		coworkerScheduler = scheduler
 		// 计价配对来自本地待定价/临时行与主库已有配对的并集：插入时计价
 		// 不可变，主库缺席时本地配对仍保证可对账行继续请求报价。
-		pricingSync.SetMainPairs(func(ctx context.Context) ([]coworkerupstream.EffectivePair, error) {
-			names, err := scheduler.DistinctRequestedNames(ctx)
-			if err != nil {
-				return nil, err
-			}
-			effective := make([]coworkerupstream.EffectivePair, 0, len(names))
-			for _, name := range names {
-				effective = append(effective, coworkerupstream.EffectivePair{Model: name})
-			}
-			return effective, nil
-		})
+		pricingSync.SetMainPairs(scheduler.DistinctRequestedPairs)
 		// 路由读取与后台刷新必须共享同一个快照缓存；否则后台任务写入的完整
 		// auth-quotas 快照永远不会到达 coworker API。刷新节奏沿用同步间隔，
 		// 15 分钟 stale 阈值只是展示语义，不是抓取节奏。

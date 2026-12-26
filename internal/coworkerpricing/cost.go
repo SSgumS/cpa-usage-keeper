@@ -3,6 +3,7 @@ package coworkerpricing
 import (
 	"encoding/json"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,10 +21,19 @@ type CostEngine struct {
 	store      *SnapshotStore
 	staleAfter time.Duration
 	now        func() time.Time
+	// nameSnapshotsSince rejects older snapshots without pair items; zero accepts all.
+	nameSnapshotsSince time.Time
 }
 
 func NewCostEngine(store *SnapshotStore, staleAfter time.Duration) *CostEngine {
 	return &CostEngine{store: store, staleAfter: staleAfter, now: time.Now}
+}
+
+// DistrustNameSnapshotsBefore leaves events pending while the stored snapshot has no pair items and
+// was fetched before start: credit-manager may have been upgraded since, and a row priced by name
+// as final is never revisited.
+func (e *CostEngine) DistrustNameSnapshotsBefore(start time.Time) {
+	e.nameSnapshotsSince = start
 }
 
 // Cost status values are the four persisted states; NULL on legacy rows is
@@ -58,7 +68,11 @@ func (e *CostEngine) costForSnapshot(event *entities.UsageEvent, snapshot Snapsh
 	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
 		return 0, CostStatusPending
 	}
-	cost, found, usable := priceEvent(event, items)
+	if snapshot.FetchedAt.Before(e.nameSnapshotsSince) && !resolvesPairs(items) {
+		return 0, CostStatusPending
+	}
+	price := priceEvent(event, items)
+	cost, found, usable := price.cost, price.found, price.usable
 	if snapshot.Age(now) > e.staleAfter {
 		if !found || !usable {
 			return 0, CostStatusPending
@@ -75,16 +89,69 @@ func (e *CostEngine) costForSnapshot(event *entities.UsageEvent, snapshot Snapsh
 	return cost, CostStatusFinal
 }
 
-// priceEvent prices one stored event as credit-manager billed it: by the requested name and from
-// the host counters. found reports whether items answer for that name at all.
-func priceEvent(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem) (cost int64, found, usable bool) {
+// eventPrice is what a snapshot says about one stored event.
+type eventPrice struct {
+	cost int64
+	// found: the snapshot answers for the event. usable: the answer yields an amount.
+	found, usable bool
+	// ruleLost: nothing can compute what was billed, so a stored amount must stay.
+	ruleLost bool
+	// basis is empty for a snapshot without pair items.
+	basis string
+}
+
+// priceEvent prices one stored event as credit-manager billed it, from the host counters. A snapshot
+// with pair items is read by (requested, backend) and event time only; one without, by requested name.
+func priceEvent(event *entities.UsageEvent, items []coworkerupstream.EffectiveItem) eventPrice {
 	name := requestedName(event)
-	item, found := findEffectiveItem(items, name)
-	if !found {
-		return 0, false, false
+	if !resolvesPairs(items) {
+		item, found := findEffectiveItem(items, name)
+		if !found {
+			return eventPrice{}
+		}
+		cost, usable := usableRateCost(item, rawUsageOf(event), name, event.ServiceTier)
+		return eventPrice{cost: cost, found: true, usable: usable}
 	}
-	cost, usable = usableRateCost(item, rawUsageOf(event), name, event.ServiceTier)
-	return cost, true, usable
+	item, found := findPairItem(items, name, event.Model)
+	if !found {
+		return eventPrice{}
+	}
+	segment := segmentAt(item.Segments, event.Timestamp.UnixMilli())
+	switch segment.Status {
+	case coworkerupstream.SegmentUnpriced:
+		return eventPrice{found: true, usable: true, basis: segment.Basis}
+	case coworkerupstream.SegmentPriced:
+		priced := coworkerupstream.EffectiveItem{Status: "priced", Allowed: true, Price: segment.Price, Tiers: segment.Tiers}
+		cost, usable := usableRateCost(priced, rawUsageOf(event), segment.PricedModel, event.ServiceTier)
+		return eventPrice{cost: cost, found: true, usable: usable, basis: segment.Basis}
+	}
+	return eventPrice{ruleLost: true}
+}
+
+func isPairItem(item coworkerupstream.EffectiveItem) bool { return len(item.Segments) > 0 }
+
+func resolvesPairs(items []coworkerupstream.EffectiveItem) bool {
+	return slices.ContainsFunc(items, isPairItem)
+}
+
+func findPairItem(items []coworkerupstream.EffectiveItem, model, backend string) (coworkerupstream.EffectiveItem, bool) {
+	model, backend = strings.TrimSpace(model), strings.TrimSpace(backend)
+	for _, item := range items {
+		if isPairItem(item) && item.Model == model && item.BackendModel == backend {
+			return item, true
+		}
+	}
+	return coworkerupstream.EffectiveItem{}, false
+}
+
+// segmentAt picks the segment that covers the time; the last one is open.
+func segmentAt(segments []coworkerupstream.PricingSegment, unixMilli int64) coworkerupstream.PricingSegment {
+	for _, segment := range segments {
+		if segment.UntilUnixMS == nil || unixMilli < *segment.UntilUnixMS {
+			return segment
+		}
+	}
+	return coworkerupstream.PricingSegment{Status: coworkerupstream.SegmentRuleLost}
 }
 
 // usableRateCost returns a priced amount for an allowed item with an explicit price; a non-zero

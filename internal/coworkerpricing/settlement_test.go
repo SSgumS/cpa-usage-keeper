@@ -424,7 +424,7 @@ func TestLocalPairsUnionsPendingFirstAndMainErrorIgnored(t *testing.T) {
 	seedSettlementEvent(t, db, "anthropic", "claude-pending", CostStatusPending, 0, now)
 	seedSettlementEvent(t, db, "anthropic", "claude-prov", CostStatusProvisional, 100, now)
 
-	pairs, err := LocalPairs(context.Background(), db, func(context.Context) ([]coworkerupstream.EffectivePair, error) {
+	pairs, err := LocalPairs(context.Background(), db, func(context.Context) ([]coworkerupstream.EffectiveBackendPair, error) {
 		return nil, context.DeadlineExceeded
 	})
 	if err != nil {
@@ -436,8 +436,8 @@ func TestLocalPairsUnionsPendingFirstAndMainErrorIgnored(t *testing.T) {
 	if pairs[0].Model != "claude-prov" || pairs[1].Model != "claude-pending" {
 		t.Fatalf("pending/provisional pairs must lead, most recent first: %v", pairs)
 	}
-	mainPairs, err := LocalPairs(context.Background(), db, func(context.Context) ([]coworkerupstream.EffectivePair, error) {
-		return []coworkerupstream.EffectivePair{{Provider: "google", Model: "gemini"}, {Provider: "openai", Model: "gpt-final"}}, nil
+	mainPairs, err := LocalPairs(context.Background(), db, func(context.Context) ([]coworkerupstream.EffectiveBackendPair, error) {
+		return []coworkerupstream.EffectiveBackendPair{{Model: "gemini"}, {Model: "gpt-final", BackendModel: "gpt-final"}}, nil
 	})
 	if err != nil {
 		t.Fatalf("local pairs: %v", err)
@@ -464,12 +464,12 @@ func TestLocalPairsOrdersByStatusThenRecencyWithoutOmissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local pairs: %v", err)
 	}
-	want := []coworkerupstream.EffectivePair{
-		{Model: "gpt-pending"},
-		{Model: "claude-prov"},
-		{Model: "grok"},
-		{Model: "claude-old"},
-		{Model: "gemini"},
+	want := []coworkerupstream.EffectiveBackendPair{
+		{Model: "gpt-pending", BackendModel: "gpt-pending"},
+		{Model: "claude-prov", BackendModel: "claude-prov"},
+		{Model: "grok", BackendModel: "grok"},
+		{Model: "claude-old", BackendModel: "claude-old"},
+		{Model: "gemini", BackendModel: "gemini"},
 	}
 	if len(pairs) != len(want) {
 		t.Fatalf("pairs = %v, want %v: no omissions or repeats", pairs, want)
@@ -548,11 +548,11 @@ func TestLocalPairsPutsCurrentEventsBeforeArchivedOnes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local pairs: %v", err)
 	}
-	want := []coworkerupstream.EffectivePair{
-		{Model: "grok-archived"},
-		{Model: "claude-both"},
-		{Model: "gpt-current"},
-		{Model: "gemini-archived"},
+	want := []coworkerupstream.EffectiveBackendPair{
+		{Model: "grok-archived", BackendModel: "grok-archived"},
+		{Model: "claude-both", BackendModel: "claude-both"},
+		{Model: "gpt-current", BackendModel: "gpt-current"},
+		{Model: "gemini-archived", BackendModel: "gemini-archived"},
 	}
 	if !slices.Equal(pairs, want) {
 		t.Fatalf("pairs = %v, want %v", pairs, want)
@@ -591,7 +591,8 @@ func TestLocalPairsGroupByRequestedName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local pairs: %v", err)
 	}
-	want := []coworkerupstream.EffectivePair{{Model: "plain"}, {Model: "xhigh"}, {Model: "low"}}
+	want := []coworkerupstream.EffectiveBackendPair{{Model: "plain", BackendModel: "plain"}, {Model: "xhigh", BackendModel: "upstream-b"},
+		{Model: "xhigh", BackendModel: "upstream-a"}, {Model: "low", BackendModel: "upstream-archived"}}
 	if !slices.Equal(pairs, want) {
 		t.Fatalf("pairs = %v, want %v", pairs, want)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -45,11 +46,53 @@ type EffectiveItem struct {
 	RuleID   *string                   `json:"rule_id"`
 	Price    *EffectivePriceDimensions `json:"price,omitempty"`
 	Tiers    []EffectiveTier           `json:"tiers,omitempty"`
+	// Set only on the pair items of a stored snapshot, which follow the name items: a reader that
+	// knows names only takes the first match.
+	BackendModel string           `json:"backend_model,omitempty"`
+	Segments     []PricingSegment `json:"segments,omitempty"`
 }
 
 type EffectiveResponse struct {
 	Revision string          `json:"revision"`
 	Items    []EffectiveItem `json:"items"`
+	// Resolved is nil when credit-manager does not resolve backend pricing.
+	Resolved []ResolvedPair `json:"resolved"`
+}
+
+// EffectiveBackendPair is a requested name and the model that served it.
+type EffectiveBackendPair struct {
+	Model        string `json:"model"`
+	BackendModel string `json:"backend_model"`
+}
+
+type ResolvedPair struct {
+	Model        string           `json:"model"`
+	BackendModel string           `json:"backend_model"`
+	Segments     []PricingSegment `json:"segments"`
+}
+
+// PricingSegment statuses and bases of the resolve contract.
+const (
+	SegmentPriced   = "priced"
+	SegmentUnpriced = "unpriced"
+	SegmentRuleLost = "rule_lost"
+
+	BasisRequested = "requested"
+	BasisBackend   = "backend"
+	BasisDefault   = "default"
+	BasisNone      = "none"
+)
+
+// PricingSegment is one stretch of time with a constant price for a pair. It covers times before
+// UntilUnixMS; the last segment has none.
+type PricingSegment struct {
+	UntilUnixMS *int64                    `json:"until_unix_ms,omitempty"`
+	Status      string                    `json:"status"`
+	Basis       string                    `json:"basis"`
+	RuleID      *string                   `json:"rule_id"`
+	PricedModel string                    `json:"priced_model,omitempty"`
+	Price       *EffectivePriceDimensions `json:"price,omitempty"`
+	Tiers       []EffectiveTier           `json:"tiers,omitempty"`
 }
 
 // FetchEffectivePricing POSTs the pair set to pricing/effective. Any error,
@@ -57,10 +100,19 @@ type EffectiveResponse struct {
 // previous complete snapshot and never accepts a partial one.
 // (ref: DL-005, DL-006)
 func (c *Client) FetchEffectivePricing(ctx context.Context, pairs []EffectivePair) (EffectiveResponse, error) {
-	if len(pairs) > 1000 {
+	return c.fetchPricing(ctx, pairs, nil)
+}
+
+// fetchPricing also asks to resolve backend pairs when resolve is not nil.
+func (c *Client) fetchPricing(ctx context.Context, pairs []EffectivePair, resolve []EffectiveBackendPair) (EffectiveResponse, error) {
+	if len(pairs) > 1000 || len(resolve) > 1000 {
 		return EffectiveResponse{}, fmt.Errorf("at most 1000 provider/model pairs per effective pricing request")
 	}
-	body, err := json.Marshal(map[string]any{"items": pairs})
+	request := map[string]any{"items": pairs}
+	if resolve != nil {
+		request["resolve"] = resolve
+	}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return EffectiveResponse{}, fmt.Errorf("encode effective pricing request: %w", err)
 	}
@@ -86,8 +138,17 @@ func (c *Client) FetchEffectivePricing(ctx context.Context, pairs []EffectivePai
 	if err := requireExplicitRates(payload); err != nil {
 		return EffectiveResponse{}, err
 	}
-	for _, item := range response.Items {
+	for i, item := range response.Items {
 		if err := validateEffectiveItem(item); err != nil {
+			return EffectiveResponse{}, err
+		}
+		response.Items[i].BackendModel, response.Items[i].Segments = "", nil
+	}
+	if resolve == nil {
+		response.Resolved = nil
+	}
+	for _, pair := range response.Resolved {
+		if err := validateResolvedPair(pair); err != nil {
 			return EffectiveResponse{}, err
 		}
 	}
@@ -135,6 +196,51 @@ func validateEffectiveItem(item EffectiveItem) error {
 	return nil
 }
 
+func validateResolvedPair(pair ResolvedPair) error {
+	if pair.Model == "" || len(pair.Segments) == 0 {
+		return fmt.Errorf("resolved pair %q needs a model and segments", pair.Model)
+	}
+	previous := int64(math.MinInt64)
+	for i, segment := range pair.Segments {
+		last := i == len(pair.Segments)-1
+		if last != (segment.UntilUnixMS == nil) {
+			return fmt.Errorf("resolved pair %s: only the last segment is open", pair.Model)
+		}
+		if !last {
+			if *segment.UntilUnixMS <= previous {
+				return fmt.Errorf("resolved pair %s: segment times must rise", pair.Model)
+			}
+			previous = *segment.UntilUnixMS
+		}
+		switch segment.Status {
+		case SegmentPriced:
+			if segment.Price == nil || segment.PricedModel == "" {
+				return fmt.Errorf("resolved pair %s: priced segment needs a price and a priced model", pair.Model)
+			}
+			switch segment.Basis {
+			case BasisRequested, BasisBackend, BasisDefault:
+			default:
+				return fmt.Errorf("resolved pair %s: priced segment has basis %q", pair.Model, segment.Basis)
+			}
+			if err := validatePriceDimensions(pair.Model, *segment.Price); err != nil {
+				return err
+			}
+			for _, tier := range segment.Tiers {
+				if err := validatePriceDimensions(pair.Model, tier.Price); err != nil {
+					return err
+				}
+			}
+		case SegmentUnpriced, SegmentRuleLost:
+			if segment.Price != nil || len(segment.Tiers) > 0 || segment.Basis != BasisNone {
+				return fmt.Errorf("resolved pair %s: %s segment must carry basis none and no price", pair.Model, segment.Status)
+			}
+		default:
+			return fmt.Errorf("resolved pair %s has unknown status %q", pair.Model, segment.Status)
+		}
+	}
+	return nil
+}
+
 // requiredRateKeys are always emitted by credit-manager (no omitempty). A
 // missing or null key would decode to 0 and silently read as an explicit free
 // rate, so presence is checked on the raw wire shape; per_image is optional.
@@ -150,6 +256,15 @@ func requireExplicitRates(payload []byte) error {
 				Price wirePrice `json:"price"`
 			} `json:"tiers"`
 		} `json:"items"`
+		Resolved []struct {
+			Model    string `json:"model"`
+			Segments []struct {
+				Price wirePrice `json:"price"`
+				Tiers []struct {
+					Price wirePrice `json:"price"`
+				} `json:"tiers"`
+			} `json:"segments"`
+		} `json:"resolved"`
 	}
 	if err := json.Unmarshal(payload, &wire); err != nil {
 		return fmt.Errorf("upstream response shape drifted: %w", err)
@@ -172,6 +287,20 @@ func requireExplicitRates(payload []byte) error {
 		for _, tier := range item.Tiers {
 			if err := check(item.Model, tier.Price); err != nil {
 				return err
+			}
+		}
+	}
+	for _, pair := range wire.Resolved {
+		for _, segment := range pair.Segments {
+			if segment.Price != nil {
+				if err := check(pair.Model, segment.Price); err != nil {
+					return err
+				}
+			}
+			for _, tier := range segment.Tiers {
+				if err := check(pair.Model, tier.Price); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -201,15 +330,22 @@ func validatePriceDimensions(model string, price EffectivePriceDimensions) error
 // pair sets are split so older models are never dropped by truncation.
 const effectivePricingBatchSize = 1000
 
-// FetchEffectivePricingBatched resolves every requested pair across batches of
-// at most 1000 pairs. Every batch must report the same revision and answer each
-// requested pair exactly once; a revision drift retries the whole round once so
-// a mixed-revision snapshot can never be assembled.
-// (ref: DL-004)
+// FetchEffectivePricingBatched resolves every requested pair by name. See FetchPricingBatched.
 func (c *Client) FetchEffectivePricingBatched(ctx context.Context, pairs []EffectivePair) (EffectiveResponse, error) {
+	return c.FetchPricingBatched(ctx, pairs, nil)
+}
+
+// FetchPricingBatched asks for names, and for backend pairs when resolve is not nil, across batches
+// of at most 1000 each. Every batch must report the same revision and answer each entry exactly
+// once; a revision drift retries the whole round once so a mixed-revision snapshot can never be
+// assembled. (ref: DL-004)
+func (c *Client) FetchPricingBatched(ctx context.Context, pairs []EffectivePair, resolve []EffectiveBackendPair) (EffectiveResponse, error) {
 	unique := dedupeEffectivePairs(pairs)
+	if resolve != nil {
+		resolve = dedupeBackendPairs(resolve)
+	}
 	for attempt := 0; attempt < 2; attempt++ {
-		response, drifted, err := c.fetchEffectivePricingRound(ctx, unique)
+		response, drifted, err := c.fetchEffectivePricingRound(ctx, unique, resolve)
 		if err != nil {
 			return EffectiveResponse{}, err
 		}
@@ -220,38 +356,85 @@ func (c *Client) FetchEffectivePricingBatched(ctx context.Context, pairs []Effec
 	return EffectiveResponse{}, fmt.Errorf("effective pricing revision drifted across batches after retry")
 }
 
-func (c *Client) fetchEffectivePricingRound(ctx context.Context, pairs []EffectivePair) (EffectiveResponse, bool, error) {
-	chunks := chunkEffectivePairs(pairs)
+func (c *Client) fetchEffectivePricingRound(ctx context.Context, pairs []EffectivePair, resolve []EffectiveBackendPair) (EffectiveResponse, bool, error) {
 	merged := EffectiveResponse{Items: []EffectiveItem{}}
-	for _, chunk := range chunks {
-		response, err := c.FetchEffectivePricing(ctx, chunk)
+	// Empty input still resolves the current revision through one call.
+	for start := 0; start == 0 || start < len(pairs) || start < len(resolve); start += effectivePricingBatchSize {
+		names := batchOf(pairs, start)
+		var asked []EffectiveBackendPair
+		if resolve != nil {
+			asked = batchOf(resolve, start)
+		}
+		response, err := c.fetchPricing(ctx, names, asked)
 		if err != nil {
 			return EffectiveResponse{}, false, err
 		}
-		if merged.Revision == "" {
+		if start == 0 {
 			merged.Revision = response.Revision
+			if response.Resolved != nil {
+				merged.Resolved = []ResolvedPair{}
+			}
 		} else if response.Revision != merged.Revision {
 			return EffectiveResponse{}, true, nil
 		}
-		if err := validateEffectiveBatchCoverage(chunk, response.Items); err != nil {
+		if err := validateEffectiveBatchCoverage(names, response.Items); err != nil {
 			return EffectiveResponse{}, false, err
+		}
+		if (response.Resolved != nil) != (merged.Resolved != nil) {
+			return EffectiveResponse{}, false, fmt.Errorf("effective pricing batches disagree on resolving backend pairs")
+		}
+		if response.Resolved != nil {
+			if err := validateResolvedCoverage(asked, response.Resolved); err != nil {
+				return EffectiveResponse{}, false, err
+			}
+			merged.Resolved = append(merged.Resolved, response.Resolved...)
 		}
 		merged.Items = append(merged.Items, response.Items...)
 	}
 	return merged, false, nil
 }
 
-func chunkEffectivePairs(pairs []EffectivePair) [][]EffectivePair {
-	if len(pairs) == 0 {
-		// Empty input still resolves the current revision through one call.
-		return [][]EffectivePair{{}}
+// batchOf returns the batch that begins at start; it is empty, not nil, past the end.
+func batchOf[T any](all []T, start int) []T {
+	if start >= len(all) {
+		return []T{}
 	}
-	chunks := make([][]EffectivePair, 0, (len(pairs)+effectivePricingBatchSize-1)/effectivePricingBatchSize)
-	for start := 0; start < len(pairs); start += effectivePricingBatchSize {
-		end := min(start+effectivePricingBatchSize, len(pairs))
-		chunks = append(chunks, pairs[start:end])
+	return all[start:min(start+effectivePricingBatchSize, len(all))]
+}
+
+func dedupeBackendPairs(pairs []EffectiveBackendPair) []EffectiveBackendPair {
+	seen := make(map[EffectiveBackendPair]struct{}, len(pairs))
+	out := make([]EffectiveBackendPair, 0, len(pairs))
+	for _, pair := range pairs {
+		pair.Model, pair.BackendModel = strings.TrimSpace(pair.Model), strings.TrimSpace(pair.BackendModel)
+		if pair.Model == "" {
+			continue
+		}
+		if _, exists := seen[pair]; exists {
+			continue
+		}
+		seen[pair] = struct{}{}
+		out = append(out, pair)
 	}
-	return chunks
+	return out
+}
+
+func validateResolvedCoverage(requested []EffectiveBackendPair, resolved []ResolvedPair) error {
+	remaining := make(map[EffectiveBackendPair]bool, len(requested))
+	for _, pair := range requested {
+		remaining[pair] = true
+	}
+	for _, pair := range resolved {
+		key := EffectiveBackendPair{Model: pair.Model, BackendModel: pair.BackendModel}
+		if !remaining[key] {
+			return fmt.Errorf("effective pricing response carried an unexpected or repeated pair for %q", pair.Model)
+		}
+		delete(remaining, key)
+	}
+	if len(remaining) > 0 {
+		return fmt.Errorf("effective pricing response missing %d resolved pairs", len(remaining))
+	}
+	return nil
 }
 
 func dedupeEffectivePairs(pairs []EffectivePair) []EffectivePair {

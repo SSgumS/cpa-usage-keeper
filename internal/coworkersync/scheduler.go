@@ -2,6 +2,7 @@ package coworkersync
 
 import (
 	"context"
+	"cpa-usage-keeper/internal/coworkerupstream"
 	"errors"
 	"fmt"
 	"math"
@@ -81,7 +82,7 @@ type SchedulerOptions struct {
 	// events are priced from a real snapshot. Insertion-time cost is immutable,
 	// so backfill that ran without a snapshot would stay unpriced forever.
 	WarmupPricing func(ctx context.Context) error
-	// PricingCovers reports whether the stored snapshot answers for every requested model name. A
+	// PricingCovers reports whether the stored snapshot answers for every requested model name or pair. A
 	// startup without backfill or reconcile warms up too when it does not, as after an upgrade.
 	PricingCovers func(ctx context.Context) bool
 	// WorkDir is the service-private data root; staging lives below it.
@@ -1227,9 +1228,9 @@ func (s *Scheduler) markRepairCompleted(lookback time.Duration) error {
 		repairStateTable, now, AdapterVersion, int64(lookback), now).Error
 }
 
-// DistinctRequestedNames exposes Main's distinct requested model names for the
-// pricing union; a closed or unavailable source returns ErrSourceUnavailable.
-func (s *Scheduler) DistinctRequestedNames(ctx context.Context) ([]string, error) {
+// DistinctRequestedPairs exposes Main's distinct (requested, backend) pairs for the pricing union;
+// a closed or unavailable source returns ErrSourceUnavailable.
+func (s *Scheduler) DistinctRequestedPairs(ctx context.Context) ([]coworkerupstream.EffectiveBackendPair, error) {
 	src := s.acquireSource()
 	if src == nil {
 		return nil, ErrSourceUnavailable
@@ -1239,11 +1240,11 @@ func (s *Scheduler) DistinctRequestedNames(ctx context.Context) ([]string, error
 	if err := src.ValidateSourceSchema(ctx); err != nil {
 		return nil, distinctPairsError(err)
 	}
-	names, err := src.ReadDistinctRequestedNames(ctx, 0)
+	pairs, err := src.ReadDistinctRequestedPairs(ctx, 0)
 	if err != nil {
 		return nil, distinctPairsError(err)
 	}
-	return names, nil
+	return pairs, nil
 }
 
 func distinctPairsError(err error) error {

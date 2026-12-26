@@ -21,7 +21,7 @@ type SyncRunner struct {
 	interval time.Duration
 	// mainPairs supplies Main's distinct pairs when the source reader is open;
 	// errors are logged and ignored so local pairs still quote.
-	mainPairs func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)
+	mainPairs func(ctx context.Context) ([]coworkerupstream.EffectiveBackendPair, error)
 	// settlement runs after each successful snapshot replacement.
 	settlement func(ctx context.Context) error
 	// correction runs after a successful refresh of the Run loop only.
@@ -38,7 +38,7 @@ func NewSyncRunner(client *coworkerupstream.Client, store *SnapshotStore, interv
 // SetMainPairs wires the Main distinct-pair source; the runner unions it with
 // local pairs through LocalPairs.
 // (ref: DL-005)
-func (r *SyncRunner) SetMainPairs(provider func(ctx context.Context) ([]coworkerupstream.EffectivePair, error)) {
+func (r *SyncRunner) SetMainPairs(provider func(ctx context.Context) ([]coworkerupstream.EffectiveBackendPair, error)) {
 	r.mainPairs = provider
 }
 
@@ -56,7 +56,8 @@ func (r *SyncRunner) SetCorrection(correct func(ctx context.Context) error) {
 }
 
 // SnapshotCoversLocalNames reports whether the stored snapshot answers for every requested name
-// found locally and in Main.
+// found locally and in Main. A snapshot without pair items never does: it cannot tell whether
+// credit-manager prices by backend by now.
 func (r *SyncRunner) SnapshotCoversLocalNames(ctx context.Context) bool {
 	snapshot, found, err := r.store.Current()
 	if err != nil || !found {
@@ -72,7 +73,7 @@ func (r *SyncRunner) SnapshotCoversLocalNames(ctx context.Context) bool {
 		return false
 	}
 	for _, pair := range pairs {
-		if _, ok := findEffectiveItem(items, pair.Model); !ok {
+		if _, ok := findPairItem(items, pair.Model, pair.BackendModel); !ok {
 			return false
 		}
 	}
@@ -109,33 +110,55 @@ func (r *SyncRunner) Run(ctx context.Context) error {
 	}
 }
 
-// cachedPairs returns the pairs of the last complete snapshot so every refresh
-// requests them alongside local pairs; a round that starts before backfill or
-// Main is open must not price previously quoted pairs out of the snapshot.
-func (r *SyncRunner) cachedPairs() ([]coworkerupstream.EffectivePair, error) {
+// cachedPairs returns the names and pairs of the last complete snapshot so every refresh requests
+// them alongside local pairs; a round that starts before backfill or Main is open must not price
+// previously quoted pairs out of the snapshot.
+func (r *SyncRunner) cachedPairs() (names []coworkerupstream.EffectivePair, pairs []coworkerupstream.EffectiveBackendPair, err error) {
 	if r.store == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	snapshot, found, err := r.store.Current()
 	if err != nil || !found {
-		return nil, err
+		return nil, nil, err
 	}
-	var pairs []coworkerupstream.EffectivePair
-	if err := json.Unmarshal(snapshot.ItemsJSON, &pairs); err != nil {
+	var items []coworkerupstream.EffectiveItem
+	if err := json.Unmarshal(snapshot.ItemsJSON, &items); err != nil {
 		// The payload is never logged; the round rebuilds from local and Main pairs.
 		logrus.Warn("cached coworker pricing pairs are malformed; rebuilding from local pairs")
-		return nil, nil
+		return nil, nil, nil
 	}
 	// Older snapshots hold provider-specific items; their names are asked once, without a provider.
-	seen := make(map[string]struct{}, len(pairs))
-	names := pairs[:0]
-	for _, pair := range pairs {
-		if _, exists := seen[pair.Model]; !exists {
-			seen[pair.Model] = struct{}{}
-			names = append(names, coworkerupstream.EffectivePair{Model: pair.Model})
+	for _, item := range items {
+		if isPairItem(item) {
+			pairs = append(pairs, coworkerupstream.EffectiveBackendPair{Model: item.Model, BackendModel: item.BackendModel})
+		} else {
+			names = append(names, coworkerupstream.EffectivePair{Model: item.Model})
 		}
 	}
-	return names, nil
+	return names, pairs, nil
+}
+
+// snapshotItems is the stored form of an answer: the name items, then one item per resolved pair.
+// With pair support a name without a pair is dropped, so that no lookup by name is left when the
+// snapshot holds no pair at all.
+func snapshotItems(response coworkerupstream.EffectiveResponse) []coworkerupstream.EffectiveItem {
+	if response.Resolved == nil {
+		return response.Items
+	}
+	paired := make(map[string]bool, len(response.Resolved))
+	for _, pair := range response.Resolved {
+		paired[pair.Model] = true
+	}
+	items := make([]coworkerupstream.EffectiveItem, 0, len(response.Items)+len(response.Resolved))
+	for _, item := range response.Items {
+		if paired[item.Model] {
+			items = append(items, item)
+		}
+	}
+	for _, pair := range response.Resolved {
+		items = append(items, coworkerupstream.EffectiveItem{Model: pair.Model, BackendModel: pair.BackendModel, Segments: pair.Segments})
+	}
+	return items
 }
 
 func (r *SyncRunner) refreshOnce(ctx context.Context) error {
@@ -150,20 +173,26 @@ func (r *SyncRunner) refreshOnce(ctx context.Context) error {
 		logrus.WithError(err).Warn("local coworker pricing pair resolution failed; retaining previous snapshot")
 		return err
 	}
-	cached, err := r.cachedPairs()
+	cachedNames, cached, err := r.cachedPairs()
 	if err != nil {
 		logrus.WithError(err).Warn("cached coworker pricing pairs unreadable; retaining previous snapshot")
 		return err
 	}
 	pairs = append(pairs, cached...)
-	response, err := r.client.FetchEffectivePricingBatched(ctx, pairs)
+	// Never nil: an empty list still asks credit-manager to say whether it resolves pairs.
+	resolve := append(make([]coworkerupstream.EffectiveBackendPair, 0, len(pairs)), pairs...)
+	names := make([]coworkerupstream.EffectivePair, 0, len(pairs)+len(cachedNames))
+	for _, pair := range pairs {
+		names = append(names, coworkerupstream.EffectivePair{Model: pair.Model})
+	}
+	response, err := r.client.FetchPricingBatched(ctx, append(names, cachedNames...), resolve)
 	if err != nil {
 		// Any upstream error or partial response keeps the last complete
 		// snapshot; no partial degradation state is ever constructed.
 		logrus.WithError(err).Warn("effective pricing refresh failed; retaining previous snapshot")
 		return err
 	}
-	itemsJSON, err := json.Marshal(response.Items)
+	itemsJSON, err := json.Marshal(snapshotItems(response))
 	if err != nil {
 		logrus.WithError(err).Warn("effective pricing items failed to encode; retaining previous snapshot")
 		return err

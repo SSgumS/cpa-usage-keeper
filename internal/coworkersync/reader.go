@@ -2,6 +2,7 @@ package coworkersync
 
 import (
 	"context"
+	"cpa-usage-keeper/internal/coworkerupstream"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -592,13 +593,13 @@ func (r *SourceReader) readMaxID(ctx context.Context, table string) (int64, erro
 	return maxID.Int64, nil
 }
 
-// ReadDistinctRequestedNames returns the model names clients asked for (model_alias, or model when
-// there is none) across active and archive lanes, most recent first. A non-positive limit returns
-// every name: pricing batches later in chunks of at most 1000, so a truncating read here would
-// silently drop older models from the union.
-// Reading from the source — not from coworker events — is mandatory: names discovered only after
+// ReadDistinctRequestedPairs returns the distinct (requested name, backend model) pairs across
+// active and archive lanes, most recent first. The requested name is model_alias, or model when
+// there is none. A non-positive limit returns every pair: pricing batches later in chunks of at most
+// 1000, so a truncating read here would silently drop older pairs from the union.
+// Reading from the source — not from coworker events — is mandatory: pairs discovered only after
 // events were copied would leave the entire first backfill unpriced.
-func (r *SourceReader) ReadDistinctRequestedNames(ctx context.Context, limit int) ([]string, error) {
+func (r *SourceReader) ReadDistinctRequestedPairs(ctx context.Context, limit int) ([]coworkerupstream.EffectiveBackendPair, error) {
 	if err := r.requireEventSchema(); err != nil {
 		return nil, err
 	}
@@ -610,8 +611,8 @@ func (r *SourceReader) ReadDistinctRequestedNames(ctx context.Context, limit int
 	if hasArchive {
 		tables = append(tables, "usage_events_archive")
 	}
-	seen := make(map[string]bool)
-	var out []string
+	seen := make(map[coworkerupstream.EffectiveBackendPair]bool)
+	var out []coworkerupstream.EffectiveBackendPair
 	for _, table := range tables {
 		// model_alias is not part of the required source columns.
 		var aliasColumns int
@@ -623,22 +624,22 @@ func (r *SourceReader) ReadDistinctRequestedNames(ctx context.Context, limit int
 			name = "COALESCE(NULLIF(TRIM(model_alias), ''), model, '')"
 		}
 		rows, err := r.db.QueryContext(ctx, fmt.Sprintf(
-			`SELECT %s AS requested_name, MAX(id) AS last_id FROM %s GROUP BY requested_name ORDER BY last_id DESC`, name, table))
+			`SELECT %s AS requested_name, TRIM(COALESCE(model, '')) AS backend, MAX(id) AS last_id FROM %s GROUP BY requested_name, backend ORDER BY last_id DESC`, name, table))
 		if err != nil {
-			return nil, fmt.Errorf("read distinct requested names from %s: %w", table, err)
+			return nil, fmt.Errorf("read distinct requested pairs from %s: %w", table, err)
 		}
 		for rows.Next() {
-			var requested string
+			var pair coworkerupstream.EffectiveBackendPair
 			var lastID int64
-			if err := rows.Scan(&requested, &lastID); err != nil {
+			if err := rows.Scan(&pair.Model, &pair.BackendModel, &lastID); err != nil {
 				rows.Close()
-				return nil, fmt.Errorf("scan requested name: %w", err)
+				return nil, fmt.Errorf("scan requested pair: %w", err)
 			}
-			if seen[requested] || requested == "" {
+			if seen[pair] || pair.Model == "" {
 				continue
 			}
-			seen[requested] = true
-			out = append(out, requested)
+			seen[pair] = true
+			out = append(out, pair)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
