@@ -1863,7 +1863,8 @@ function Invoke-SandboxScript {
         $calls = Join-Path $Root 'calls.txt'
         return [pscustomobject]@{
             Exit   = $LASTEXITCODE
-            Output = ($output -replace "`e\[[0-9;]*m", '')
+            # A thrown message wraps at the host's width behind a "|" gutter; rejoin it.
+            Output = ($output -replace "`e\[[0-9;]*m", '' -replace '\r?\n[ ]*\|[ ]+', ' ')
             Calls  = @(if (Test-Path -LiteralPath $calls) { Get-Content -LiteralPath $calls })
         }
     }
