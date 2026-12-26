@@ -362,7 +362,11 @@ function Invoke-RehearsalStub {
             $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
         }
         catch { Write-Host "stub request failed: $($_.Exception.Message)" }
-        finally { $context.Response.Close() }
+        finally {
+            # Close throws when the client is gone, as after a stopped service; the stub must outlive that.
+            try { $context.Response.Close() }
+            catch { Write-Host "stub response dropped: $($_.Exception.Message)" }
+        }
     }
 }
 
