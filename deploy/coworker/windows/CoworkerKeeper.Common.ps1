@@ -1954,6 +1954,36 @@ function Get-CoworkerActiveInboundRule {
     }
 }
 
+# One bulk read of every filter, keyed by rule ID. Looking filters up rule by rule takes minutes on a
+# machine with hundreds of rules. Build it fresh for each scan. A kind whose bulk read fails is left
+# out, and a repeated ID maps to $null, so both are looked up per rule.
+function New-CoworkerFirewallFilterIndex {
+    $index = @{}
+    foreach ($kind in 'Address', 'Port', 'Application', 'Service') {
+        try {
+            $byId = @{}
+            foreach ($filter in @(& "Get-NetFirewall${kind}Filter" -PolicyStore ActiveStore -ErrorAction Stop)) {
+                $id = [string]$filter.InstanceID
+                $byId[$id] = if ($byId.ContainsKey($id)) { $null } else { $filter }
+            }
+            $index[$kind] = $byId
+        }
+        catch { Write-Verbose "bulk $kind filter read failed: $($_.Exception.Message)" }
+    }
+    return $index
+}
+
+function Get-CoworkerFirewallFilter {
+    param(
+        [Parameter(Mandatory)] $Rule,
+        [Parameter(Mandatory)] [ValidateSet('Address', 'Port', 'Application', 'Service')] [string] $Kind,
+        [hashtable] $FilterIndex
+    )
+    $id = [string]$Rule.InstanceID
+    if ($id -and $FilterIndex -and $FilterIndex[$Kind] -and $FilterIndex[$Kind][$id]) { return $FilterIndex[$Kind][$id] }
+    return $Rule | & "Get-NetFirewall${Kind}Filter" -ErrorAction SilentlyContinue
+}
+
 # Returns $true when the active firewall state already allows inbound TCP to
 # the coworker port from the declared remote scope — whether by a pre-existing
 # broad rule or by our own correct rule.
@@ -1974,8 +2004,9 @@ function Test-CoworkerPortCovered {
         if ($activeProfiles.Count -eq 0) { return $false }
 
         $allowRules = @(Get-CoworkerActiveInboundRule -Action 'Allow')
+        $filterIndex = New-CoworkerFirewallFilterIndex
         foreach ($rule in $allowRules) {
-            if (-not (Test-FirewallRuleCoversPort -Rule $rule -Port $Port -RemoteScope $RemoteScope -ActiveProfiles $activeProfiles)) { continue }
+            if (-not (Test-FirewallRuleCoversPort -Rule $rule -Port $Port -RemoteScope $RemoteScope -ActiveProfiles $activeProfiles -FilterIndex $filterIndex)) { continue }
             # A matching allow is void when an enabled inbound Block rule overlaps
             # the same traffic, because block wins over allow. Blocks are tested
             # for OVERLAP, not containment — a block covering any sub-range of the
@@ -1985,7 +2016,7 @@ function Test-CoworkerPortCovered {
             $blocked = $false
             $blockRules = @(Get-CoworkerActiveInboundRule -Action 'Block')
             foreach ($blockRule in $blockRules) {
-                if (Test-FirewallRuleOverlapsScope -Rule $blockRule -Port $Port -RemoteScope $RemoteScope -ActiveProfiles $activeProfiles) {
+                if (Test-FirewallRuleOverlapsScope -Rule $blockRule -Port $Port -RemoteScope $RemoteScope -ActiveProfiles $activeProfiles -FilterIndex $filterIndex) {
                     $blocked = $true
                     break
                 }
@@ -2065,7 +2096,8 @@ function Test-FirewallRuleShapeMatches {
         [Parameter(Mandatory)] $Rule,
         [Parameter(Mandatory)] [int] $Port,
         [Parameter(Mandatory)] [string[]] $ActiveProfiles,
-        [switch] $ForBlock
+        [switch] $ForBlock,
+        [hashtable] $FilterIndex
     )
     # Profile: rule must apply to Any or intersect the active set. An empty
     # profile value is missing data, not "does not apply": for an allow it
@@ -2083,7 +2115,7 @@ function Test-FirewallRuleShapeMatches {
     # System-program rule matches only the System process, never a userland exe.
     # A MISSING filter object is unknown scope, not "unrestricted": for an
     # allow that is not coverage, for a block it is a potential match.
-    $appFilter = $Rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+    $appFilter = Get-CoworkerFirewallFilter -Rule $Rule -Kind Application -FilterIndex $FilterIndex
     if (-not $appFilter) { return [bool]$ForBlock }
     if ($appFilter.Program -and $appFilter.Program -ne 'Any') {
         $keeperExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
@@ -2095,7 +2127,7 @@ function Test-FirewallRuleShapeMatches {
     # uncertainty contract as the program filter: an absent filter object is
     # unknown scope, not unrestricted — not coverage for an allow, a potential
     # match for a block.
-    $svcFilter = $Rule | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
+    $svcFilter = Get-CoworkerFirewallFilter -Rule $Rule -Kind Service -FilterIndex $FilterIndex
     if (-not $svcFilter) { return [bool]$ForBlock }
     if ($svcFilter.Service -and $svcFilter.Service -ne 'Any' -and $svcFilter.Service -ne $script:CoworkerServiceName) {
         return $false
@@ -2103,7 +2135,7 @@ function Test-FirewallRuleShapeMatches {
     # Protocol and local port: TCP or Any, and the port must fall in the set.
     # Unresolvable filters are uncertainty: not coverage for an allow, but a
     # potential match for a block.
-    $portFilter = $Rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+    $portFilter = Get-CoworkerFirewallFilter -Rule $Rule -Kind Port -FilterIndex $FilterIndex
     if (-not $portFilter) { return [bool]$ForBlock }
     # The firewall API reports protocols by name AND by number: TCP can arrive
     # as 'TCP' or as 6, and a numeric 6 failing a string comparison would
@@ -2156,14 +2188,15 @@ function Test-FirewallRuleCoversPort {
         [Parameter(Mandatory)] $Rule,
         [Parameter(Mandatory)] [int] $Port,
         [Parameter(Mandatory)] [string] $RemoteScope,
-        [Parameter(Mandatory)] [string[]] $ActiveProfiles
+        [Parameter(Mandatory)] [string[]] $ActiveProfiles,
+        [hashtable] $FilterIndex
     )
     try {
-        if (-not (Test-FirewallRuleShapeMatches -Rule $Rule -Port $Port -ActiveProfiles $ActiveProfiles)) { return $false }
+        if (-not (Test-FirewallRuleShapeMatches -Rule $Rule -Port $Port -ActiveProfiles $ActiveProfiles -FilterIndex $FilterIndex)) { return $false }
         # The address filter itself must be retrievable — an absent or broken
         # filter object is unknown scope, and unknown scope on an allow is not
         # coverage. Only affirmative evidence counts.
-        $addrFilter = $Rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+        $addrFilter = Get-CoworkerFirewallFilter -Rule $Rule -Kind Address -FilterIndex $FilterIndex
         if (-not $addrFilter) { return $false }
         # Local address: a rule bound to specific local addresses may or may not
         # match whichever NIC traffic arrives on — uncertain, so not coverage.
@@ -2410,11 +2443,12 @@ function Test-FirewallRuleOverlapsScope {
         [Parameter(Mandatory)] $Rule,
         [Parameter(Mandatory)] [int] $Port,
         [Parameter(Mandatory)] [string] $RemoteScope,
-        [Parameter(Mandatory)] [string[]] $ActiveProfiles
+        [Parameter(Mandatory)] [string[]] $ActiveProfiles,
+        [hashtable] $FilterIndex
     )
     try {
-        if (-not (Test-FirewallRuleShapeMatches -Rule $Rule -Port $Port -ActiveProfiles $ActiveProfiles -ForBlock)) { return $false }
-        $addrFilter = $Rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+        if (-not (Test-FirewallRuleShapeMatches -Rule $Rule -Port $Port -ActiveProfiles $ActiveProfiles -ForBlock -FilterIndex $FilterIndex)) { return $false }
+        $addrFilter = Get-CoworkerFirewallFilter -Rule $Rule -Kind Address -FilterIndex $FilterIndex
         # Local-address restriction on a block: uncertain which NIC it bites —
         # uncertainty means potentially blocking.
         if ($addrFilter -and $addrFilter.LocalAddress -and @($addrFilter.LocalAddress) -notcontains 'Any') {
@@ -3316,11 +3350,12 @@ function Get-CoworkerForeignExposure {
     )
     $rules = @(Get-CoworkerActiveInboundRule -Action 'Allow')
     $descriptors = @()
+    $filterIndex = New-CoworkerFirewallFilterIndex
     foreach ($rule in $rules) {
-        $addrFilter = $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
-        $portFilter = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-        $appFilter = $rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
-        $svcFilter = $rule | Get-NetFirewallServiceFilter -ErrorAction SilentlyContinue
+        $addrFilter = Get-CoworkerFirewallFilter -Rule $rule -Kind Address -FilterIndex $filterIndex
+        $portFilter = Get-CoworkerFirewallFilter -Rule $rule -Kind Port -FilterIndex $filterIndex
+        $appFilter = Get-CoworkerFirewallFilter -Rule $rule -Kind Application -FilterIndex $filterIndex
+        $svcFilter = Get-CoworkerFirewallFilter -Rule $rule -Kind Service -FilterIndex $filterIndex
         $owned = Test-CoworkerFirewallRuleIdentity -Rule $rule -Port $Port
         $descriptors += [pscustomobject]@{
             Name          = $rule.Name

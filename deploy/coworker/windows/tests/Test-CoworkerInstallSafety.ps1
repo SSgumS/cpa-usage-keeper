@@ -40,6 +40,83 @@ $tempRoot = Join-Path ([IO.Path]::GetTempPath()) "coworker-install-safety-$([gui
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
 
 try {
+    # --- Bulk firewall filter lookup ----------------------------------------
+    # Runs both firewall scans against mocked cmdlets. -Bulk picks how the bulk read behaves.
+    function Invoke-FirewallScan {
+        param([object[]] $Rules, [ValidateSet('Full', 'Missing', 'Repeated', 'Denied', 'DeniedPort')] [string] $Bulk)
+        $script:fwRules = $Rules
+        $script:fwBulk = $Bulk
+        $script:fwPerRule = @()
+        function Get-NetConnectionProfile { [CmdletBinding()] param() [pscustomobject]@{ NetworkCategory = 'Private' } }
+        function Get-NetFirewallRule {
+            [CmdletBinding()] param($Name, $PolicyStore, $Direction, $Action, $Enabled)
+            @($script:fwRules | Where-Object { $_.Action -eq $Action })
+        }
+        function Get-MockFilter {
+            param([string] $Kind, $Rule)
+            if ($Rule) { $script:fwPerRule += "$Kind/$($Rule.Name)"; return $Rule.$Kind }
+            if ($script:fwBulk -eq 'Denied' -or ($script:fwBulk -eq 'DeniedPort' -and $Kind -eq 'Port')) { throw 'Access is denied.' }
+            foreach ($item in $script:fwRules) {
+                if ($script:fwBulk -eq 'Missing' -and $item.Name -eq 'Allow-8319') { continue }
+                $item.$Kind
+                # A second filter under the same rule ID that would answer differently.
+                if ($script:fwBulk -eq 'Repeated' -and $item.Name -eq 'Allow-8319') {
+                    [pscustomobject]@{ InstanceID = $item.InstanceID; Protocol = 'UDP'; LocalPort = '1'; RemoteAddress = '10.0.0.1'; LocalAddress = 'Any'; Program = 'C:\other.exe'; Service = 'other' }
+                }
+            }
+        }
+        function Get-NetFirewallAddressFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)] $InputObject, $PolicyStore) process { Get-MockFilter 'Address' $InputObject } }
+        function Get-NetFirewallPortFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)] $InputObject, $PolicyStore) process { Get-MockFilter 'Port' $InputObject } }
+        function Get-NetFirewallApplicationFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)] $InputObject, $PolicyStore) process { Get-MockFilter 'Application' $InputObject } }
+        function Get-NetFirewallServiceFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)] $InputObject, $PolicyStore) process { Get-MockFilter 'Service' $InputObject } }
+        # The exposure evaluator joins the program path on this root; the default needs a C: drive.
+        $appRoot = $script:CoworkerAppRoot
+        $script:CoworkerAppRoot = $tempRoot
+        try {
+            return [pscustomobject]@{
+                Covered = Test-CoworkerPortCovered -Port 8319 -RemoteScope 'Any'
+                Notice  = Get-CoworkerForeignExposureNotice -Port 8319 -AllowedRemoteAddress '192.168.10.20'
+                PerRule = @($script:fwPerRule)
+            }
+        }
+        finally { $script:CoworkerAppRoot = $appRoot }
+    }
+    function New-FirewallScanRule {
+        param([string] $Name, [string] $Action = 'Allow', [string] $Port = '8319')
+        $id = "id-$Name"
+        return [pscustomobject]@{
+            Name = $Name; InstanceID = $id; DisplayName = $Name; Direction = 'Inbound'; Action = $Action; Enabled = 'True'; Profile = 'Private'; Owner = ''
+            Address = [pscustomobject]@{ InstanceID = $id; RemoteAddress = 'Any'; LocalAddress = 'Any' }
+            Port = [pscustomobject]@{ InstanceID = $id; Protocol = 'TCP'; LocalPort = $Port; RemotePort = 'Any' }
+            Application = [pscustomobject]@{ InstanceID = $id; Program = 'Any'; Package = '' }
+            Service = [pscustomobject]@{ InstanceID = $id; Service = 'Any' }
+        }
+    }
+    $scanRules = @(
+        New-FirewallScanRule -Name 'Allow-8319'
+        New-FirewallScanRule -Name 'Allow-9000' -Port '9000'
+        New-FirewallScanRule -Name 'Block-9000' -Action 'Block' -Port '9000'
+    )
+    Check 'firewall bulk: filters are read once per scan, with no per-rule lookup, and a later scan reads again' {
+        $result = Invoke-FirewallScan -Rules $scanRules -Bulk 'Full'
+        Expect ($result.Covered) 'covering rule not found'
+        Expect ($result.Notice -match 'Allow-8319' -and $result.Notice -notmatch 'Allow-9000') "notice: $($result.Notice)"
+        Expect ($result.PerRule.Count -eq 0) "per-rule lookups: $($result.PerRule -join ', ')"
+        $blocked = Invoke-FirewallScan -Rules (@($scanRules) + @(New-FirewallScanRule -Name 'Block-8319' -Action 'Block')) -Bulk 'Full'
+        Expect (-not $blocked.Covered) 'a block rule added after the first scan was not seen'
+    }
+    foreach ($case in 'Missing', 'Repeated', 'Denied', 'DeniedPort') {
+        Check "firewall bulk: $case bulk data falls back to the per-rule lookup with the same result" {
+            $full = Invoke-FirewallScan -Rules $scanRules -Bulk 'Full'
+            $result = Invoke-FirewallScan -Rules $scanRules -Bulk $case
+            Expect ($result.Covered -eq $full.Covered -and $result.Notice -ceq $full.Notice) "covered $($result.Covered), notice: $($result.Notice)"
+            $names = @($result.PerRule | ForEach-Object { $_.Split('/')[1] } | Sort-Object -Unique)
+            $expected = if ($case -like 'Denied*') { 'Allow-8319,Allow-9000,Block-9000' } else { 'Allow-8319' }
+            Expect (($names -join ',') -ceq $expected) "per-rule lookups for '$($names -join ',')', expected '$expected'"
+            if ($case -eq 'DeniedPort') { Expect (@($result.PerRule | Where-Object { $_ -notlike 'Port/*' }).Count -eq 0) "other kinds looked up per rule: $($result.PerRule -join ', ')" }
+        }
+    }
+
     # --- Firewall exposure evaluator ----------------------------------------
     function New-Rule {
         param([hashtable] $Set = @{})
