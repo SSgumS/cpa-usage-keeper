@@ -441,7 +441,7 @@ SERVICE_NAME: CPAUsageKeeperCoworker
     Check 'state root repair: the staging root creates the state root protected before maintenance-staging' {
         $manage = Get-Content -LiteralPath (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1') -Raw
         $fnAt = $manage.IndexOf('function Get-CoworkerMaintenanceStagingRoot {')
-        $nextFnAt = $manage.IndexOf('function Get-CoworkerSourceRelease', $fnAt)
+        $nextFnAt = $manage.IndexOf('function Get-CoworkerRequiredInventoryKeys', $fnAt)
         $body = $manage.Substring($fnAt, $nextFnAt - $fnAt)
         $protectAt = $body.IndexOf('New-CoworkerProtectedDirectory -Path $script:CoworkerProtectedStateRoot')
         $stagingAt = $body.IndexOf("'maintenance-staging'")

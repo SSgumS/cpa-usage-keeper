@@ -326,7 +326,8 @@ Check 'plugin menu entry is offered whether or not any Keeper release pair is te
     $script:CoworkerAppRoot = $appRoot
     $ids = @(Get-CoworkerCreditMenuActions | ForEach-Object Id)
     Expect ($ids -join ',' -ceq 'update,restore,resolve,back') "sub-menu ids: $($ids -join ',')"
-    Expect ($script:ManagerTestedReleasePairs.Count -eq 0) 'test precondition: no tested pairs in the real controller'
+    $script:ManagerTestedReleasePairs = @()
+    Expect (@(Get-CoworkerCreditMenuActions).Count -eq 4) 'the plugin sub-menu depends on the release pairs'
     [IO.File]::WriteAllText((Join-Path $appRoot 'plugin-hold-intent.json'), '{}')
     $ids = @(Get-CoworkerCreditMenuActions | ForEach-Object Id)
     Expect ($ids[0] -ceq 'recover-hold') "an open hold record does not offer recovery first: $($ids -join ',')"
@@ -1048,7 +1049,7 @@ Check 'an open hold record blocks conflicting operations before any prompt or re
     $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 1) "update exit code $code"
     Expect ($script:m.Prompts.Count -eq $promptsBefore) 'a conflicting update prompted before the refusal'
-    foreach ($id in @('remove', 'upgrade', 'rollback', 'install')) {
+    foreach ($id in @('remove', 'upgrade', 'recover', 'install')) {
         $code = Invoke-CoworkerMenuAction -Id $id -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
         Expect ($code -eq 1) "$id exit code $code"
     }
@@ -1449,16 +1450,11 @@ Check 'a Persian digit or an overflowing number in the plugin menu is refused an
     Expect ($script:m.Answers.Count -eq 0 -and $script:m.LockEnters -eq 0) 'the invalid numbers were not re-asked cleanly'
 }
 
-Check 'maintenance source prompts re-ask an empty answer and accept a quoted path' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    function Get-CoworkerSourceRelease { param($ZipPath, $ChecksumPath, $Tag, $StagingRoot) $script:m.Events.Add("source:$ZipPath|$ChecksumPath"); return 'ok' }
-    try {
-        Set-PluginAnswers @('', '"C:\drop\keeper.zip"', '', 'C:\drop\checksums.txt')
-        $null = Read-CoworkerSourceRelease -Tag 'v1.0.0' -StagingRoot $f.Staging
-        Expect (Test-Event 'source:C:\drop\keeper.zip|C:\drop\checksums.txt') "events: $($script:m.Events -join ', ')"
-        Expect ($script:m.Answers.Count -eq 0) 'answers left unused'
-    }
-    finally { Remove-Item -Path Function:\Get-CoworkerSourceRelease -ErrorAction SilentlyContinue }
+Check 'a required prompt re-asks an empty answer and accepts a quoted path' {
+    [void](New-PluginFixture -LiveSeed 'live-original')
+    Set-PluginAnswers @('', '"C:\drop\keeper.zip"')
+    Expect ((Read-CoworkerRequiredLine -Prompt 'path') -ceq 'C:\drop\keeper.zip') 'quoted path was not accepted'
+    Expect ($script:m.Answers.Count -eq 0) 'answers left unused'
 }
 
 Write-Host ''

@@ -67,9 +67,48 @@ $script:ManagerMaxPromptAttempts = 3
 $script:ManagerMaxScopeAttempts = 5
 $script:ManagerSupportedLanguages = @('fa', 'en')
 $script:ManagerUninstallScriptName = 'Uninstall-CoworkerKeeper.ps1'
-# Release pairs whose upgrade and rollback passed the offline suite. Empty in this build:
-# no pair is tested, so upgrade, rollback and journal-directed recovery stay disabled.
-$script:ManagerTestedReleasePairs = @()
+$script:ManagerRolledBackPrefix = 'Upgrade rolled back:'
+# Upgrades this package can perform. SourceInventory is the SHA-256 of each file as the published
+# source ZIP holds it (CRLF scripts, so never computed from git), which proves an installed or
+# recovered source release without asking for its ZIP.
+$script:ManagerTestedReleasePairs = @(
+    [pscustomobject]@{
+        SourceTag       = 'v2.2.3-coworker-beta09'
+        TargetTag       = 'v2.2.3-coworker-beta10'
+        SourceInventory = [ordered]@{
+            'cpa-usage-keeper.exe'                                = '931c38fa84b6633636e2030213429cfb17136bab68ef8588a19eeacefcf07a6b'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'           = '57cdea7b2950d070733a0941fae340fd79843a048d775b5568c1e1f419fb701a'
+            'coworker-deploy/Register-CoworkerKeeperService.ps1'  = '9bb48ec4579638aae0c8f946e3709c8e79044f31ef2d7ba9aab8d59f35e9eea2'
+            'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
+            'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
+            'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
+            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = 'ae12f581e41926a29d8391147dc519b23bb4bc37cf6ff5180f5b89f16286cdc4'
+            'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '2106875e2465311672d60ed13b1422dbe4d637911ce221de3c4d0d9b3ae9bca2'
+            'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
+            'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
+            'coworker-deploy/Update-CreditManagerDll.ps1'         = '4a4a4356b326f3da0a7fdbfacca0c9e58ce13ec3cf67a26367c2e60d41697296'
+            'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
+        }
+    }
+    [pscustomobject]@{
+        SourceTag       = 'v2.2.3-coworker-beta08'
+        TargetTag       = 'v2.2.3-coworker-beta10'
+        SourceInventory = [ordered]@{
+            'cpa-usage-keeper.exe'                                = 'b84215be294ccd7c03ac46c62d47ad1c8b8b01c832a6a041cd3ce951340131d9'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'           = 'c2e9aa2e3c1790796c14c16e65f7ca322c02087ac08cf2ea5426fca13712f983'
+            'coworker-deploy/Register-CoworkerKeeperService.ps1'  = '5199a9f5cdb4ea1972d87fb3902966abf66584c5af2c71880ed73bf5836bad5c'
+            'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
+            'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
+            'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
+            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = 'ae12f581e41926a29d8391147dc519b23bb4bc37cf6ff5180f5b89f16286cdc4'
+            'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '2106875e2465311672d60ed13b1422dbe4d637911ce221de3c4d0d9b3ae9bca2'
+            'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
+            'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
+            'coworker-deploy/Update-CreditManagerDll.ps1'         = '4a4a4356b326f3da0a7fdbfacca0c9e58ce13ec3cf67a26367c2e60d41697296'
+            'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
+        }
+    }
+)
 $script:CoworkerActiveLanguage = 'en'
 
 # ---------------------------------------------------------------------------
@@ -102,6 +141,7 @@ $script:CoworkerTextCatalog = @{
     'state.RetainedData'   = @{ fa = 'داده یا تنظیمات باقی‌مانده'; en = 'Retained data present' }
     'state.Running'        = @{ fa = 'در حال اجرا (هویت تأییدشده)'; en = 'Running (identity verified)' }
     'state.Stopped'        = @{ fa = 'متوقف (هویت تأییدشده)'; en = 'Stopped (identity verified)' }
+    'state.Upgradable' = @{ fa = 'نسخهٔ قابل ارتقا (فایل‌ها تأییدشده)'; en = 'Upgradable (a previous release this package can upgrade)' }
     'state.Interrupted'    = @{ fa = 'عملیات ناتمام'; en = 'Interrupted operation' }
     'state.Mixed'          = @{ fa = 'وضعیت مخلوط یا ناسازگار'; en = 'Mixed or inconsistent' }
     'state.Unknown'        = @{ fa = 'نامشخص'; en = 'Unknown' }
@@ -121,7 +161,8 @@ $script:CoworkerTextCatalog = @{
     'next.RetainedData'    = @{ fa = 'داده‌های باقی‌مانده فقط با پذیرش صریح و بازسازی تنظیمات نصب می‌شوند.'; en = 'Retained data is adopted only with explicit adoption and settings regeneration consent.' }
     'next.Running'         = @{ fa = 'برای بررسی وضعیت زنده verify را اجرا کنید. این کار چیزی را تغییر نمی‌دهد.'; en = 'Run verify to check live state. This changes nothing.' }
     'next.Stopped'         = @{ fa = 'سرویس را با مدیر سرویس عادی شروع کنید، سپس verify کنید. نصب و ارتقا تا زمان توقف پیشنهاد نمی‌شود.'; en = 'Start the keeper through its normal service manager, then verify. Install and upgrade are not offered while it is stopped.' }
-    'next.Interrupted'     = @{ fa = 'عملیات قبلی تمام نشده است. نصب یا ارتقا نکنید و ابتدا با ابزار بازیابی وضعیت را مشخص کنید.'; en = 'An earlier operation did not finish. Do not install or upgrade; reconcile it with the recovery tool first.' }
+    'next.Upgradable' = @{ fa = 'از فهرست «ارتقای Coworker Keeper» را انتخاب کنید. اگر سرویس متوقف است، ابتدا آن را شروع کنید.'; en = 'Choose "Upgrade Coworker Keeper" from the menu. If the service is stopped, start it first.' }
+    'next.Interrupted' = @{ fa = 'عملیات قبلی تمام نشده است. «بازیابی عملیات ناتمام (طبق دفترچهٔ عملیات)» را از فهرست انتخاب کنید؛ برای حذف ناتمام، گزینهٔ حذف را انتخاب کنید.'; en = 'An earlier operation did not finish. Choose "Recover an interrupted operation (journal-directed)" from the menu; for an interrupted removal choose Remove.' }
     'next.Mixed'           = @{ fa = 'سرویس، پوشهٔ برنامه یا رسید با یک نصب کامل نمی‌خوانند. پیش از هر تغییر، بررسی دستی کنید.'; en = 'The service, app folder or receipt do not describe one complete install. Diagnose manually before any change.' }
     'next.Unknown'         = @{ fa = 'وضعیت نامشخص است؛ تا روشن شدن فقط بررسی‌های فقط‌خواندنی مجاز است.'; en = 'State is unknown; only read-only checks are allowed until it is clear.' }
     'menu.status'     = @{ fa = 'نمایش وضعیت (فقط خواندنی)'; en = 'Show status (read-only)' }
@@ -317,7 +358,6 @@ $script:CoworkerTextCatalog = @{
     'op.failed'        = @{ fa = 'عملیات با خطا متوقف شد: {0}. بازگشت به منو.'; en = 'The operation stopped with an error: {0}. Back to the menu.' }
     'menu.remove'      = @{ fa = 'حذف Coworker Keeper (با تأیید جداگانه)'; en = 'Remove Coworker Keeper (separate confirmations)' }
     'menu.upgrade'     = @{ fa = 'ارتقای Coworker Keeper'; en = 'Upgrade Coworker Keeper' }
-    'menu.rollback'    = @{ fa = 'بازگردانی به نسخهٔ قبلی'; en = 'Roll back to a previous release' }
     'menu.recover'     = @{ fa = 'بازیابی عملیات ناتمام (طبق دفترچهٔ عملیات)'; en = 'Recover an interrupted operation (journal-directed)' }
     'maint.noTestedPair' = @{ fa = 'هیچ جفت نسخهٔ آزمون‌شده‌ای ثبت نشده است؛ این عملیات خودکار انجام نمی‌شود.'; en = 'No tested release pair is recorded; this operation is not performed automatically.' }
     'maint.refused'    = @{ fa = 'رد شد: {0} هیچ تغییری داده نشد.'; en = 'Refused: {0} Nothing was changed.' }
@@ -326,55 +366,36 @@ $script:CoworkerTextCatalog = @{
     'maint.fingerprint' = @{ fa = 'اثرانگشت: {0}'; en = 'Fingerprint: {0}' }
     'maint.interrupted' = @{ fa = 'یک عملیات ناتمام وجود دارد؛ ابتدا بازیابی را اجرا کنید.'; en = 'An interrupted operation exists; run recovery first.' }
     'maint.alreadyCurrent' = @{ fa = 'این نصب با بستهٔ جاری برابر است؛ ارتقا لازم نیست.'; en = 'The install already matches this package; no upgrade is needed.' }
-    'maint.untestedPair' = @{ fa = 'این جفت نسخه آزمون‌شده نیست؛ هیچ تغییری داده نمی‌شود.'; en = 'This release pair has not passed the tests; nothing will be changed.' }
     'maint.notNewer'   = @{ fa = 'نسخهٔ مقصد باید از نسخهٔ نصب‌شده جدیدتر باشد؛ ارتقای هم‌نسخه یا کاهش نسخه انجام نمی‌شود.'; en = 'The target must be newer than the installed release; same-version or downgrade is not performed.' }
-    'maint.sourceNotInstalled' = @{ fa = 'فایل‌های نصب‌شده با ZIP منبع تأییدشده برابر نیستند: {0}'; en = 'Installed files do not match the approved source ZIP: {0}' }
     'maint.stopped'    = @{ fa = 'سرویس متوقف است؛ ابتدا آن را از مدیر سرویس عادی شروع کنید.'; en = 'The service is stopped; start it through the normal service manager first.' }
-    'maint.zipPrompt'  = @{ fa = 'مسیر کامل ZIP منبع تأییدشده'; en = 'Full path to the approved source ZIP' }
-    'maint.checksumPrompt' = @{ fa = 'مسیر کامل فهرست checksum تأییدشده'; en = 'Full path to the trusted checksum list' }
-    'maint.sourceTagPrompt' = @{ fa = 'نسخهٔ منبع از میان [{0}]'; en = 'Source release, one of [{0}]' }
-    'maint.sourceTagInvalid' = @{ fa = 'نسخهٔ منبع در فهرست جفت‌های آزمون‌شده نیست.'; en = 'The source release is not in the tested pair list.' }
-    'maint.sourceNoKeeper' = @{ fa = 'فایل cpa-usage-keeper.exe در ZIP منبع پیدا نشد.'; en = 'cpa-usage-keeper.exe is missing from the source ZIP.' }
     'maint.tagUnsupported' = @{ fa = 'برچسب نسخهٔ {0} پشتیبانی نمی‌شود؛ فقط vMAJOR.MINOR.PATCH یا vMAJOR.MINOR.PATCH-coworker-betaNN مجاز است.'; en = 'Release tag {0} is not supported; only vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-coworker-betaNN is allowed.' }
     'maint.channelUnsafe' = @{ fa = 'گام از نسخهٔ پایدار به نسخهٔ بتا مجاز نیست.'; en = 'A step from a stable release to a beta release is refused.' }
-    'maint.notOlder' = @{ fa = 'نسخهٔ بازگردانده‌شده باید از نسخهٔ جاری قدیمی‌تر باشد.'; en = 'The restored release must be older than the current release.' }
-    'maint.pricingBlocked' = @{ fa = 'بررسی قیمت‌گذاری مدل انتخابی ناموفق بود؛ ارتقا پیش از توقف سرویس متوقف شد.'; en = 'The pricing check for the selected model failed; the upgrade stopped before the service was stopped.' }
-    'maint.pricingChanged' = @{ fa = 'نتیجهٔ بررسی قیمت‌گذاری پیش از تغییر عوض شد؛ هیچ تغییری انجام نشد.'; en = 'The pricing result changed before the change; no change was made.' }
     'maint.inventoryIncomplete' = @{ fa = 'فهرست بستهٔ منبع کامل نیست؛ فایل {0} در آن نیست.'; en = 'The source inventory is incomplete; {0} is not listed.' }
     'maint.inventoryMismatch' = @{ fa = 'فایل‌های نصب‌شده با بستهٔ تأییدشده برابر نیستند: {0}'; en = 'Installed files do not match the verified package: {0}' }
     'maint.recoveryNoProvenance' = @{ fa = 'نقطهٔ بازیابی پوشهٔ scripts-backup ندارد؛ بازگردانی رد شد.'; en = 'The recovery point has no scripts-backup folder; restore is refused.' }
     'maint.recoveryTampered' = @{ fa = 'فایل‌های نقطهٔ بازیابی با ZIP منبع برابر نیستند: {0}'; en = 'Recovery point files do not match the source ZIP: {0}' }
-    'maint.untestedKeepData' = @{ fa = 'این جفت برای نگه‌داشتن داده آزمون نشده و نقطهٔ بازیابی نسخهٔ پایگاه داده ندارد؛ بازگردانی انجام نمی‌شود.'; en = 'This pair is not tested for keep-data and the recovery point has no database snapshot; the reversal is blocked.' }
     'maint.held'       = @{ fa = 'سرویس متوقف و غیرفعال نگه داشته شد و شروع نشد.'; en = 'The service is held stopped and disabled; it was not started.' }
     'maint.holdFailed' = @{ fa = 'نگه‌داشتن سرویس تأیید نشد: {0}. سرویس را دستی متوقف و غیرفعال کنید.'; en = 'Holding the service could not be verified: {0}. Stop and disable the service by hand.' }
-    'maint.downtimeQ'  = @{ fa = 'سرویس Coworker هنگام ارتقا متوقف می‌شود. این وقفه را می‌پذیرید؟'; en = 'The Coworker service stops during the upgrade. Accept this downtime?' }
-    'maint.reversalQ'  = @{ fa = 'اگر بررسی‌های بعد از ارتقا نگذرد، نسخهٔ منبع از نقطهٔ بازیابی برگردانده می‌شود؛ با بازیابی پایگاه داده، تغییرات بعد از آن نقطه از دست می‌رود. این بازگردانی را می‌پذیرید؟'; en = 'If post-upgrade checks fail, the source release is restored from its recovery point; restoring the database loses changes made after that snapshot. Accept this reversal?' }
     'maint.upgradeQ'   = @{ fa = 'برای ارتقا «UPGRADE» را تایپ کنید، یا «c» برای لغو'; en = "Type 'UPGRADE' to upgrade, or 'c' to cancel" }
     'maint.upgradeDone' = @{ fa = 'ارتقا انجام شد و بررسی‌های خودکار گذشتند. تأییدهای خارجی هنوز در انتظار هستند.'; en = 'Upgrade completed and automated checks passed. External acceptance checks remain pending.' }
-    'maint.upgradeVerifyFailed' = @{ fa = 'ارتقا نصب شد اما بررسی‌ها نگذشتند؛ بازگردانی تأییدشده آغاز می‌شود.'; en = 'The upgrade is installed but checks did not pass; the approved reversal starts now.' }
-    'maint.reversed'   = @{ fa = 'نسخهٔ منبع بازگردانده شد و بررسی‌هایش گذشت؛ ارتقا برگشت داده شد.'; en = 'The source release was restored and its checks passed; the upgrade was reversed.' }
-    'maint.reversalFailed' = @{ fa = 'بازگردانی کامل نشد یا بررسی‌هایش نگذشت. وضعیت را ببینید؛ تلاش خودکار دیگری انجام نمی‌شود.'; en = 'Reversal did not complete or its checks failed. Check status; nothing is retried automatically.' }
-    'maint.noDatabaseSnapshot' = @{ fa = 'نقطهٔ بازیابی نسخهٔ پایگاه داده ندارد؛ بازگردانی پایگاه داده انجام نمی‌شود. از KEEP استفاده کنید.'; en = 'The recovery point holds no database snapshot, so the database cannot be restored. Use KEEP.' }
-    'maint.noRecoveryPoint' = @{ fa = 'نقطهٔ بازیابی‌ای که با این نسخه و هش کیپر برابر باشد پیدا نشد.'; en = 'No recovery point matches this release and keeper hash.' }
-    'maint.startModeUnknown' = @{ fa = 'نوع شروع سرویس قابل خواندن نیست؛ بازگردانی انجام نمی‌شود.'; en = 'The service start mode cannot be read; restore is not performed.' }
-    'maint.dataChoiceQ' = @{ fa = 'برای نگه‌داشتن داده‌های فعلی «KEEP»، برای بازگردانی نسخهٔ پایگاه داده «RESTORE» را تایپ کنید'; en = "Type 'KEEP' to keep current data, or 'RESTORE' to restore the database snapshot" }
-    'maint.dataChoiceInvalid' = @{ fa = 'فقط «KEEP» یا «RESTORE» معتبر است.'; en = "Only 'KEEP' or 'RESTORE' is valid." }
-    'maint.dataLossQ'  = @{ fa = 'این جفت فقط با بازگردانی نسخهٔ پایگاه داده آزمون شده است؛ تغییرات بعد از نسخه از دست می‌رود. می‌پذیرید؟'; en = 'This pair is tested only with a database snapshot restore; changes after the snapshot are lost. Accept?' }
-    'maint.rollbackDowntimeQ' = @{ fa = 'سرویس Coworker در بازگردانی متوقف و دوباره شروع می‌شود. می‌پذیرید؟'; en = 'The Coworker service stops and restarts during rollback. Accept?' }
-    'maint.rollbackQ'  = @{ fa = 'برای بازگردانی «ROLLBACK» را تایپ کنید، یا «c» برای لغو'; en = "Type 'ROLLBACK' to roll back, or 'c' to cancel" }
-    'maint.rollbackDone' = @{ fa = 'بازگردانی انجام شد و بررسی‌های نسخهٔ بازگردانده گذشتند. تأییدهای خارجی هنوز در انتظار هستند.'; en = 'Rollback completed and checks for the restored release passed. External acceptance checks remain pending.' }
-    'maint.rollbackVerifyFailed' = @{ fa = 'بازگردانی انجام شد اما بررسی‌ها نگذشتند. keeper آماده اعلام نمی‌شود.'; en = 'Rollback ran but checks did not pass. The keeper is not declared ready.' }
+    'maint.upgradeWarnings' = @{ fa = 'هشدارهای ارتقا:'; en = 'Warnings from the upgrade:' }
+    'maint.upgradeMirrorUnconfirmed' = @{ fa = 'نسخهٔ جدید نصب شده و اجرا می‌شود، اما کپی داده از کیپر اصلی تأیید نشد. هشدار mirror بالا را بخوانید و وضعیت همگام‌سازی را در مرورگر بررسی کنید.'; en = 'The new version is installed and running, but copying from the Main Keeper is not confirmed. Read the mirror warning above and check the sync status in the browser.' }
+    'upgrade.summary' = @{ fa = 'ارتقا از {0} به {1}. سرویس Coworker چند دقیقه متوقف می‌شود. داده‌ها و تنظیمات حفظ می‌شوند. اگر ارتقا ناموفق باشد، نسخهٔ قبلی خودکار برمی‌گردد. تا پایان کار این پنجره را نبندید.'; en = 'Upgrade from {0} to {1}. The Coworker service is down for a few minutes. Data and settings are kept. If the upgrade fails, the previous version returns automatically. Do not close this window until it finishes.' }
+    'maint.rolledBack' = @{ fa = 'ارتقا ناموفق بود و برگردانده شد؛ نسخهٔ قبلی {0} در حال اجراست. علت را برطرف کنید و دوباره ارتقا دهید. {1}'; en = 'The upgrade failed and was undone; the previous version {0} is running. Fix the cause and upgrade again. {1}' }
+    'maint.needsRecover' = @{ fa = 'ارتقا کامل نشد: {0} اکنون «بازیابی عملیات ناتمام (طبق دفترچهٔ عملیات)» را از فهرست انتخاب کنید.'; en = 'The upgrade did not finish: {0} Now choose "Recover an interrupted operation (journal-directed)" from the menu.' }
+    'maint.unsupportedSource' = @{ fa = 'نسخهٔ نصب‌شده پشتیبانی نمی‌شود؛ این بسته فقط از {0} ارتقا می‌دهد و فایل‌ها باید دست‌نخورده باشند.'; en = 'The installed version is not supported; this package upgrades only from {0}, with unchanged files.' }
     'maint.noJournal'  = @{ fa = 'دفترچهٔ عملیات ناتمامی پیدا نشد.'; en = 'No interrupted operation journal was found.' }
+    'maint.recoverUnknownVersion' = @{ fa = 'این بسته نسخهٔ ثبت‌شده در این عملیات را نمی‌شناسد. از نصب‌کنندهٔ نسخهٔ {0} استفاده کنید.'; en = 'This package does not know the release this operation used. Use the installer of release {0}.' }
     'maint.journalNoPoint' = @{ fa = 'دفترچه مرحله‌ای را ثبت کرده که فایل‌ها را از نقطهٔ بازیابی برمی‌گرداند، اما نقطه‌ای ثبت نکرده است. هیچ تغییری داده نشد.'; en = 'The journal records a stage that restores from a recovery point but names none. Nothing was changed.' }
     'maint.pointNotJournal' = @{ fa = 'نقطهٔ بازیابی‌ای که دفترچه مشخص کرده ناقص است یا بیرون از پوشهٔ versions قرار دارد. نقطهٔ جایگزین استفاده نمی‌شود و هیچ تغییری داده نشد.'; en = 'The recovery point named by the journal is missing, incomplete or outside the versions folder. No substitute is used. Nothing was changed.' }
-    'maint.reversalJournal' = @{ fa = 'بعد از بررسی ناموفق ارتقا هنوز دفترچه‌ای باقی است؛ بازگردانی شروع نمی‌شود و سرویس متوقف و غیرفعال نگه داشته می‌شود.'; en = 'A journal is still present after the failed upgrade check, so the reversal is not started. The service is held stopped and disabled.' }
-    'maint.recoverPoint' = @{ fa = 'نقطهٔ بازیابی: نسخهٔ {0}، کیپر {1}. این نقطه پیش از این تأیید با ZIP منبع تأییدشده مقایسه شده است.'; en = 'Recovery point: version {0}, keeper {1}. It was compared with the approved source ZIP before this confirmation.' }
-    'maint.recoverNotProven' = @{ fa = 'فایل‌های نصب‌شده نه با بستهٔ جاری و نه با ZIP منبع تأییدشده برابر هستند: {0}'; en = 'Installed files match neither this package nor the approved source ZIP: {0}' }
+    'maint.recoverPoint' = @{ fa = 'نقطهٔ بازیابی: نسخهٔ {0}، کیپر {1}. این نقطه پیش از این تأیید با هش‌های ثبت‌شده مقایسه شده است.'; en = 'Recovery point: version {0}, keeper {1}. It was compared with the pinned hashes before this confirmation.' }
+    'maint.recoverNotProven' = @{ fa = 'سرویس یا فایل اجرایی نصب‌شده اثبات نشد: {0}'; en = 'The installed service or keeper could not be proven: {0}' }
     'maint.recoverJournal' = @{ fa = 'دفترچه: عملیات {0}، وضعیت {1}، اثبات هویت: {2}. بازیابی فقط طبق همین دفترچه انجام می‌شود.'; en = 'Journal: operation {0}, status {1}, identity proof: {2}. Recovery follows this journal only.' }
     'maint.proofSame'  = @{ fa = 'همان نسخهٔ بستهٔ جاری'; en = 'same release as this package' }
-    'maint.proofSource' = @{ fa = 'ZIP منبع تأییدشده'; en = 'approved source ZIP' }
+    'maint.proofSource' = @{ fa = 'نسخهٔ منبع ثبت‌شده در این بسته'; en = 'a source release pinned in this package' }
     'maint.recoverQ'   = @{ fa = 'برای بازیابی «RECOVER» را تایپ کنید، یا «c» برای لغو'; en = "Type 'RECOVER' to recover, or 'c' to cancel" }
-    'recover.pending'  = @{ fa = 'بازیابی آفلاین از دفترچه انجام شد. بررسی زنده هنوز در انتظار است: سرویس را با مدیر عادی شروع کنید، سپس verify را اجرا کنید.'; en = 'Recovered offline from the journal. Live verification is pending: start the service through its normal manager, then run verify.' }
+    'recover.done' = @{ fa = 'بازیابی انجام شد. نسخهٔ نصب‌شده: {0}.'; en = 'Recovery finished. Installed version: {0}.' }
+    'recover.retryUpgrade' = @{ fa = 'می‌توانید ارتقا را دوباره امتحان کنید.'; en = 'You can try the upgrade again.' }
     'remove.journalPending' = @{ fa = 'یک عملیات ناتمام وجود دارد؛ پیش از حذف آن را مشخص کنید.'; en = 'An interrupted operation exists; resolve it before removal.' }
     'remove.summary'   = @{ fa = 'حذف سرویس {0}، قانون فایروال مالک این نصب، پوشهٔ برنامه و نسخه‌های بازیابی. Main Keeper و CPA دست‌نخورده می‌مانند.'; en = 'Removes service {0}, the firewall rule this install owns, the app folder and its recovery versions. Main Keeper and CPA are left running.' }
     'remove.keepsData' = @{ fa = 'تنظیمات و داده‌های کاری در پوشهٔ داده نگه داشته می‌شوند.'; en = 'Settings and work data in the data folder are kept.' }
@@ -940,6 +961,7 @@ function Get-CoworkerManagerStatus {
 
     $trustState = 'NotApplicable'
     $trustReasonKey = 'trust.notInstalled'
+    $upgradeSourceTag = ''
     if ($serviceState -eq 'Present' -or $appInstalled) {
         if ($null -eq $Generation) {
             $trustState = 'Unavailable'
@@ -951,6 +973,7 @@ function Get-CoworkerManagerStatus {
                 $trust = Test-CoworkerInstalledKeeperTrust -Identity $identity -Generation $Generation -Layout $Layout
                 $trustState = if ($trust.Trusted) { 'Trusted' } else { 'Untrusted' }
                 $trustReasonKey = $trust.ReasonKey
+                $upgradeSourceTag = Get-CoworkerUpgradeSourceTag -Identity $identity -TrustReasonKey $trustReasonKey -TargetTag ([string]$Generation.Tag)
             }
             catch {
                 $trustState = 'Unavailable'
@@ -979,6 +1002,7 @@ function Get-CoworkerManagerStatus {
         TrustState          = $trustState
         TrustReasonKey      = $trustReasonKey
         AdoptionCandidate   = $null
+        UpgradeSourceTag    = $upgradeSourceTag
     }
     $status | Add-Member -NotePropertyName State -NotePropertyValue (Get-CoworkerManagerState -Status $status) -Force
 
@@ -1033,6 +1057,7 @@ function Get-CoworkerManagerState {
         if ($Status.ServiceRunning) { return 'Running' }
         return 'Stopped'
     }
+    if ($serviceHere -and $Status.AppInstalled -and $Status.UpgradeSourceTag) { return 'Upgradable' }
     return 'Mixed'
 }
 
@@ -1114,7 +1139,6 @@ function Get-CoworkerMenuActions {
     $actions.Add([pscustomobject]@{ Id = 'remove'; Label = (Get-CoworkerText -Key 'menu.remove'); Enabled = $removal.Enabled; Reason = $removal.Reason })
     foreach ($maintenance in @(
             @{ Id = 'upgrade'; Key = 'menu.upgrade' },
-            @{ Id = 'rollback'; Key = 'menu.rollback' },
             @{ Id = 'recover'; Key = 'menu.recover' }
         )) {
         $availability = Get-CoworkerMaintenanceAvailability -Status $Status -Action $maintenance.Id -CurrentTag $CurrentTag
@@ -1669,7 +1693,10 @@ function Invoke-CoworkerInstallScript {
     }
     catch {
         $message = Get-CoworkerSanitizedText -Text $_.Exception.Message -Secrets $Secrets
-        throw "install script failed: $message"
+        # The upgrade script's undo marker must stay at the start for the caller to recognise it.
+        if (-not $message.StartsWith($script:ManagerRolledBackPrefix, [StringComparison]::Ordinal)) { $message = "install script failed: $message" }
+        $failLines = @($captured | Where-Object { $_ -cmatch '\A\s*FAIL\s' })
+        throw (@($message) + $failLines -join "`n")
     }
     return , $captured.ToArray()
 }
@@ -1679,12 +1706,14 @@ function Invoke-CoworkerInstallScript {
 function Invoke-CoworkerKeeperGate {
     param(
         [Parameter(Mandatory)] [string] $BundleDir,
-        [Parameter(Mandatory)] [string] $Model
+        [AllowEmptyString()] [string] $Model = ''
     )
     $global:LASTEXITCODE = 0
+    $gateArguments = @{}
+    if ($Model) { $gateArguments['PricingModel'] = $Model }
     $captured = [System.Collections.Generic.List[string]]::new()
     try {
-        & (Join-Path $BundleDir 'Test-CoworkerKeeperDeployment.ps1') -PricingModel $Model *>&1 | ForEach-Object { $captured.Add((Get-CoworkerSanitizedText -Text ([string]$_))) }
+        & (Join-Path $BundleDir 'Test-CoworkerKeeperDeployment.ps1') @gateArguments *>&1 | ForEach-Object { $captured.Add((Get-CoworkerSanitizedText -Text ([string]$_))) }
     }
     catch {
         $captured.Add((Get-CoworkerSanitizedText -Text $_.Exception.Message))
@@ -1718,13 +1747,11 @@ function Invoke-CoworkerVerificationRun {
         [Parameter(Mandatory)] [pscustomobject] $Package,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $Model,
+        [AllowEmptyString()] [string] $Model = '',
         [int] $ReadinessTimeoutSeconds = 90,
-        # Runs the gate and parser from this verified bundle when the checked generation differs
-        # (a restored release): its own scripts and parser never run.
-        [pscustomobject] $GateGeneration = $null
+        # The upgrade could not prove the mirror, so passing here is not reported as all checks passed.
+        [switch] $MirrorUnconfirmed
     )
-    $runtimeGeneration = if ($null -ne $GateGeneration) { $GateGeneration } else { $Generation }
     $identity = Get-CoworkerInstalledKeeperIdentity -Layout $Layout
     $trust = Test-CoworkerInstalledKeeperTrust -Identity $identity -Generation $Generation -Layout $Layout
     if (-not $trust.Trusted) {
@@ -1735,7 +1762,7 @@ function Invoke-CoworkerVerificationRun {
 
     $readinessPassed = $true
     try {
-        $urls = Get-CoworkerHealthUrls -ParserPath (Get-CoworkerBundledParserPath -Generation $runtimeGeneration)
+        $urls = Get-CoworkerHealthUrls -ParserPath (Get-CoworkerBundledParserPath -Generation $Generation)
         Wait-HealthyEndpoint -Url $urls.Readyz -Label 'Coworker readiness' -TimeoutSeconds $ReadinessTimeoutSeconds | Out-Null
         Write-CoworkerText -Key 'verify.ready' -Color 'Green'
     }
@@ -1744,7 +1771,7 @@ function Invoke-CoworkerVerificationRun {
         Write-CoworkerText -Key 'verify.notReady' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
     }
 
-    $gate = Invoke-CoworkerKeeperGate -BundleDir $runtimeGeneration.BundleDir -Model $Model
+    $gate = Invoke-CoworkerKeeperGate -BundleDir $Generation.BundleDir -Model $Model
     Write-CoworkerGateSummary -Gate $gate
     $gatePassed = ($gate.ExitCode -eq 0)
 
@@ -1764,7 +1791,9 @@ function Invoke-CoworkerVerificationRun {
     }
 
     $passed = $readinessPassed -and $gatePassed -and $exposureClear
-    if ($passed) { Write-CoworkerText -Key 'verify.automatedOk' -Color 'Green' }
+    if ($passed) {
+        if (-not $MirrorUnconfirmed) { Write-CoworkerText -Key 'verify.automatedOk' -Color 'Green' }
+    }
     else { Write-CoworkerText -Key 'verify.automatedNo' -Color 'Red' }
     Write-CoworkerText -Key 'pending.header' -Color 'Yellow'
     Write-Host "  - $(Get-CoworkerText -Key 'pending.items')" -ForegroundColor Yellow
@@ -1842,15 +1871,14 @@ function Invoke-CoworkerScopeAdoptionOperation {
 }
 
 # ---------------------------------------------------------------------------
-# Maintenance gate. Upgrade and rollback need a tested release pair that names the other
-# release; an untested or missing pair blocks them before any prompt. Journal-directed
-# recovery needs no pair when the installed files match this package (same generation).
+# Maintenance gate. Upgrade needs the installed keeper to be a source release pinned in this
+# package; anything else blocks it before any prompt. Journal-directed recovery needs a journal.
 # ---------------------------------------------------------------------------
 
 function Get-CoworkerMaintenanceAvailability {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Status,
-        [Parameter(Mandatory)] [ValidateSet('upgrade', 'rollback', 'recover')] [string] $Action,
+        [Parameter(Mandatory)] [ValidateSet('upgrade', 'recover')] [string] $Action,
         [AllowEmptyString()] [string] $CurrentTag = ''
     )
     $stateReason = Get-CoworkerText -Key 'menu.notApplicable' -Arguments @($Status.State)
@@ -1861,21 +1889,19 @@ function Get-CoworkerMaintenanceAvailability {
     if ($Status.JournalState -ne 'None') {
         return [pscustomobject]@{ Enabled = $false; Reason = (Get-CoworkerText -Key 'maint.interrupted') }
     }
-    if ($Action -eq 'upgrade') {
-        if (-not ($Status.ServiceState -eq 'Present' -and $Status.AppInstalled -and $Status.ServiceRunning)) {
-            return [pscustomobject]@{ Enabled = $false; Reason = $stateReason }
-        }
-        if ($Status.TrustState -eq 'Trusted') {
-            return [pscustomobject]@{ Enabled = $false; Reason = (Get-CoworkerText -Key 'maint.alreadyCurrent') }
-        }
+    $refuse = { param($Text) [pscustomobject]@{ Enabled = $false; Reason = $Text } }
+    if ($Status.State -eq 'Upgradable') {
+        if (-not $Status.ServiceRunning) { return & $refuse (Get-CoworkerText -Key 'maint.stopped') }
+        return [pscustomobject]@{ Enabled = $true; Reason = '' }
     }
-    elseif ($Status.State -ne 'Running') {
-        return [pscustomobject]@{ Enabled = $false; Reason = $stateReason }
+    if (-not ($Status.ServiceState -eq 'Present' -and $Status.AppInstalled)) { return & $refuse $stateReason }
+    if ($Status.TrustState -eq 'Trusted') { return & $refuse (Get-CoworkerText -Key 'maint.alreadyCurrent') }
+    $sourceTags = @(Get-CoworkerPairsForTarget -Tag $CurrentTag | ForEach-Object { $_.SourceTag })
+    if ($sourceTags.Count -eq 0) { return & $refuse (Get-CoworkerText -Key 'maint.noTestedPair') }
+    if ($Status.TrustReasonKey -eq 'trust.keeperHash') {
+        return & $refuse (Get-CoworkerText -Key 'maint.unsupportedSource' -Arguments @($sourceTags -join ', '))
     }
-    if (@(Get-CoworkerPairsForTarget -Tag $CurrentTag).Count -eq 0) {
-        return [pscustomobject]@{ Enabled = $false; Reason = (Get-CoworkerText -Key 'maint.noTestedPair') }
-    }
-    return [pscustomobject]@{ Enabled = $true; Reason = '' }
+    return & $refuse $stateReason
 }
 
 # ---------------------------------------------------------------------------
@@ -2142,12 +2168,10 @@ function Invoke-CoworkerRemovalOperation {
 }
 
 # ---------------------------------------------------------------------------
-# Release pairs and source proof. A pair names a source and a target release whose
-# upgrade and reverse rollback passed the offline suite. The live list is empty; tests set
-# $script:ManagerTestedReleasePairs to synthetic pairs. A release other than the verified
-# package is proven by its own ZIP, a trusted checksum row and the launcher's checks, and its
-# complete file inventory must match the installed files under the operation lock. Nothing
-# inside any ZIP or installed folder runs here: only hashes and parser-free file reads.
+# Release pairs and source proof. A pair names a source release, the target that upgrades it, and
+# the source's file hashes. A release other than the verified package is proven by those pins, and
+# its complete file inventory must match the installed files under the operation lock. Nothing
+# installed runs here: only hashes and parser-free file reads.
 # ---------------------------------------------------------------------------
 
 $script:ManagerReleaseTagPattern = '\Av(?<major>0|[1-9]\d*)\.(?<minor>0|[1-9]\d*)\.(?<patch>0|[1-9]\d*)(?:-coworker-beta(?<beta>\d{2}))?\z'
@@ -2195,28 +2219,41 @@ function Get-CoworkerPairsForTarget {
     return @($script:ManagerTestedReleasePairs | Where-Object { $_.TargetTag -ceq $Tag })
 }
 
-function Find-CoworkerTestedPair {
+function Find-CoworkerPairByKeeper {
     param(
-        [Parameter(Mandatory)] [string] $SourceTag,
-        [Parameter(Mandatory)] [string] $SourceKeeperSha256,
-        [Parameter(Mandatory)] [string] $TargetTag
+        [AllowEmptyString()] [string] $TargetTag = '',
+        [AllowEmptyString()] [string] $KeeperSha256 = ''
     )
-    return (@($script:ManagerTestedReleasePairs | Where-Object {
-                $_.SourceTag -ceq $SourceTag -and $_.SourceKeeperSha256 -ceq $SourceKeeperSha256 -and $_.TargetTag -ceq $TargetTag
+    return (@(Get-CoworkerPairsForTarget -Tag $TargetTag | Where-Object {
+                [string]$_.SourceInventory['cpa-usage-keeper.exe'] -ceq $KeeperSha256
             }) | Select-Object -First 1)
 }
 
-# Recovery may name either end of a pair: the journal's other release can be the source or the target.
-function Find-CoworkerTestedPairEitherWay {
+# The pinned release the installed keeper is, when its exe hash is the only thing that keeps the
+# install from being this package's own. The other files are proven before any upgrade write.
+function Get-CoworkerUpgradeSourceTag {
     param(
-        [Parameter(Mandatory)] [string] $CurrentTag,
-        [Parameter(Mandatory)] [string] $CurrentKeeperSha256,
-        [Parameter(Mandatory)] [string] $OtherTag,
-        [Parameter(Mandatory)] [string] $OtherKeeperSha256
+        [Parameter(Mandatory)] [pscustomobject] $Identity,
+        [Parameter(Mandatory)] [string] $TrustReasonKey,
+        [AllowEmptyString()] [string] $TargetTag = ''
     )
-    $forward = Find-CoworkerTestedPair -SourceTag $OtherTag -SourceKeeperSha256 $OtherKeeperSha256 -TargetTag $CurrentTag
-    if ($null -ne $forward) { return $forward }
-    return (Find-CoworkerTestedPair -SourceTag $CurrentTag -SourceKeeperSha256 $CurrentKeeperSha256 -TargetTag $OtherTag)
+    if ($TrustReasonKey -cne 'trust.keeperHash') { return '' }
+    $pair = Find-CoworkerPairByKeeper -TargetTag $TargetTag -KeeperSha256 ([string]$Identity.KeeperSha256)
+    if ($null -eq $pair) { return '' }
+    return [string]$pair.SourceTag
+}
+
+# A pinned source in the shape the trust, inventory and recovery-point checks take.
+function ConvertTo-CoworkerPairRelease {
+    param([Parameter(Mandatory)] [pscustomobject] $Pair)
+    return [pscustomobject]@{
+        Tag          = [string]$Pair.SourceTag
+        KeeperSha256 = [string]$Pair.SourceInventory['cpa-usage-keeper.exe']
+        WinSwSha256  = [string]$Pair.SourceInventory['coworker-deploy/WinSW-x64.exe']
+        Inventory    = @(foreach ($key in $Pair.SourceInventory.Keys) {
+                [pscustomobject]@{ RelativePath = [string]$key; Sha256 = [string]$Pair.SourceInventory[$key] }
+            })
+    }
 }
 
 function Get-CoworkerMaintenanceStagingRoot {
@@ -2226,70 +2263,9 @@ function Get-CoworkerMaintenanceStagingRoot {
     return $root
 }
 
-# Boundary: the launcher's checks decide whether a ZIP is the approved release. The checksum
-# row is required first, then the layout and pins, then extraction into a fresh folder.
-function Get-CoworkerSourceRelease {
-    param(
-        [Parameter(Mandatory)] [string] $ZipPath,
-        [Parameter(Mandatory)] [string] $ChecksumPath,
-        [Parameter(Mandatory)] [string] $Tag,
-        [Parameter(Mandatory)] [string] $StagingRoot
-    )
-    $sha256 = Assert-CoworkerArchiveChecksum -ArchivePath $ZipPath -ArchiveName (Split-Path -Leaf $ZipPath) -ChecksumPath $ChecksumPath
-    Get-CoworkerZipEvidence -ZipPath $ZipPath -Tag $Tag | Out-Null
-    $stagingDirectory = Join-Path $StagingRoot ([guid]::NewGuid().ToString('N'))
-    try {
-        Expand-CoworkerVerifiedArchive -ZipPath $ZipPath -Destination $stagingDirectory | Out-Null
-        $packageRoot = Join-Path $stagingDirectory (Get-CoworkerTopDirectoryName -Tag $Tag)
-        $evidence = Get-CoworkerPackageEvidence -PackageRoot $packageRoot -Tag $Tag
-    }
-    catch {
-        Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
-        throw
-    }
-    $keeper = @($evidence.Inventory | Where-Object { $_.RelativePath -ceq $script:ManagerKeeperBinaryName })
-    if ($keeper.Count -ne 1) { throw (Get-CoworkerText -Key 'maint.sourceNoKeeper') }
-    return [pscustomobject]@{
-        Tag              = $Tag
-        Sha256           = $sha256
-        ZipPath          = $ZipPath
-        StagingDirectory = $stagingDirectory
-        Root             = $packageRoot
-        BundleDir        = (Join-Path $packageRoot 'coworker-deploy')
-        Generation       = [string]$evidence.Generation
-        KeeperSha256     = [string]$keeper[0].Sha256
-        WinSwSha256      = [string]$evidence.Pins.WinSWSha256
-        Inventory        = $evidence.Inventory
-    }
-}
-
-function Remove-CoworkerSourceRelease {
-    param([AllowNull()] [pscustomobject] $Release)
-    if ($null -ne $Release -and (Test-Path -LiteralPath $Release.StagingDirectory)) {
-        Remove-Item -LiteralPath $Release.StagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Read-CoworkerSourceRelease {
-    param(
-        [Parameter(Mandatory)] [string] $Tag,
-        [Parameter(Mandatory)] [string] $StagingRoot
-    )
-    $zipPath = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'maint.zipPrompt')
-    $checksumPath = Read-CoworkerRequiredLine -Prompt (Get-CoworkerText -Key 'maint.checksumPrompt')
-    return (Get-CoworkerSourceRelease -ZipPath $zipPath -ChecksumPath $checksumPath -Tag $Tag -StagingRoot $StagingRoot)
-}
-
-function Read-CoworkerCandidateTag {
-    param([Parameter(Mandatory)] [string[]] $AllowedTags)
-    $tag = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'maint.sourceTagPrompt' -Arguments @($AllowedTags -join ', '))
-    if ($AllowedTags -cnotcontains $tag) { throw (Get-CoworkerText -Key 'maint.sourceTagInvalid') }
-    return $tag
-}
-
 # ---------------------------------------------------------------------------
 # Installed-file inventory. The nine scripts, the parser, the keeper and WinSW are compared
-# against the verified archive, not only the keeper and WinSW hashes, and never by tag text.
+# against the verified or pinned inventory, not only the keeper and WinSW hashes, and never by tag text.
 # ---------------------------------------------------------------------------
 
 function Get-CoworkerRequiredInventoryKeys { return $script:ManagerRequiredInventoryKeys }
@@ -2399,15 +2375,6 @@ function Get-CoworkerRecoveryPoints {
     return $points.ToArray()
 }
 
-function Find-CoworkerRecoveryPoint {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $Version,
-        [Parameter(Mandatory)] [string] $KeeperSha256
-    )
-    return (Get-CoworkerRecoveryPoints -Layout $Layout | Where-Object { $_.Version -ceq $Version -and $_.KeeperSha256 -ceq $KeeperSha256 } | Select-Object -First 1)
-}
-
 # Boundary: the service start mode the SCM reports. A restore keeps exactly this mode.
 function Get-CoworkerServiceStartFacts {
     param([Parameter(Mandatory)] [string] $ServiceName)
@@ -2451,38 +2418,8 @@ function Invoke-CoworkerLockedWrite {
     }
 }
 
-# A standalone restore. The verified rollback script captures the live start mode and starts its own
-# journal; prior start-mode overrides are reserved for journal-inherited and recovery runs.
-function Invoke-CoworkerRestoreScript {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $CurrentGeneration,
-        [Parameter(Mandatory)] [pscustomobject] $RecoveryPoint,
-        [Parameter(Mandatory)] [bool] $RestoreDatabase
-    )
-    $arguments = @{
-        RecoveryDir = [string]$RecoveryPoint.Path
-        ParserPath  = (Get-CoworkerBundledParserPath -Generation $CurrentGeneration)
-    }
-    if ($RestoreDatabase) { $arguments['RestoreDatabase'] = $true }
-    Invoke-CoworkerInstallScript -ScriptPath (Join-Path $CurrentGeneration.BundleDir 'Rollback-CoworkerKeeper.ps1') -Arguments $arguments | Out-Null
-}
-
-# A restored release passes only when the gate and readiness pass from the current verified bundle
-# AND the restored installed files match its archive. The restored release's own scripts never run.
-function Test-CoworkerRestoredRelease {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [pscustomobject] $CurrentGeneration,
-        [Parameter(Mandatory)] [pscustomobject] $Release,
-        [Parameter(Mandatory)] [string] $Model
-    )
-    $verdict = Invoke-CoworkerVerificationRun -Package $Release -Generation $Release -GateGeneration $CurrentGeneration -Layout $Layout -Model $Model -ReadinessTimeoutSeconds 90
-    if (-not $verdict.Passed) { return $false }
-    return (Test-CoworkerInstalledMatches -Layout $Layout -Verified $Release)
-}
-
-# Holds the service stopped and disabled, without a journal, after a failed reversal or restore whose
-# schema or files cannot be trusted. Each step is read back; nothing is started.
+# Holds the service stopped and disabled, without a journal, when the running generation cannot be
+# trusted. Each step is read back; nothing is started.
 function Invoke-CoworkerServiceHold {
     param([hashtable] $Ops = $null)
     if ($null -eq $Ops) { $Ops = New-CoworkerHoldOps }
@@ -2505,84 +2442,62 @@ function Invoke-CoworkerServiceHold {
     return 'hold-failed'
 }
 
-# Any failed reversal leaves an unverified or incompatible generation: it is held, never started.
-function Stop-CoworkerAfterFailedReversal {
-    Write-CoworkerText -Key 'maint.reversalFailed' -Color 'Red'
-    Invoke-CoworkerServiceHold | Out-Null
+function Get-CoworkerUpgradeFingerprint {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Release,
+        [Parameter(Mandatory)] [pscustomobject] $Package,
+        [Parameter(Mandatory)] [string] $InstalledTrustState,
+        [Parameter(Mandatory)] [string] $InventoryDigest
+    )
+    return Get-CoworkerTextSha256 -Text (@('upgrade', $Release.Tag, $Release.KeeperSha256, $Package.Tag, $Package.Sha256,
+            $InstalledTrustState, $InventoryDigest) -join '|')
+}
+
+# The upgrade script gates and undoes inside its own transaction, so a failure is only classified
+# here: undone (the previous version proven running), needs Recover, refused, or unknown.
+function Resolve-CoworkerUpgradeFailure {
+    param(
+        [Parameter(Mandatory)] [string] $Message,
+        [Parameter(Mandatory)] [pscustomobject] $Layout,
+        [Parameter(Mandatory)] [pscustomobject] $Release,
+        [Parameter(Mandatory)] [bool] $Unchanged
+    )
+    $journalPresent = try { $null -ne (Get-CoworkerJournal) } catch { $true }
+    if ($journalPresent) {
+        Write-CoworkerText -Key 'maint.needsRecover' -Arguments @($Message) -Color 'Red'
+        return 2
+    }
+    if ($Message.StartsWith($script:ManagerRolledBackPrefix, [StringComparison]::Ordinal)) {
+        $restored = Get-CoworkerManagerStatus -Layout $Layout -Generation $Release
+        if ($restored.ServiceRunning -and (Test-CoworkerInstalledMatches -Layout $Layout -Verified $Release)) {
+            Write-CoworkerText -Key 'maint.rolledBack' -Arguments @($Release.Tag, $Message) -Color 'Yellow'
+            return 3
+        }
+    }
+    elseif ($Unchanged) {
+        Write-CoworkerText -Key 'maint.refused' -Arguments @($Message) -Color 'Red'
+        return 1
+    }
+    Write-CoworkerText -Key 'maint.failed' -Arguments @($Message) -Color 'Red'
     return 2
 }
 
-function Get-CoworkerUpgradeFingerprint {
-    param(
-        [Parameter(Mandatory)] [string] $SourceTag,
-        [Parameter(Mandatory)] [string] $SourceKeeperSha256,
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [string] $Model,
-        [Parameter(Mandatory)] [pscustomobject] $Pair,
-        [Parameter(Mandatory)] [string] $InstalledTrustState,
-        [Parameter(Mandatory)] [string] $InventoryDigest,
-        [Parameter(Mandatory)] [string] $PricingRevision
-    )
-    return Get-CoworkerTextSha256 -Text (@('upgrade', $SourceTag, $SourceKeeperSha256, $Package.Tag, $Package.Sha256, $Model,
-            [string]$Pair.KeepDataTested, $InstalledTrustState, $InventoryDigest, $PricingRevision) -join '|')
-}
-
-function Invoke-CoworkerUpgradePricingCheck {
-    param([Parameter(Mandatory)] [string] $Model, [Parameter(Mandatory)] [securestring] $ManagementKey)
-    $verdict = Invoke-CoworkerPricingProbe -BaseUrl $script:ManagerCreditManagerBaseUrl -Model $Model -ManagementKey $ManagementKey
-    Write-CoworkerPricingVerdict -Verdict $verdict
-    return $verdict
-}
-
-# Reverses a failed upgrade from its recovery point. A pair not tested for keep-data needs the
-# snapshot and its restore; otherwise the reversal is blocked and the service is held. Every failed
-# path holds the service stopped and disabled.
-function Invoke-CoworkerReversal {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [pscustomobject] $CurrentGeneration,
-        [Parameter(Mandatory)] [pscustomobject] $Release,
-        [Parameter(Mandatory)] [pscustomobject] $Pair,
-        [Parameter(Mandatory)] [string] $Model
-    )
-    # The reversal is a standalone rollback that runs only when the upgrade left no journal. Any journal
-    # means the state is unproven, so the reversal does not start and the service is held.
-    if ($null -ne (Get-CoworkerJournal)) {
-        Write-CoworkerText -Key 'maint.reversalJournal' -Color 'Red'
-        return (Stop-CoworkerAfterFailedReversal)
-    }
-    $point = Find-CoworkerRecoveryPoint -Layout $Layout -Version $Release.Tag -KeeperSha256 $Release.KeeperSha256
-    if ($null -eq $point) {
-        Write-CoworkerText -Key 'maint.noRecoveryPoint' -Color 'Red'
-        return (Stop-CoworkerAfterFailedReversal)
-    }
-    $restoreDatabase = -not [bool]$Pair.KeepDataTested
-    if ($restoreDatabase -and -not $point.HasDatabaseSnapshot) {
-        Write-CoworkerText -Key 'maint.untestedKeepData' -Color 'Red'
-        return (Stop-CoworkerAfterFailedReversal)
-    }
+# The install receipt follows the package now installed. A receipt that cannot be rewritten does not
+# undo a verified upgrade.
+function Update-CoworkerUpgradeReceipt {
+    param([Parameter(Mandatory)] [pscustomobject] $Package)
     try {
-        Assert-CoworkerRecoveryPointProvenance -Point $point -Release $Release
+        $receipt = Read-CoworkerOwnershipReceipt
+        if ($null -eq $receipt -or [string]$receipt.State -cne 'completed') { return }
+        $fields = @{}
+        foreach ($property in $receipt.PSObject.Properties) { $fields[$property.Name] = $property.Value }
+        $fields['Tag'] = $Package.Tag
+        $fields['PackageSha256'] = $Package.Sha256
+        Write-CoworkerReceiptSafe -Receipt $fields
     }
     catch {
-        Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-        return (Stop-CoworkerAfterFailedReversal)
+        Write-CoworkerText -Key 'op.failed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow'
     }
-    $fingerprintNow = {
-        $live = Find-CoworkerRecoveryPoint -Layout $Layout -Version $Release.Tag -KeeperSha256 $Release.KeeperSha256
-        $livePath = if ($null -eq $live) { '' } else { [string]$live.Path }
-        Get-CoworkerTextSha256 -Text (@('reverse', $livePath, [string]$restoreDatabase, (Get-CoworkerInstalledDigest -Layout $Layout)) -join '|')
-    }
-    $reviewed = & $fingerprintNow
-    $code = Invoke-CoworkerLockedWrite -Fingerprint $fingerprintNow -ReviewedFingerprint $reviewed -Write {
-        Invoke-CoworkerRestoreScript -CurrentGeneration $CurrentGeneration -RecoveryPoint $point -RestoreDatabase $restoreDatabase
-    }
-    if ($code -ne 0) { return (Stop-CoworkerAfterFailedReversal) }
-    if (Test-CoworkerRestoredRelease -Layout $Layout -CurrentGeneration $CurrentGeneration -Release $Release -Model $Model) {
-        Write-CoworkerText -Key 'maint.reversed' -Color 'Yellow'
-        return 3
-    }
-    return (Stop-CoworkerAfterFailedReversal)
 }
 
 function Invoke-CoworkerUpgradeOperation {
@@ -2591,63 +2506,55 @@ function Invoke-CoworkerUpgradeOperation {
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
-    $availability = Get-CoworkerMaintenanceAvailability -Status $status -Action 'upgrade' -CurrentTag $Package.Tag
-    if (-not $availability.Enabled) {
-        Write-CoworkerText -Key 'maint.refused' -Arguments @($availability.Reason) -Color 'Red'
-        return 1
-    }
-    $stagingRoot = Get-CoworkerMaintenanceStagingRoot
-    $release = $null
-    $key = $null
+    $warnings = @()
     try {
-        $sourceTag = Read-CoworkerCandidateTag -AllowedTags @(Get-CoworkerPairsForTarget -Tag $Package.Tag | ForEach-Object { $_.SourceTag })
-        $release = Read-CoworkerSourceRelease -Tag $sourceTag -StagingRoot $stagingRoot
-        $pair = Find-CoworkerTestedPair -SourceTag $sourceTag -SourceKeeperSha256 $release.KeeperSha256 -TargetTag $Package.Tag
-        if ($null -eq $pair) { throw (Get-CoworkerText -Key 'maint.untestedPair') }
-        if ((Compare-CoworkerReleaseTag -Left $sourceTag -Right $Package.Tag) -ge 0) { throw (Get-CoworkerText -Key 'maint.notNewer') }
-        if (-not (Test-CoworkerReleaseChannelStep -Earlier $sourceTag -Later $Package.Tag)) { throw (Get-CoworkerText -Key 'maint.channelUnsafe') }
-        Assert-CoworkerInstalledInventory -Layout $Layout -Verified $release
-        $installed = Get-CoworkerManagerStatus -Layout $Layout -Generation $release
-        if ($installed.TrustState -ne 'Trusted') {
-            throw (Get-CoworkerText -Key 'maint.sourceNotInstalled' -Arguments @((Get-CoworkerText -Key $installed.TrustReasonKey)))
-        }
-        if (-not $installed.ServiceRunning) { throw (Get-CoworkerText -Key 'maint.stopped') }
-
-        $model = Read-CoworkerPricingModel
-        $key = Read-CoworkerSecret -Prompt (Get-CoworkerText -Key 'secret.keyPrompt')
-        $probe = Invoke-CoworkerUpgradePricingCheck -Model $model -ManagementKey $key
-        if (-not $probe.Ok) { throw (Get-CoworkerText -Key 'maint.pricingBlocked') }
-
-        Read-CoworkerApproval -Question (Get-CoworkerText -Key 'maint.downtimeQ')
-        Read-CoworkerApproval -Question (Get-CoworkerText -Key 'maint.reversalQ')
+        $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
+        $availability = Get-CoworkerMaintenanceAvailability -Status $status -Action 'upgrade' -CurrentTag $Package.Tag
+        if (-not $availability.Enabled) { throw $availability.Reason }
+        $release = ConvertTo-CoworkerPairRelease -Pair (@(Get-CoworkerPairsForTarget -Tag $Package.Tag |
+                    Where-Object { $_.SourceTag -ceq $status.UpgradeSourceTag })[0])
+        if ((Compare-CoworkerReleaseTag -Left $release.Tag -Right $Package.Tag) -ge 0) { throw (Get-CoworkerText -Key 'maint.notNewer') }
+        if (-not (Test-CoworkerReleaseChannelStep -Earlier $release.Tag -Later $Package.Tag)) { throw (Get-CoworkerText -Key 'maint.channelUnsafe') }
         $fingerprintNow = {
-            $liveInstalled = Get-CoworkerManagerStatus -Layout $Layout -Generation $release
-            Get-CoworkerUpgradeFingerprint -SourceTag $sourceTag -SourceKeeperSha256 $release.KeeperSha256 -Package $Package -Model $model -Pair $pair `
-                -InstalledTrustState $liveInstalled.TrustState -InventoryDigest (Get-CoworkerInstalledDigest -Layout $Layout) -PricingRevision $probe.Revision
+            Assert-CoworkerInstalledInventory -Layout $Layout -Verified $release
+            $installed = Get-CoworkerManagerStatus -Layout $Layout -Generation $release
+            if ($installed.TrustState -ne 'Trusted') {
+                throw (Get-CoworkerText -Key 'maint.recoverNotProven' -Arguments @((Get-CoworkerText -Key $installed.TrustReasonKey)))
+            }
+            if (-not $installed.ServiceRunning) { throw (Get-CoworkerText -Key 'maint.stopped') }
+            Get-CoworkerUpgradeFingerprint -Release $release -Package $Package -InstalledTrustState $installed.TrustState `
+                -InventoryDigest (Get-CoworkerInstalledDigest -Layout $Layout)
         }
         $reviewed = & $fingerprintNow
+        Write-CoworkerText -Key 'upgrade.summary' -Arguments @($release.Tag, $Package.Tag) -Color 'Cyan'
         Write-CoworkerText -Key 'maint.fingerprint' -Arguments @($reviewed.Substring(0, 16))
         Read-CoworkerTypedWord -Word 'UPGRADE' -Question (Get-CoworkerText -Key 'maint.upgradeQ')
 
-        $code = Invoke-CoworkerLockedWrite -Fingerprint $fingerprintNow -ReviewedFingerprint $reviewed -Write {
-            $again = Invoke-CoworkerUpgradePricingCheck -Model $model -ManagementKey $key
-            if (-not $again.Ok) { throw (Get-CoworkerText -Key 'maint.pricingBlocked') }
-            if ($again.Revision -cne $probe.Revision) { throw (Get-CoworkerText -Key 'maint.pricingChanged') }
-            $upgradeArguments = @{ ParserPath = (Get-CoworkerBundledParserPath -Generation $Generation); PricingModel = $model }
-            $upgradeArguments['KeeperZipPath'] = $Package.ZipPath
-            $upgradeArguments['KeeperSha256'] = $Package.Sha256
-            Invoke-CoworkerInstallScript -ScriptPath (Join-Path $Generation.BundleDir 'Upgrade-CoworkerKeeper.ps1') -Arguments $upgradeArguments | Out-Null
+        Enter-CoworkerOperationLock
+        try {
+            # A file that changed since the review fails its pin here, before any write.
+            if ((& $fingerprintNow) -cne $reviewed) {
+                Write-CoworkerText -Key 'maint.changed' -Color 'Red'
+                return 1
+            }
+            try {
+                $lines = Invoke-CoworkerInstallScript -ScriptPath (Join-Path $Generation.BundleDir 'Upgrade-CoworkerKeeper.ps1') -Arguments @{
+                    ParserPath    = (Get-CoworkerBundledParserPath -Generation $Generation)
+                    KeeperZipPath = $Package.ZipPath
+                    KeeperSha256  = $Package.Sha256
+                }
+                # The gate runs before and after the swap, so the same warning can appear twice.
+                $warnings = @($lines | Where-Object { $_ -cmatch '\A\s*WARN\s' } | Select-Object -Unique)
+            }
+            catch {
+                $message = Get-CoworkerSanitizedText -Text $_.Exception.Message
+                $unchanged = try { (& $fingerprintNow) -ceq $reviewed } catch { $false }
+                return (Resolve-CoworkerUpgradeFailure -Message $message -Layout $Layout -Release $release -Unchanged $unchanged)
+            }
         }
-        if ($code -ne 0) { return $code }
-
-        $verdict = Invoke-CoworkerVerificationRun -Package $Package -Generation $Generation -Layout $Layout -Model $model -ReadinessTimeoutSeconds 90
-        if ($verdict.Passed -and (Test-CoworkerInstalledMatches -Layout $Layout -Verified $Package)) {
-            Write-CoworkerText -Key 'maint.upgradeDone' -Color 'Green'
-            return 0
+        finally {
+            Exit-CoworkerOperationLock
         }
-        Write-CoworkerText -Key 'maint.upgradeVerifyFailed' -Color 'Red'
-        return (Invoke-CoworkerReversal -Layout $Layout -CurrentGeneration $Generation -Release $release -Pair $pair -Model $model)
     }
     catch [System.OperationCanceledException] {
         Write-CoworkerText -Key 'op.canceled' -Color 'Yellow'
@@ -2657,120 +2564,84 @@ function Invoke-CoworkerUpgradeOperation {
         Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
         return 1
     }
-    finally {
-        if ($null -ne $key) { $key.Dispose() }
-        Remove-CoworkerSourceRelease -Release $release
+
+    # Committed: from here the controller only reports.
+    if ($warnings.Count -gt 0) {
+        Write-CoworkerText -Key 'maint.upgradeWarnings' -Color 'Yellow'
+        foreach ($warning in $warnings) { Write-Host "  $($warning.Trim())" -ForegroundColor Yellow }
     }
+    $mirrorUnconfirmed = @($warnings | Where-Object { $_ -cmatch '\A\s*WARN\s+mirror\s' }).Count -gt 0
+    try {
+        $verdict = Invoke-CoworkerVerificationRun -Package $Package -Generation $Generation -Layout $Layout -ReadinessTimeoutSeconds 90 -MirrorUnconfirmed:$mirrorUnconfirmed
+        if ($verdict.Passed -and (Test-CoworkerInstalledMatches -Layout $Layout -Verified $Package)) {
+            Update-CoworkerUpgradeReceipt -Package $Package
+            if ($mirrorUnconfirmed) { Write-CoworkerText -Key 'maint.upgradeMirrorUnconfirmed' -Color 'Yellow' }
+            else { Write-CoworkerText -Key 'maint.upgradeDone' -Color 'Green' }
+            return 0
+        }
+    }
+    catch {
+        Write-CoworkerText -Key 'op.failed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+    }
+    Write-CoworkerText -Key 'install.verifyPending' -Color 'Yellow'
+    return 3
 }
 
-function Get-CoworkerRollbackFingerprint {
-    param(
-        [Parameter(Mandatory)] [string] $SourceTag,
-        [Parameter(Mandatory)] [string] $SourceKeeperSha256,
-        [Parameter(Mandatory)] [string] $RecoveryPath,
-        [Parameter(Mandatory)] [bool] $RestoreDatabase,
-        [Parameter(Mandatory)] [string] $Model,
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [string] $CurrentTrustState,
-        [Parameter(Mandatory)] [string] $InventoryDigest
-    )
-    return Get-CoworkerTextSha256 -Text (@('rollback', $SourceTag, $SourceKeeperSha256, $RecoveryPath, [string]$RestoreDatabase,
-            $Model, $Package.Sha256, $CurrentTrustState, $InventoryDigest) -join '|')
+# The release to name when this package cannot handle what the journal left behind.
+function Get-CoworkerJournalReleaseName {
+    param([Parameter(Mandatory)] [pscustomobject] $Journal, [AllowEmptyString()] [string] $Fallback = '')
+    $staged = [string]$Journal.Fields['staged_version']
+    if ($staged) { return $staged }
+    return $Fallback
 }
 
-function Invoke-CoworkerRollbackOperation {
+# Proves what recovery rests on. A half-done change has mixed files by definition, so a restoring
+# stage proves the service identity, winsw.exe and the recorded recovery point; the files are about
+# to be replaced from that point. A stage that restores nothing keeps the installed exe, so that
+# must be a known release.
+function Get-CoworkerRecoveryProof {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Package,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
-    $availability = Get-CoworkerMaintenanceAvailability -Status $status -Action 'rollback' -CurrentTag $Package.Tag
-    if (-not $availability.Enabled) {
-        Write-CoworkerText -Key 'maint.refused' -Arguments @($availability.Reason) -Color 'Red'
-        return 1
+    $journal = Get-CoworkerJournal
+    if ($null -eq $journal) { throw (Get-CoworkerText -Key 'maint.noJournal') }
+    $identity = Get-CoworkerInstalledKeeperIdentity -Layout $Layout
+    $trust = Test-CoworkerInstalledKeeperTrust -Identity $identity -Generation $Generation -Layout $Layout
+    # The keeper hash is the last trust check, so any earlier failure is a service or WinSW failure.
+    if (-not $trust.Trusted -and $trust.ReasonKey -cne 'trust.keeperHash') {
+        throw (Get-CoworkerText -Key 'maint.recoverNotProven' -Arguments @((Get-CoworkerText -Key $trust.ReasonKey)))
     }
-    $stagingRoot = Get-CoworkerMaintenanceStagingRoot
-    $release = $null
-    try {
-        $sourceTag = Read-CoworkerCandidateTag -AllowedTags @(Get-CoworkerPairsForTarget -Tag $Package.Tag | ForEach-Object { $_.SourceTag })
-        $release = Read-CoworkerSourceRelease -Tag $sourceTag -StagingRoot $stagingRoot
-        $pair = Find-CoworkerTestedPair -SourceTag $sourceTag -SourceKeeperSha256 $release.KeeperSha256 -TargetTag $Package.Tag
-        if ($null -eq $pair) { throw (Get-CoworkerText -Key 'maint.untestedPair') }
-        if ((Compare-CoworkerReleaseTag -Left $sourceTag -Right $Package.Tag) -ge 0) { throw (Get-CoworkerText -Key 'maint.notOlder') }
-        if (-not (Test-CoworkerReleaseChannelStep -Earlier $sourceTag -Later $Package.Tag)) { throw (Get-CoworkerText -Key 'maint.channelUnsafe') }
-        $point = Find-CoworkerRecoveryPoint -Layout $Layout -Version $sourceTag -KeeperSha256 $release.KeeperSha256
-        if ($null -eq $point) { throw (Get-CoworkerText -Key 'maint.noRecoveryPoint') }
-        if (-not $pair.KeepDataTested -and -not $point.HasDatabaseSnapshot) { throw (Get-CoworkerText -Key 'maint.untestedKeepData') }
+    $point = Get-CoworkerJournalRecoveryPoint -Journal $journal -Layout $Layout
+    if ($null -ne $point) {
+        $pair = @(Get-CoworkerPairsForTarget -Tag $Package.Tag | Where-Object { $_.SourceTag -ceq $point.Version }) | Select-Object -First 1
+        if ($point.Version -ceq $Package.Tag) { $release = $Package }
+        elseif ($null -ne $pair) { $release = ConvertTo-CoworkerPairRelease -Pair $pair }
+        else { throw (Get-CoworkerText -Key 'maint.recoverUnknownVersion' -Arguments @(Get-CoworkerJournalReleaseName -Journal $journal -Fallback $point.Version)) }
         Assert-CoworkerRecoveryPointProvenance -Point $point -Release $release
-        Assert-CoworkerInstalledInventory -Layout $Layout -Verified $Package
-
-        $restoreDatabase = $true
-        if ($pair.KeepDataTested) {
-            $choice = Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'maint.dataChoiceQ')
-            if ($choice -ceq 'KEEP') { $restoreDatabase = $false }
-            elseif ($choice -cne 'RESTORE') { throw (Get-CoworkerText -Key 'maint.dataChoiceInvalid') }
-            elseif (-not $point.HasDatabaseSnapshot) { throw (Get-CoworkerText -Key 'maint.noDatabaseSnapshot') }
-        }
-        if ($restoreDatabase) { Read-CoworkerApproval -Question (Get-CoworkerText -Key 'maint.dataLossQ') }
-        $model = Read-CoworkerPricingModel
-        Read-CoworkerApproval -Question (Get-CoworkerText -Key 'maint.rollbackDowntimeQ')
-        $fingerprintNow = {
-            $liveStatus = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
-            Get-CoworkerRollbackFingerprint -SourceTag $sourceTag -SourceKeeperSha256 $release.KeeperSha256 -RecoveryPath $point.Path `
-                -RestoreDatabase $restoreDatabase -Model $model -Package $Package -CurrentTrustState $liveStatus.TrustState `
-                -InventoryDigest (Get-CoworkerInstalledDigest -Layout $Layout)
-        }
-        $reviewed = & $fingerprintNow
-        Write-CoworkerText -Key 'maint.fingerprint' -Arguments @($reviewed.Substring(0, 16))
-        Read-CoworkerTypedWord -Word 'ROLLBACK' -Question (Get-CoworkerText -Key 'maint.rollbackQ')
-
-        $code = Invoke-CoworkerLockedWrite -Fingerprint $fingerprintNow -ReviewedFingerprint $reviewed -Write {
-            Invoke-CoworkerRestoreScript -CurrentGeneration $Generation -RecoveryPoint $point -RestoreDatabase $restoreDatabase
-        }
-        if ($code -eq 2) { Invoke-CoworkerServiceHold | Out-Null }
-        if ($code -ne 0) { return $code }
-        if (Test-CoworkerRestoredRelease -Layout $Layout -CurrentGeneration $Generation -Release $release -Model $model) {
-            Write-CoworkerText -Key 'maint.rollbackDone' -Color 'Green'
-            return 0
-        }
-        Write-CoworkerText -Key 'maint.rollbackVerifyFailed' -Color 'Red'
-        Invoke-CoworkerServiceHold | Out-Null
-        return 3
     }
-    catch [System.OperationCanceledException] {
-        Write-CoworkerText -Key 'op.canceled' -Color 'Yellow'
-        return 0
+    else {
+        $isPackage = ([string]$identity.KeeperSha256 -ceq $Generation.KeeperSha256)
+        $isSource = $null -ne (Find-CoworkerPairByKeeper -TargetTag $Package.Tag -KeeperSha256 ([string]$identity.KeeperSha256))
+        # After the script refresh only the committed package is a valid keeper.
+        if (-not ($isPackage -or ($isSource -and [string]$journal.Fields['phase'] -cne 'scripts-refreshed'))) {
+            throw (Get-CoworkerText -Key 'maint.recoverUnknownVersion' -Arguments @(Get-CoworkerJournalReleaseName -Journal $journal -Fallback $Package.Tag))
+        }
     }
-    catch {
-        Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-        return 1
-    }
-    finally {
-        Remove-CoworkerSourceRelease -Release $release
-    }
+    return [pscustomobject]@{ Journal = $journal; Point = $point; KeeperSha256 = [string]$identity.KeeperSha256 }
 }
 
-# Recovery state the approval rests on: the journal's operation and status, the trust and installed
-# digest of the files, and (when a source ZIP was used) the same for that release.
 function Get-CoworkerRecoveryFingerprint {
     param(
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [AllowNull()] [pscustomobject] $Release
+        [Parameter(Mandatory)] [pscustomobject] $Proof,
+        [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    $journal = Get-CoworkerJournal
-    $journalPart = if ($null -eq $journal) { 'none' } else {
-        (@([string]$journal.Operation, [string]$journal.Fields['status'], [string]$journal.Fields['phase'], [string]$journal.Fields['recovery_dir']) -join '/')
-    }
-    $currentTrust = (Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation).TrustState
-    $releaseTrust = ''
-    $releaseKeeper = ''
-    if ($null -ne $Release) {
-        $releaseTrust = (Get-CoworkerManagerStatus -Layout $Layout -Generation $Release).TrustState
-        $releaseKeeper = $Release.KeeperSha256
-    }
-    return Get-CoworkerTextSha256 -Text (@('recover', $journalPart, $currentTrust, $releaseTrust, $releaseKeeper, $Generation.KeeperSha256, (Get-CoworkerInstalledDigest -Layout $Layout)) -join '|')
+    $journal = $Proof.Journal
+    $pointPath = if ($null -eq $Proof.Point) { '' } else { [string]$Proof.Point.Path }
+    return Get-CoworkerTextSha256 -Text (@('recover', [string]$journal.Operation, [string]$journal.Fields['status'],
+            [string]$journal.Fields['phase'], [string]$journal.Fields['recovery_dir'], $pointPath, $Proof.KeeperSha256,
+            (Get-CoworkerInstalledDigest -Layout $Layout)) -join '|')
 }
 
 # The recovery point the journal names, located by its exact path and never by version or hash lookup.
@@ -2802,71 +2673,26 @@ function Invoke-CoworkerRecoveryOperation {
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    $release = $null
-    $ownedPointRelease = $null
     try {
-        $journal = Get-CoworkerJournal
-        if ($null -eq $journal) { throw (Get-CoworkerText -Key 'maint.noJournal') }
-        $status = Get-CoworkerManagerStatus -Layout $Layout -Generation $Generation
-        if ($status.TrustState -eq 'Trusted') {
-            Assert-CoworkerInstalledInventory -Layout $Layout -Verified $Package
-            $proofKey = 'maint.proofSame'
-        }
-        else {
-            $otherTags = @($script:ManagerTestedReleasePairs | Where-Object { $_.TargetTag -ceq $Package.Tag -or $_.SourceTag -ceq $Package.Tag } |
-                    ForEach-Object { if ($_.TargetTag -ceq $Package.Tag) { $_.SourceTag } else { $_.TargetTag } } | Select-Object -Unique)
-            if ($otherTags.Count -eq 0) { throw (Get-CoworkerText -Key 'maint.noTestedPair') }
-            $otherTag = Read-CoworkerCandidateTag -AllowedTags @($otherTags)
-            $release = Read-CoworkerSourceRelease -Tag $otherTag -StagingRoot (Get-CoworkerMaintenanceStagingRoot)
-            $pair = Find-CoworkerTestedPairEitherWay -CurrentTag $Package.Tag -CurrentKeeperSha256 $Generation.KeeperSha256 -OtherTag $otherTag -OtherKeeperSha256 $release.KeeperSha256
-            if ($null -eq $pair) { throw (Get-CoworkerText -Key 'maint.untestedPair') }
-            $installed = Get-CoworkerManagerStatus -Layout $Layout -Generation $release
-            if ($installed.TrustState -ne 'Trusted') {
-                throw (Get-CoworkerText -Key 'maint.recoverNotProven' -Arguments @((Get-CoworkerText -Key $installed.TrustReasonKey)))
-            }
-            Assert-CoworkerInstalledInventory -Layout $Layout -Verified $release
-            $proofKey = 'maint.proofSource'
-        }
-        Write-CoworkerText -Key 'maint.recoverJournal' -Arguments @([string]$journal.Operation, [string]$journal.Fields['status'], (Get-CoworkerText -Key $proofKey))
-
-        $point = Get-CoworkerJournalRecoveryPoint -Journal $journal -Layout $Layout
-        $pointRelease = $null
-        if ($null -ne $point) {
-            if ($point.Version -ceq $Package.Tag) { $pointRelease = $Package }
-            elseif ($null -ne $release -and $point.Version -ceq $release.Tag) { $pointRelease = $release }
-            else {
-                $ownedPointRelease = Read-CoworkerSourceRelease -Tag $point.Version -StagingRoot (Get-CoworkerMaintenanceStagingRoot)
-                $pointRelease = $ownedPointRelease
-            }
-        }
-        # Proves the journal-selected point against its authenticated archive, and the fingerprint covers the
-        # journal stage. It runs before the confirmation and again under the lock before any write. The point
-        # is proven only for stages that restore from it; a point substituted for the recorded one is refused.
         $proveAndFingerprint = {
-            $liveJournal = Get-CoworkerJournal
-            $livePoint = Get-CoworkerJournalRecoveryPoint -Journal $liveJournal -Layout $Layout
-            if (($null -eq $point) -ne ($null -eq $livePoint)) { throw (Get-CoworkerText -Key 'maint.changed') }
-            if ($null -ne $livePoint) {
-                if ($livePoint.Path -ine $point.Path) { throw (Get-CoworkerText -Key 'maint.changed') }
-                Assert-CoworkerRecoveryPointProvenance -Point $livePoint -Release $pointRelease
-            }
-            Get-CoworkerRecoveryFingerprint -Layout $Layout -Generation $Generation -Release $release
+            Get-CoworkerRecoveryFingerprint -Layout $Layout -Proof (Get-CoworkerRecoveryProof -Package $Package -Generation $Generation -Layout $Layout)
         }
-        & $proveAndFingerprint | Out-Null
-        if ($null -ne $point) {
-            Write-CoworkerText -Key 'maint.recoverPoint' -Arguments @([string]$point.Version, ([string]$point.KeeperSha256).Substring(0, 16))
+        $proof = Get-CoworkerRecoveryProof -Package $Package -Generation $Generation -Layout $Layout
+        $proofKey = if ($proof.KeeperSha256 -ceq $Generation.KeeperSha256) { 'maint.proofSame' } else { 'maint.proofSource' }
+        Write-CoworkerText -Key 'maint.recoverJournal' -Arguments @([string]$proof.Journal.Operation, [string]$proof.Journal.Fields['status'], (Get-CoworkerText -Key $proofKey))
+        if ($null -ne $proof.Point) {
+            Write-CoworkerText -Key 'maint.recoverPoint' -Arguments @([string]$proof.Point.Version, ([string]$proof.Point.KeeperSha256).Substring(0, 16))
         }
+        $reviewed = & $proveAndFingerprint
         Read-CoworkerTypedWord -Word 'RECOVER' -Question (Get-CoworkerText -Key 'maint.recoverQ')
 
-        $reviewed = & $proveAndFingerprint
         $code = Invoke-CoworkerLockedWrite -Fingerprint $proveAndFingerprint -ReviewedFingerprint $reviewed -Write {
             Invoke-CoworkerInstallScript -ScriptPath (Join-Path $Generation.BundleDir 'Rollback-CoworkerKeeper.ps1') -Arguments @{
                 RecoverInterrupted = $true
                 ParserPath         = (Get-CoworkerBundledParserPath -Generation $Generation)
             } | Out-Null
         }
-        if ($code -eq 0) { Write-CoworkerText -Key 'recover.pending' -Color 'Yellow' }
-        return $code
+        if ($code -ne 0) { return $code }
     }
     catch [System.OperationCanceledException] {
         Write-CoworkerText -Key 'op.canceled' -Color 'Yellow'
@@ -2876,10 +2702,20 @@ function Invoke-CoworkerRecoveryOperation {
         Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
         return 1
     }
-    finally {
-        Remove-CoworkerSourceRelease -Release $release
-        Remove-CoworkerSourceRelease -Release $ownedPointRelease
+
+    # Recovered: a report that cannot be read does not turn the result into a refusal.
+    try {
+        $after = Get-CoworkerInstalledKeeperIdentity -Layout $Layout
+        $pair = Find-CoworkerPairByKeeper -TargetTag $Package.Tag -KeeperSha256 ([string]$after.KeeperSha256)
+        $running = if ($null -ne $pair) { [string]$pair.SourceTag } else { [string]$Package.Tag }
+        Write-CoworkerText -Key 'recover.done' -Arguments @($running) -Color 'Green'
+        if ((Get-CoworkerServiceRunState -ServiceName $Layout.ServiceName) -ne 'Running') { Write-CoworkerText -Key 'maint.stopped' -Color 'Yellow' }
+        if ($null -ne $pair) { Write-CoworkerText -Key 'recover.retryUpgrade' -Color 'Yellow' }
     }
+    catch {
+        Write-CoworkerText -Key 'op.failed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow'
+    }
+    return 0
 }
 
 function Write-CoworkerReceiptSafe {
@@ -4616,7 +4452,7 @@ function Invoke-CoworkerMenuAction {
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    if ($Id -cin @('install', 'remove', 'upgrade', 'rollback', 'recover', 'adopt')) {
+    if ($Id -cin @('install', 'remove', 'upgrade', 'recover', 'adopt')) {
         try { Assert-CoworkerNoPluginHold }
         catch {
             Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
@@ -4631,7 +4467,6 @@ function Invoke-CoworkerMenuAction {
         'plugin'  { return (Invoke-CoworkerCreditMaintenanceMenu -Package $Package -Generation $Generation -Layout $Layout) }
         'remove'  { return (Invoke-CoworkerRemovalOperation -Generation $Generation -Layout $Layout) }
         'upgrade' { return (Invoke-CoworkerUpgradeOperation -Package $Package -Generation $Generation -Layout $Layout) }
-        'rollback' { return (Invoke-CoworkerRollbackOperation -Package $Package -Generation $Generation -Layout $Layout) }
         'recover' { return (Invoke-CoworkerRecoveryOperation -Package $Package -Generation $Generation -Layout $Layout) }
         'adopt'   {
             Enter-CoworkerOperationLock

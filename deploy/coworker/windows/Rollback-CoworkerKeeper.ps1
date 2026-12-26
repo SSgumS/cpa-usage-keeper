@@ -867,6 +867,19 @@ if (-not (& $ordinalContains $manifestMembers 'app.db.backup')) {
 
 $targetExe = Join-Path $script:CoworkerAppRoot 'cpa-usage-keeper.exe'
 
+# Every lane that reaches here archives the live set before it swaps. Room for that archive is
+# proven before the journal, the disable and the stop: a refusal changes nothing, and an inherited
+# or recovered run keeps its journal and hold.
+try {
+    Assert-CoworkerVolumeBudget -Path $script:CoworkerAppRoot -RequiredBytes (Get-CoworkerRollbackArchiveBytes `
+            -AppRoot $script:CoworkerAppRoot -DatabasePath (Join-Path $script:CoworkerConfigRoot 'app.db'))
+}
+catch {
+    $next = if ($ownsJournal) { 'Free disk space, then run the rollback again.' }
+    else { 'Free disk space, then open the installer and choose Recover.' }
+    throw "$($_.Exception.Message) $next"
+}
+
 Write-Step "Rolling back binary from $RecoveryDir"
 # Disable BEFORE stop (#4): a Stopped observation does not cancel SCM queued
 # restart actions, and a keeper that respawns mid-swap corrupts the archive /

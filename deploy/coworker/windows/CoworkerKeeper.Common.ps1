@@ -2684,6 +2684,41 @@ function Get-CoworkerRequiredStagingBytes {
     return [long][math]::Ceiling(([double]($DatabaseBytes + $WalBytes)) * 1.25)
 }
 
+# Bytes a recovery-point capture needs: the live binary plus the staging rule for the database and its WAL.
+function Get-CoworkerCaptureBudgetBytes {
+    param(
+        [Parameter(Mandatory)] [string] $ExePath,
+        [Parameter(Mandatory)] [string] $DatabasePath
+    )
+    $exeBytes = [long](Get-Item -LiteralPath $ExePath -ErrorAction Stop).Length
+    $databaseBytes = 0L
+    $walBytes = 0L
+    if (Test-Path -LiteralPath $DatabasePath -PathType Leaf) {
+        $databaseBytes = [long](Get-Item -LiteralPath $DatabasePath -ErrorAction Stop).Length
+        if (Test-Path -LiteralPath "$DatabasePath-wal" -PathType Leaf) {
+            $walBytes = [long](Get-Item -LiteralPath "$DatabasePath-wal" -ErrorAction Stop).Length
+        }
+    }
+    return ($exeBytes + (Get-CoworkerRequiredStagingBytes -DatabaseBytes $databaseBytes -WalBytes $walBytes))
+}
+
+# Bytes the archive a rollback takes before it swaps anything needs: plain copies of the live binary,
+# parser, scripts and database set.
+function Get-CoworkerRollbackArchiveBytes {
+    param(
+        [Parameter(Mandatory)] [string] $AppRoot,
+        [Parameter(Mandatory)] [string] $DatabasePath
+    )
+    $files = @('cpa-usage-keeper.exe', 'coworker-deploy-parser.exe') + $script:CoworkerManagedScriptNames |
+        ForEach-Object { Join-Path $AppRoot $_ }
+    $files += @($DatabasePath, "$DatabasePath-wal", "$DatabasePath-shm")
+    $bytes = 0L
+    foreach ($file in $files) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { $bytes += [long](Get-Item -LiteralPath $file -ErrorAction Stop).Length }
+    }
+    return $bytes
+}
+
 function New-CoworkerProtectedDirectory {
     param([Parameter(Mandatory)] [string] $Path, [string] $ReparseCheckStopAt = '')
     if (Test-Path -LiteralPath $Path -PathType Leaf) {

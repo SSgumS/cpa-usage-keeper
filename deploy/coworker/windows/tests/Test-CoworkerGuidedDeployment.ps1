@@ -383,6 +383,8 @@ Check 'status classification: clean, retained, running, stopped, interrupted, mi
     Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ ReceiptState = 'intent' })) -eq 'Interrupted') 'intent receipt'
     Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ ReceiptState = 'failed' })) -eq 'Mixed') 'failed receipt treated as clean'
     Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ ServiceState = 'Present' })) -eq 'Mixed') 'service without app'
+    Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ ServiceState = 'Present'; AppInstalled = $true; TrustState = 'Untrusted'; UpgradeSourceTag = 'v1.0.0' })) -eq 'Upgradable') 'pinned source not Upgradable'
+    Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ JournalState = 'Present'; UpgradeSourceTag = 'v1.0.0' })) -eq 'Interrupted') 'journal does not win over Upgradable'
     Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ ServiceState = 'Indeterminate' })) -eq 'Unknown') 'indeterminate service'
     Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ ReceiptState = 'Invalid' })) -eq 'Unknown') 'invalid receipt'
     Expect ((Get-CoworkerManagerState -Status (New-StatusFixture @{ TrustState = 'Unavailable' })) -eq 'Unknown') 'unreadable identity'
@@ -2988,7 +2990,7 @@ Check 'static contract: the installer splat keys are real installer parameters (
     $hashtable = $managerAst.FindAll({
             param($node)
             $node -is [System.Management.Automation.Language.HashtableAst] -and
-            @($node.KeyValuePairs | ForEach-Object { $_.Item1.Value }) -contains 'KeeperZipPath'
+            @($node.KeyValuePairs | ForEach-Object { $_.Item1.Value }) -contains 'MainSqlitePath'
         }, $true) | Select-Object -First 1
     Expect ($null -ne $hashtable) 'installer splat hashtable not found'
     $keys = @($hashtable.KeyValuePairs | ForEach-Object { $_.Item1.Value })
@@ -3007,7 +3009,7 @@ Check 'static contract: every catalog key the controller uses exists, and state 
     $text = [IO.File]::ReadAllText((Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1'))
     $used = [regex]::Matches($text, "-Key '([a-z][A-Za-z0-9.]*)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
     foreach ($key in $used) { Expect ($script:CoworkerTextCatalog.ContainsKey($key)) "missing catalog key '$key'" }
-    foreach ($state in @('CleanInstall', 'RetainedData', 'Running', 'Stopped', 'Interrupted', 'Mixed', 'Unknown')) {
+    foreach ($state in @('CleanInstall', 'RetainedData', 'Running', 'Stopped', 'Upgradable', 'Interrupted', 'Mixed', 'Unknown')) {
         Expect ($script:CoworkerTextCatalog.ContainsKey("state.$state") -and $script:CoworkerTextCatalog.ContainsKey("next.$state")) "state texts missing for $state"
     }
     foreach ($trust in @('Trusted', 'Untrusted', 'NotApplicable', 'Unavailable')) {

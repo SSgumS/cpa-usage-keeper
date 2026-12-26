@@ -21,6 +21,12 @@
     Version string the binary must report exactly. Defaults to the pin in
     CoworkerKeeper.Common.ps1; Upgrade passes the staged version explicitly so
     a genuine version jump is not mistaken for a pin mismatch.
+
+.PARAMETER UpgradeStartedUtc
+    Passed by Upgrade after the swap, with the time just before the new binary was started.
+    Health and readiness then wait 180 seconds, the checks the new binary cannot influence
+    (Main health, pricing, database read access, ACL ledger) only warn, and every table the
+    keeper copies from Main must be copied again after this time.
 #>
 [CmdletBinding()]
 param(
@@ -33,7 +39,8 @@ param(
     [string] $ParserPath,
     # Install runs these gates before Register -Commit sets the SCM failure
     # actions; Commit verifies them itself, so the gate here would only fail.
-    [switch] $BeforeCommit
+    [switch] $BeforeCommit,
+    [datetime] $UpgradeStartedUtc
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,16 +53,43 @@ if (-not $ExpectedVersion) {
     $ExpectedVersion = $script:KeeperVersion
 }
 
+$upgrading = $PSBoundParameters.ContainsKey('UpgradeStartedUtc')
+
 $failures = @()
 function Gate {
-    param([string] $Name, [scriptblock] $Check)
+    # -Outside marks a check of something the new binary cannot influence: after an upgrade swap,
+    # undoing the upgrade would not repair it.
+    param([string] $Name, [scriptblock] $Check, [switch] $Outside)
+    $script:gateWarning = $null
     try {
         & $Check
-        Write-Host "  PASS  $Name" -ForegroundColor Green
+        if ($script:gateWarning) {
+            Write-Host "  WARN  $Name — $($script:gateWarning)" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "  PASS  $Name" -ForegroundColor Green
+        }
     }
     catch {
-        Write-Host "  FAIL  $Name — $($_.Exception.Message)" -ForegroundColor Red
-        $script:failures += $Name
+        if ($Outside -and $upgrading) {
+            Write-Host "  WARN  $Name — $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "  FAIL  $Name — $($_.Exception.Message)" -ForegroundColor Red
+            $script:failures += $Name
+        }
+    }
+}
+
+function Wait-CoworkerEndpoint {
+    param([string] $Url, [string] $Label)
+    # A newly swapped binary may migrate its database before it answers.
+    if ($upgrading) {
+        $slowStartSeconds = 180
+        Wait-HealthyEndpoint -Url $Url -Label $Label -TimeoutSeconds $slowStartSeconds
+    }
+    else {
+        Wait-HealthyEndpoint -Url $Url -Label $Label -TimeoutSeconds 30
     }
 }
 
@@ -94,6 +128,15 @@ else {
     }
 }
 
+# Health and readiness go first: a keeper that is still starting has no listener yet.
+Gate 'coworker health endpoint answers 200' {
+    Wait-CoworkerEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Health -Label 'coworker keeper'
+}
+
+Gate 'coworker readiness endpoint answers 200' {
+    Wait-CoworkerEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz -Label 'coworker keeper readiness'
+}
+
 Gate "port $($script:CoworkerPort) listener owned by keeper binary" {
     $listener = Get-NetTCPConnection -LocalPort $script:CoworkerPort -State Listen -ErrorAction SilentlyContinue
     if (-not $listener) { throw 'no listener' }
@@ -113,15 +156,7 @@ Gate 'binary reports exact expected version' {
     if ($output -cne $ExpectedVersion) { throw "version is '$output', expected exactly '$ExpectedVersion'" }
 }
 
-Gate 'coworker health endpoint answers 200' {
-    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Health -Label 'coworker keeper' -TimeoutSeconds 30
-}
-
-Gate 'coworker readiness endpoint answers 200' {
-    Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz -Label 'coworker keeper readiness' -TimeoutSeconds 30
-}
-
-Gate 'incumbent keeper health endpoint answers 200' {
+Gate 'incumbent keeper health endpoint answers 200' -Outside {
     # The incumbent's own .env may carry APP_BASE_PATH — derive its health URL
     # from that config rather than assuming a root-level endpoint.
     # The port comes from the incumbent's validated APP_PORT, as Install's preflight reads it.
@@ -136,7 +171,7 @@ Gate 'deployed WinSW definition has autoRefresh=false' {
     Assert-CoworkerWinSwAutoRefreshDisabled -XmlPath (Join-Path $script:CoworkerAppRoot 'winsw.xml')
 }
 
-Gate 'credit-manager pricing/effective contract live' {
+Gate 'credit-manager pricing/effective contract live' -Outside {
     $env = Read-CoworkerEnv -ParserPath $ParserPath
     $baseUrl = $env['CREDIT_MANAGER_BASE_URL']
     $adminKey = $env['CREDIT_MANAGER_ADMIN_KEY']
@@ -152,7 +187,7 @@ Gate 'credit-manager pricing/effective contract live' {
     }
 }
 
-Gate 'service identity has inherited read ACE on incumbent database directory' {
+Gate 'service identity has inherited read ACE on incumbent database directory' -Outside {
     # Opening the db as the elevated operator proves nothing: Administrators
     # have full control regardless. What must be verified is the ACE itself.
     $env = Read-CoworkerEnv -ParserPath $ParserPath
@@ -190,7 +225,7 @@ Gate 'service identity has inherited read ACE on incumbent database directory' {
     }
 }
 
-Gate 'service identity can read every existing incumbent database file' {
+Gate 'service identity can read every existing incumbent database file' -Outside {
     # The directory ACE is necessary but not sufficient: each DB, -wal and -shm
     # that exists must itself grant read, explicitly or inherited.
     $env = Read-CoworkerEnv -ParserPath $ParserPath
@@ -206,7 +241,7 @@ Gate 'service identity can read every existing incumbent database file' {
     }
 }
 
-Gate 'ACL ledger consistent with the live incumbent directory ACE' {
+Gate 'ACL ledger consistent with the live incumbent directory ACE' -Outside {
     # No ledger entry means the grant predated the install (install was a
     # no-op) and uninstall leaves it alone. Every recorded entry must still
     # match the live DACL exactly, or uninstall could not revert it.
@@ -223,9 +258,83 @@ Gate 'ACL ledger consistent with the live incumbent directory ACE' {
     }
 }
 
-# Sync state is not a pass/fail gate — nothing here can prove lane freshness
-# without credentials, so it reports informationally and is intentionally
-# outside the Gate wrapper (which would print a meaningless PASS).
+# After an upgrade the keeper's own admin status proves the mirror: it is the only place that
+# reports each copied table. Nothing from the .env, the session or a response body is printed.
+if ($upgrading) {
+    Gate 'mirror copies every table from the main keeper' {
+        $env = Read-CoworkerEnv -ParserPath $ParserPath
+        $password = ''
+        foreach ($key in $env.Keys) {
+            if ([string]::Equals([string]$key, 'LOGIN_PASSWORD', [System.StringComparison]::OrdinalIgnoreCase)) { $password = ([string]$env[$key]).Trim() }
+        }
+        $apiRoot = "http://127.0.0.1:$($script:CoworkerPort)$((Get-CoworkerHealthUrls -ParserPath $ParserPath).Base)/api/v1"
+        try {
+            # The keeper refuses a POST without the request-intent header. Bytes keep a non-ASCII password UTF-8.
+            Invoke-WebRequest -Uri "$apiRoot/auth/login" -Method Post -ContentType 'application/json; charset=utf-8' `
+                -Headers @{ 'X-CPA-Usage-Keeper-Request' = 'fetch' } -Body ([Text.Encoding]::UTF8.GetBytes((@{ password = $password } | ConvertTo-Json -Compress))) `
+                -SessionVariable session -UseBasicParsing -TimeoutSec 15 -MaximumRedirection 0 | Out-Null
+        }
+        catch {
+            throw 'the keeper refused the admin login with the installed LOGIN_PASSWORD'
+        }
+        $startedUtc = $UpgradeStartedUtc.ToUniversalTime()
+        # Table name to the sync attempts during which it was seen failed.
+        $failedAttempts = @{}
+        $answered = $false
+        $notCopied = @()
+        $waitFrom = Get-Date
+        $deadline = $waitFrom.AddSeconds(180)
+        # The keeper waits after each round ends, so slow rounds can need longer to confirm a failure.
+        $confirmDeadline = $waitFrom.AddSeconds(600)
+        while ($true) {
+            $sync = $null
+            try {
+                $status = Invoke-RestMethod -Uri "$apiRoot/status" -WebSession $session -TimeoutSec 15 -MaximumRedirection 0
+                $answered = $true
+                $sync = $status.coworker_sync
+            }
+            catch { $status = $null }
+            if ($status -and -not $sync) { throw 'the admin status has no coworker_sync section' }
+            if ($sync) {
+                $tables = @($sync.tables)
+                $copied = 0
+                $notCopied = @()
+                foreach ($table in $tables) {
+                    if ($table.state -ceq 'fresh' -and $table.last_success_at -and ([datetime]$table.last_success_at).ToUniversalTime() -gt $startedUtc) {
+                        $copied++
+                        $failedAttempts.Remove($table.name)
+                        continue
+                    }
+                    $errorText = if ($table.error_class) { ": $($table.error_class)" } else { '' }
+                    $notCopied += "$($table.name) ($($table.state)$errorText)"
+                    if ($table.state -ceq 'failed' -and $table.error_class -cnotin @('source_unavailable', 'source_io', 'staging')) {
+                        if (-not $failedAttempts.ContainsKey($table.name)) { $failedAttempts[$table.name] = [System.Collections.Generic.HashSet[string]]::new() }
+                        $null = $failedAttempts[$table.name].Add(('{0:o}' -f $sync.last_attempt_at))
+                        # A round sets its attempt time before it reaches the table, so the next attempt can
+                        # still show the previous round's result. Three attempts prove two failed rounds.
+                        if ($failedAttempts[$table.name].Count -ge 3) {
+                            throw "table $($table.name) failed to copy in two sync rounds: $($table.error_class)"
+                        }
+                    }
+                    else {
+                        $failedAttempts.Remove($table.name)
+                    }
+                }
+                if ($tables.Count -gt 0 -and $copied -eq $tables.Count) { return }
+            }
+            $now = Get-Date
+            if ($now -ge $confirmDeadline -or ($now -ge $deadline -and $failedAttempts.Count -eq 0)) { break }
+            Start-Sleep -Seconds 5
+        }
+        if (-not $answered) { throw 'the admin status never answered, so no coworker_sync section was read' }
+        $waited = [int]((Get-Date) - $waitFrom).TotalSeconds
+        $names = if ($notCopied.Count -gt 0) { $notCopied -join ', ' } else { 'no table was reported' }
+        $script:gateWarning = "not copied within $waited s: $names; check that the main keeper is running, then the sync status in the browser"
+    }
+}
+
+# Outside an upgrade, sync state is not a pass/fail gate: a first copy can take long, so it
+# reports informationally, outside the Gate wrapper (which would print a meaningless PASS).
 Write-Host '  INFO  sync state' -ForegroundColor DarkYellow
 $dbPath = Join-Path $script:CoworkerConfigRoot 'app.db'
 if (Test-Path -LiteralPath $dbPath -PathType Leaf) {
@@ -249,6 +358,14 @@ Gate 'the coworker firewall rule is present, enabled, Domain and Private only, a
     $ownRule = Get-NetFirewallRule -Name $ownRuleName -ErrorAction SilentlyContinue
     if (-not $ownRule) {
         throw "firewall rule $ownRuleName is missing. Re-run Register-CoworkerKeeperService.ps1."
+    }
+    # Without a saved scope nothing says which addresses the operator wants, so a rule of this
+    # install is accepted as it is, even when narrowed by hand.
+    if ($null -eq (Read-CoworkerProtectedNetworkScope) -and (Test-CoworkerFirewallRuleIdentity -Rule $ownRule -Port $script:CoworkerPort)) {
+        if (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule $ownRule)) {
+            $script:gateWarning = "no network scope is saved, so firewall rule $ownRuleName was left as it is; it differs from the default rule"
+        }
+        return
     }
     if (-not (Test-CoworkerOwnedFirewallRuleCorrect -Rule $ownRule)) {
         throw "firewall rule $ownRuleName is not an enabled Domain and Private allow for TCP $($script:CoworkerPort) scoped to '$($script:CoworkerAllowedRemoteAddress)'. Re-run Register-CoworkerKeeperService.ps1."

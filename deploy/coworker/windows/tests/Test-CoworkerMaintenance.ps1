@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-    Offline tests for the guided maintenance operations (remove, upgrade, rollback and
+    Offline tests for the guided maintenance operations (remove, upgrade and
     interrupted recovery) in Manage-CoworkerKeeper.ps1.
 
     Real code runs for menu gating, the operator prompts, trust (Test-CoworkerInstalledKeeperTrust),
-    the launcher's source checks (checksum row, ZIP layout, pins, staging extraction) and the
+    the launcher's package checks (ZIP layout, pins, extraction) and the
     package proof. Host boundaries are mocked: service and SCM facts, the journal, the operation
-    lock, the nested Upgrade/Rollback/Uninstall calls, the verification gate and readiness, the
-    listener probe and the staging root. Synthetic ZIPs carry only text placeholders; nothing runs.
-    The release list stays empty in the real controller; synthetic pairs are injected here only.
+    lock, the nested Upgrade/recovery/Uninstall calls, the verification gate and readiness, the
+    listener probe, the receipt and the staging root. Synthetic ZIPs carry only text placeholders; nothing runs.
+    The real controller's pinned pairs are checked once; flow checks inject synthetic pairs.
 
 .EXAMPLE
     pwsh -NoProfile -NonInteractive -File deploy/coworker/windows/tests/Test-CoworkerMaintenance.ps1
@@ -22,6 +22,9 @@ $launcherPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\scr
 . $launcherPath
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
 . (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
+$script:realPairs = @($script:ManagerTestedReleasePairs)
+$script:realInstallScript = ${function:Invoke-CoworkerInstallScript}
+$script:realKeeperGate = ${function:Invoke-CoworkerKeeperGate}
 $script:CoworkerActiveLanguage = 'en'
 
 # The plugin hold record sits under the app root on the system drive. Point it at a temp folder so the
@@ -234,6 +237,7 @@ function Reset-MaintenanceMocks {
         VerifyCalls = [System.Collections.Generic.List[object]]::new()
         LockEnters = 0; LockDepth = 0; PortListening = $false
         UninstallOutcome = (New-UninstallOutcomeFixture); MainHealth = (New-MainHealthFixture)
+        InstallLines = @(); Receipt = $null; ReceiptWrites = [System.Collections.Generic.List[object]]::new()
     }
     New-Item -ItemType Directory -Path $script:mock.StagingRoot -Force | Out-Null
 }
@@ -253,11 +257,18 @@ function Get-CoworkerManagerStatus {
         IncumbentEnvPresent = $true; RetainedNames = @('app.env')
         TrustState = if ($trust.Trusted) { 'Trusted' } else { 'Untrusted' }
         TrustReasonKey = $trust.ReasonKey; AdoptionCandidate = $null
+        UpgradeSourceTag = (Get-CoworkerUpgradeSourceTag -Identity $identity -TrustReasonKey $trust.ReasonKey -TargetTag ([string]$Generation.Tag))
     }
     $status | Add-Member -NotePropertyName State -NotePropertyValue (Get-CoworkerManagerState -Status $status) -Force
     return $status
 }
 function Get-CoworkerJournal { param([string] $Path) return $script:mock.Journal }
+function Get-CoworkerInstalledKeeperIdentity { param($Layout) return $script:mock.Identity }
+function Read-CoworkerOwnershipReceipt { return $script:mock.Receipt }
+function Write-CoworkerReceiptSafe { param([hashtable] $Receipt) $script:mock.ReceiptWrites.Add($Receipt) }
+function Invoke-WebRequest { $script:mock.Events.Add('web') }
+function Invoke-RestMethod { $script:mock.Events.Add('web') }
+function Get-CoworkerServiceRunState { param($ServiceName) if ($script:mock.Running) { 'Running' } else { 'Stopped' } }
 function Get-CoworkerMaintenanceStagingRoot { return $script:mock.StagingRoot }
 function Get-CoworkerServiceStartFacts { param([string] $ServiceName) return $script:mock.StartFacts }
 function Test-CoworkerServicePresence {
@@ -284,7 +295,7 @@ function Invoke-CoworkerInstallScript {
     $script:mock.InstallCalls.Add([pscustomobject]@{ ScriptPath = $ScriptPath; Arguments = $Arguments })
     $script:mock.Events.Add("install:$(Split-Path -Leaf $ScriptPath)")
     & $script:mock.InstallAction $Arguments
-    return , @()
+    return , $script:mock.InstallLines
 }
 function Invoke-CoworkerUninstallScript {
     param([string] $ScriptPath, [hashtable] $Arguments)
@@ -294,9 +305,8 @@ function Invoke-CoworkerUninstallScript {
 }
 function Get-CoworkerMainHealthCheck { param($Layout, $Generation) return $script:mock.MainHealth }
 function Invoke-CoworkerVerificationRun {
-    param($Package, $Generation, $Layout, [string] $Model, [int] $ReadinessTimeoutSeconds = 90, $GateGeneration = $null)
-    $gateBundle = if ($null -ne $GateGeneration) { $GateGeneration.BundleDir } else { $Generation.BundleDir }
-    $script:mock.VerifyCalls.Add([pscustomobject]@{ Tag = [string]$Generation.Tag; GateBundle = [string]$gateBundle })
+    param($Package, $Generation, $Layout, [string] $Model = '', [int] $ReadinessTimeoutSeconds = 90, [switch] $MirrorUnconfirmed)
+    $script:mock.VerifyCalls.Add([pscustomobject]@{ Tag = [string]$Generation.Tag; Model = $Model; MirrorUnconfirmed = [bool]$MirrorUnconfirmed })
     $passed = if ($script:mock.VerifyResults.Count -gt 0) { $script:mock.VerifyResults.Dequeue() } else { $true }
     return [pscustomobject]@{ Passed = $passed; Trusted = $true }
 }
@@ -445,11 +455,63 @@ $targetPackage = New-VerifiedTestPackage -Release $targetRelease
 $sourcePackage = New-VerifiedTestPackage -Release $sourceRelease
 $targetKeeperSha = $targetRelease.KeeperSha256
 $sourceKeeperSha = $sourceRelease.KeeperSha256
-$testedPair = [pscustomobject]@{ SourceTag = 'v1.0.0'; SourceKeeperSha256 = $sourceKeeperSha; TargetTag = 'v1.1.0'; KeepDataTested = $false }
+function New-TestPair {
+    param([pscustomobject] $Source, [string] $SourceTag, [string] $TargetTag)
+    $inventory = [ordered]@{}
+    foreach ($key in (Get-CoworkerRequiredInventoryKeys)) {
+        $inventory[$key] = [string](@($Source.Inventory | Where-Object { $_.RelativePath -ceq $key })[0].Sha256)
+    }
+    return [pscustomobject]@{ SourceTag = $SourceTag; TargetTag = $TargetTag; SourceInventory = $inventory }
+}
+$testedPair = New-TestPair -Source $sourcePackage -SourceTag 'v1.0.0' -TargetTag 'v1.1.0'
 
 function Set-TestedPairs {
     param([object[]] $Pairs)
     $script:ManagerTestedReleasePairs = @($Pairs)
+}
+$upgradable = @{ ServiceRunning = $true; TrustState = 'Untrusted'; TrustReasonKey = 'trust.keeperHash'; UpgradeSourceTag = 'v1.0.0' }
+
+# ---------------------------------------------------------------------------
+# Pinned release pairs
+# ---------------------------------------------------------------------------
+
+Check 'pinned pairs: beta09 and beta08 to beta10, each with the twelve published hashes' {
+    $common = @{
+        'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
+        'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
+        'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
+        'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = 'ae12f581e41926a29d8391147dc519b23bb4bc37cf6ff5180f5b89f16286cdc4'
+        'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '2106875e2465311672d60ed13b1422dbe4d637911ce221de3c4d0d9b3ae9bca2'
+        'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
+        'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
+        'coworker-deploy/Update-CreditManagerDll.ps1'         = '4a4a4356b326f3da0a7fdbfacca0c9e58ce13ec3cf67a26367c2e60d41697296'
+        'coworker-deploy/Upgrade-CoworkerKeeper.ps1'          = 'bbeaa492a0aa8bba50709d1c80261a3ba09a0042a6a244faa682aec770561e35'
+    }
+    $different = @{
+        'v2.2.3-coworker-beta09' = @{
+            'cpa-usage-keeper.exe'                                  = '931c38fa84b6633636e2030213429cfb17136bab68ef8588a19eeacefcf07a6b'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'             = '57cdea7b2950d070733a0941fae340fd79843a048d775b5568c1e1f419fb701a'
+            'coworker-deploy/Register-CoworkerKeeperService.ps1'    = '9bb48ec4579638aae0c8f946e3709c8e79044f31ef2d7ba9aab8d59f35e9eea2'
+        }
+        'v2.2.3-coworker-beta08' = @{
+            'cpa-usage-keeper.exe'                                  = 'b84215be294ccd7c03ac46c62d47ad1c8b8b01c832a6a041cd3ce951340131d9'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'             = 'c2e9aa2e3c1790796c14c16e65f7ca322c02087ac08cf2ea5426fca13712f983'
+            'coworker-deploy/Register-CoworkerKeeperService.ps1'    = '5199a9f5cdb4ea1972d87fb3902966abf66584c5af2c71880ed73bf5836bad5c'
+        }
+    }
+    Expect ($script:realPairs.Count -eq 2) "pair count $($script:realPairs.Count)"
+    foreach ($tag in $different.Keys) {
+        $pair = @($script:realPairs | Where-Object { $_.SourceTag -ceq $tag })
+        Expect ($pair.Count -eq 1 -and $pair[0].TargetTag -ceq 'v2.2.3-coworker-beta10') "no single pair $tag to beta10"
+        $expected = $common + $different[$tag]
+        Expect ($pair[0].SourceInventory.Count -eq 12) "$tag lists $($pair[0].SourceInventory.Count) files"
+        foreach ($key in (Get-CoworkerRequiredInventoryKeys)) {
+            Expect ([string]$pair[0].SourceInventory[$key] -ceq $expected[$key]) "$tag pin differs for $key"
+        }
+        Expect ((Compare-CoworkerReleaseTag -Left $tag -Right $pair[0].TargetTag) -lt 0) "$tag is not older than its target"
+        $release = ConvertTo-CoworkerPairRelease -Pair $pair[0]
+        Expect ($release.Tag -ceq $tag -and $release.KeeperSha256 -ceq $expected['cpa-usage-keeper.exe'] -and @($release.Inventory).Count -eq 12) "$tag release object is wrong"
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -485,26 +547,42 @@ Check 'menu: upgrade without a tested pair is disabled before any prompt' {
     Expect ($upgrade.Reason -ceq (Get-CoworkerText -Key 'maint.noTestedPair')) "upgrade reason was '$($upgrade.Reason)'"
 }
 
-Check 'menu: upgrade is enabled for a running install with a tested pair, and refused when already current' {
+Check 'menu: upgrade is enabled for a running Upgradable install, and refused when already current or stopped' {
     Set-TestedPairs @($testedPair)
-    $actions = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ ServiceRunning = $true; TrustState = 'Untrusted'; TrustReasonKey = 'trust.keeperHash' }) -CurrentTag 'v1.1.0'
-    Expect ((Get-ActionById $actions 'upgrade').Enabled) 'upgrade not enabled with a tested pair'
+    $status = New-MaintenanceStatus $upgradable
+    Expect ($status.State -ceq 'Upgradable') "state $($status.State)"
+    $actions = Get-CoworkerMenuActions -Status $status -CurrentTag 'v1.1.0'
+    Expect ((Get-ActionById $actions 'upgrade').Enabled) 'upgrade not enabled for an Upgradable install'
     $current = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ ServiceRunning = $true }) -CurrentTag 'v1.1.0'
     Expect ((Get-ActionById $current 'upgrade').Reason -ceq (Get-CoworkerText -Key 'maint.alreadyCurrent')) 'current install did not say no upgrade is needed'
-    $stopped = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ ServiceRunning = $false; TrustState = 'Untrusted'; TrustReasonKey = 'trust.keeperHash' }) -CurrentTag 'v1.1.0'
-    Expect ((Get-ActionById $stopped 'upgrade').Reason -ceq (Get-CoworkerText -Key 'menu.notApplicable' -Arguments @('Mixed'))) 'stopped keeper upgrade reason is wrong'
+    $stoppedStatus = New-MaintenanceStatus ($upgradable + @{} )
+    $stoppedStatus.ServiceRunning = $false
+    $stopped = Get-CoworkerMenuActions -Status $stoppedStatus -CurrentTag 'v1.1.0'
+    Expect ((Get-ActionById $stopped 'upgrade').Reason -ceq (Get-CoworkerText -Key 'maint.stopped')) 'stopped keeper reason does not say to start the service'
+    $unknown = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ ServiceRunning = $true; TrustState = 'Untrusted'; TrustReasonKey = 'trust.keeperHash' }) -CurrentTag 'v1.1.0'
+    $reason = (Get-ActionById $unknown 'upgrade').Reason
+    Expect ((Get-ActionById $unknown 'upgrade').Enabled -eq $false -and $reason.Contains('v1.0.0')) "unsupported version reason was '$reason'"
     Set-TestedPairs @()
 }
 
-Check 'menu: rollback without a tested pair is disabled; recovery is enabled for an interrupted journal' {
+Check 'state: Upgradable names the Upgrade item and Interrupted names the Recover item, in fa and en' {
+    foreach ($language in @('fa', 'en')) {
+        Expect ((Get-CoworkerText -Key 'state.Upgradable' -Language $language) -ne '') "no state text for $language"
+        Expect ((Get-CoworkerText -Key 'next.Upgradable' -Language $language).Contains((Get-CoworkerText -Key 'menu.upgrade' -Language $language))) "next.Upgradable ($language) does not name Upgrade"
+        Expect ((Get-CoworkerText -Key 'next.Interrupted' -Language $language).Contains((Get-CoworkerText -Key 'menu.recover' -Language $language))) "next.Interrupted ($language) does not name Recover"
+        foreach ($key in @('upgrade.summary', 'maint.rolledBack', 'maint.needsRecover', 'maint.unsupportedSource', 'recover.done', 'recover.retryUpgrade', 'maint.recoverUnknownVersion')) {
+            Expect ($script:CoworkerTextCatalog[$key].ContainsKey('fa') -and $script:CoworkerTextCatalog[$key].ContainsKey('en')) "$key lacks fa or en"
+        }
+    }
+}
+
+Check 'menu: recovery is enabled only for an interrupted journal, and no other maintenance row exists' {
     Set-TestedPairs @()
-    $running = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ ServiceRunning = $true }) -CurrentTag 'v1.1.0'
-    $rollback = Get-ActionById $running 'rollback'
-    Expect (-not $rollback.Enabled -and $rollback.Reason -ceq (Get-CoworkerText -Key 'maint.noTestedPair')) 'rollback without a pair is not disabled with the pair reason'
     $interrupted = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ JournalState = 'Present'; JournalOperation = 'upgrade' }) -CurrentTag 'v1.1.0'
     Expect ((Get-ActionById $interrupted 'recover').Enabled) 'recovery not enabled for an interrupted journal'
     $clean = Get-CoworkerMenuActions -Status (New-MaintenanceStatus @{ ServiceRunning = $true }) -CurrentTag 'v1.1.0'
     Expect (-not (Get-ActionById $clean 'recover').Enabled) 'recovery enabled without a journal'
+    Expect ((@($clean.Id) -join ',') -ceq 'status,install,verify,pricing,plugin,adopt,remove,upgrade,recover,exit') "menu ids: $(@($clean.Id) -join ',')"
 }
 
 Check 'removal fingerprint covers approved facts and ignores scope state' {
@@ -858,262 +936,200 @@ Check 'menu dispatch reaches the removal operation' {
 # ---------------------------------------------------------------------------
 
 function Set-UpgradeScenario {
-    param(
-        [pscustomobject] $InstalledPackage = $sourcePackage,
-        [string] $AppRoot = $layout.AppRoot,
-        [string[]] $Results = @()
-    )
+    param([string] $AppRoot = $layout.AppRoot, [pscustomobject] $InstalledPackage = $sourcePackage)
     Reset-MaintenanceMocks
     Set-TestedPairs @($testedPair)
     Set-InstalledRelease -AppRoot $AppRoot -Package $InstalledPackage
     $script:mock.AppRoot = $AppRoot
-    $script:mock.Running = $true
-    $script:mock.InstalledPackages.Enqueue($targetPackage)
-    foreach ($result in $Results) { $script:mock.VerifyResults.Enqueue([bool]::Parse($result)) }
     $script:mock.InstallAction = {
         param($arguments)
-        Set-InstalledRelease -AppRoot $script:mock.AppRoot -Package $script:mock.InstalledPackages.Dequeue()
+        Set-InstalledRelease -AppRoot $script:mock.AppRoot -Package $targetPackage
     }
 }
 
-Check 'upgrade through the menu: source proven, pair tested, checks pass, exit 0' {
+# Runs the upgrade operation and returns its exit code plus everything it printed.
+function Invoke-Upgrade {
+    param([string[]] $Answers = @('UPGRADE'))
+    foreach ($answer in $Answers) { $script:mock.Answers.Enqueue($answer) }
+    $generation = Get-CoworkerTrustedGeneration -Package $targetPackage
+    $output = & { Invoke-CoworkerUpgradeOperation -Package $targetPackage -Generation $generation -Layout $layout } *>&1
+    $codes = @($output | Where-Object { $_ -is [int] })
+    return [pscustomobject]@{ Code = $(if ($codes.Count -eq 1) { $codes[0] } else { -1 }); Text = (($output | ForEach-Object { [string]$_ }) -join "`n") }
+}
+
+Check 'upgrade: one typed word, no secret, no path, no web request, and the receipt follows the new package' {
     Set-UpgradeScenario
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 0) "exit code $code"
+    $script:mock.Receipt = [pscustomobject]@{ Schema = 1; Owner = 'x'; State = 'completed'; Operation = 'install'; Tag = 'v1.0.0'; PackageSha256 = ('0' * 64) }
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 0) "exit code $($result.Code): $($result.Text)"
+    Expect ($script:mock.Prompts.Count -eq 1 -and $script:mock.Prompts[0] -ceq (Get-CoworkerText -Key 'maint.upgradeQ')) "prompts: $($script:mock.Prompts -join ' | ')"
+    Expect (@($script:mock.Events | Where-Object { $_ -in @('secret', 'probe', 'web') }).Count -eq 0) "events: $($script:mock.Events -join ',')"
+    Expect ($result.Text.Contains('v1.0.0') -and $result.Text.Contains('v1.1.0')) 'summary does not name both versions'
     Expect ($script:mock.InstallCalls.Count -eq 1) "upgrade script calls: $($script:mock.InstallCalls.Count)"
     $call = $script:mock.InstallCalls[0]
     Expect ($call.ScriptPath -ceq (Join-Path $targetPackage.BundleDir 'Upgrade-CoworkerKeeper.ps1')) 'upgrade did not run from the verified target bundle'
     Expect ($call.Arguments['KeeperZipPath'] -ceq $targetPackage.ZipPath -and $call.Arguments['KeeperSha256'] -ceq $targetPackage.Sha256) 'upgrade was not given the verified target ZIP and hash'
     Expect ($call.Arguments['ParserPath'] -ceq (Join-Path $targetPackage.BundleDir 'coworker-deploy-parser.exe')) 'upgrade parser is not the bundled parser'
-    Expect ($call.Arguments['PricingModel'] -ceq 'low') 'upgrade did not receive the pricing model chosen in the review'
-    Expect ($script:mock.VerifyCalls.Count -eq 1 -and $script:mock.VerifyCalls[0].Tag -ceq 'v1.1.0') 'post-upgrade checks did not target the new release'
-    Expect (-not (Test-Path -LiteralPath $script:mock.StagingRoot -PathType Container) -or @(Get-ChildItem -LiteralPath $script:mock.StagingRoot).Count -eq 0) 'source staging was not cleaned up'
+    Expect (-not $call.Arguments.ContainsKey('PricingModel')) 'upgrade was given a pricing model'
+    Expect ($script:mock.VerifyCalls.Count -eq 1 -and $script:mock.VerifyCalls[0].Model -ceq '') 'post-upgrade verification was wrong'
+    Expect ($script:mock.ReceiptWrites.Count -eq 1 -and $script:mock.ReceiptWrites[0].Tag -ceq 'v1.1.0' -and $script:mock.ReceiptWrites[0].PackageSha256 -ceq $targetPackage.Sha256) 'receipt was not updated'
     Expect ($script:mock.LockDepth -eq 0) 'lock not released'
 }
 
-Check 'upgrade: failed post-upgrade checks run the approved reversal from the recovery point' {
-    $reversalLayout = New-MaintenanceLayout -Root (Join-Path $tempRoot 'reversal')
-    Set-UpgradeScenario -AppRoot $reversalLayout.AppRoot -Results @('false', 'true')
-    New-RecoveryPoint -AppRoot $reversalLayout.AppRoot -Name '20261216-000000' -Version 'v1.0.0' -Package $sourcePackage -WithSnapshot | Out-Null
-    $script:mock.InstalledPackages.Enqueue($sourcePackage)
-    foreach ($answer in @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')) { $script:mock.Answers.Enqueue($answer) }
-    $generation = Get-CoworkerTrustedGeneration -Package $targetPackage
-    $code = Invoke-CoworkerUpgradeOperation -Package $targetPackage -Generation $generation -Layout $reversalLayout
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 2) "install calls: $($script:mock.InstallCalls.Count)"
-    $reversal = $script:mock.InstallCalls[1]
-    Expect ($reversal.ScriptPath -ceq (Join-Path $targetPackage.BundleDir 'Rollback-CoworkerKeeper.ps1')) 'reversal did not run the verified current Rollback script'
-    Expect ($reversal.Arguments['RestoreDatabase'] -eq $true) 'untested keep-data reversal did not restore the database snapshot'
-    Expect ($reversal.Arguments['RecoveryDir'] -like '*20261216-000000') 'reversal did not use the upgrade recovery point'
-    Expect (-not $reversal.Arguments.ContainsKey('PriorStartMode') -and -not $reversal.Arguments.ContainsKey('PriorDelayedAuto')) 'reversal passed prior start-mode overrides'
-    Expect ($script:mock.VerifyCalls[1].Tag -ceq 'v1.0.0' -and $script:mock.VerifyCalls[1].GateBundle -ceq $targetPackage.BundleDir) 'reversal checks did not use the restored tag with the current gate'
+Check 'upgrade: warnings from the upgrade reach the owner, and an unproven mirror is not a full pass' {
+    Set-UpgradeScenario
+    $script:mock.InstallLines = @('  PASS  one', '  WARN  port 8319 is not reachable', '  WARN  mirror copies every table from the main keeper - quota_cycles (failed: sync)')
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 0) "exit code $($result.Code): $($result.Text)"
+    foreach ($text in @((Get-CoworkerText -Key 'maint.upgradeWarnings'), 'port 8319 is not reachable', 'quota_cycles (failed: sync)', (Get-CoworkerText -Key 'maint.upgradeMirrorUnconfirmed'))) {
+        Expect ($result.Text.Contains($text)) "missing '$text' in: $($result.Text)"
+    }
+    Expect (-not $result.Text.Contains('PASS  one') -and -not $result.Text.Contains((Get-CoworkerText -Key 'maint.upgradeDone'))) "claimed a full pass: $($result.Text)"
+    Expect ($script:mock.VerifyCalls[0].MirrorUnconfirmed) 'verification may still claim all checks passed'
+    foreach ($key in @('maint.upgradeWarnings', 'maint.upgradeMirrorUnconfirmed')) {
+        Expect ($script:CoworkerTextCatalog[$key].ContainsKey('fa') -and $script:CoworkerTextCatalog[$key].ContainsKey('en')) "$key lacks fa or en"
+    }
+}
+
+Check 'upgrade: a failed later check keeps the new version, reports pending verification and exits 3' {
+    Set-UpgradeScenario
+    $script:mock.VerifyResults.Enqueue($false)
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 3) "exit code $($result.Code)"
+    Expect ($script:mock.InstallCalls.Count -eq 1) 'something ran after the failed check'
+    Expect (-not ($script:mock.Events -contains 'hold:stop')) 'the good version was held'
+    Expect ($result.Text.Contains((Get-CoworkerText -Key 'install.verifyPending'))) 'pending verification text missing'
+}
+
+Check 'upgrade: a changed installed byte in any of the twelve files refuses before any write' {
+    foreach ($leaf in @('cpa-usage-keeper.exe', 'coworker-deploy-parser.exe', 'winsw.exe') + $installedScripts) {
+        Set-UpgradeScenario
+        [IO.File]::AppendAllText((Join-Path $layout.AppRoot $leaf), 'x')
+        $result = Invoke-Upgrade
+        Expect ($result.Code -eq 1) "$leaf exit code $($result.Code)"
+        Expect ($script:mock.InstallCalls.Count -eq 0 -and $script:mock.Prompts.Count -eq 0) "$leaf was not refused before the prompt"
+    }
+}
+
+Check 'upgrade: declining the typed word changes nothing' {
+    Set-UpgradeScenario
+    $result = Invoke-Upgrade -Answers @('no', 'no', 'no')
+    Expect ($result.Code -eq 0 -and $script:mock.InstallCalls.Count -eq 0) "exit code $($result.Code)"
+}
+
+Check 'upgrade: drift under the lock stops before the first write' {
+    Set-UpgradeScenario
+    $script:mock.OnLock = { [IO.File]::AppendAllText((Join-Path $layout.AppRoot 'Upgrade-CoworkerKeeper.ps1'), 'x') }
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "exit code $($result.Code)"
+}
+
+Check 'upgrade: a preflight refusal that changes nothing exits 1' {
+    Set-UpgradeScenario
+    $script:mock.InstallAction = { throw "install script failed: deployment gates failed`n  FAIL  Main health" }
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 1) "exit code $($result.Code)"
+    Expect ($result.Text.Contains('FAIL  Main health')) 'failing gate line not shown'
+}
+
+Check 'upgrade: an undone upgrade says the previous version runs, shows the gate line and exits 3' {
+    Set-UpgradeScenario
+    $script:mock.InstallAction = { throw "Upgrade rolled back: gates failed`n  FAIL  mirror quota_cycles" }
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 3) "exit code $($result.Code)"
+    Expect ($result.Text.Contains('FAIL  mirror quota_cycles') -and $result.Text.Contains('v1.0.0 is running')) "text: $($result.Text)"
+}
+
+Check 'upgrade: an undone claim without a proven running previous version exits 2' {
+    Set-UpgradeScenario
+    $script:mock.InstallAction = { $script:mock.Running = $false; throw 'Upgrade rolled back: gates failed' }
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 2) "exit code $($result.Code)"
+}
+
+Check 'upgrade: a failure that leaves a journal says to choose Recover and exits 2' {
+    Set-UpgradeScenario
+    $script:mock.InstallAction = {
+        $script:mock.Journal = [pscustomobject]@{ Operation = 'upgrade'; Fields = @{ status = 'in-progress' } }
+        throw 'Upgrade rolled back: restore did not finish'
+    }
+    $result = Invoke-Upgrade
+    Expect ($result.Code -eq 2) "exit code $($result.Code)"
+    Expect ($result.Text.Contains((Get-CoworkerText -Key 'menu.recover'))) 'Recover item not named'
 }
 
 Check 'upgrade: no tested pair blocks before any prompt through the menu' {
     Set-UpgradeScenario
     Set-TestedPairs @()
     $output = & { Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @() } *>&1
-    $code = @($output | Where-Object { $_ -is [int] })
-    Expect ($code.Count -eq 1 -and $code[0] -eq 0) "exit code $code"
     Expect (($output | Out-String).Contains((Get-CoworkerText -Key 'menu.unavailable' -Arguments @('')).Trim())) 'menu.unavailable not printed for the disabled upgrade'
     Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran without a tested pair'
-    # Two reads are expected: the disabled pick, then Exit when the loop returns to the menu.
-    Expect ($script:mock.Prompts.Count -le 2) 'prompted beyond the menu choice without a tested pair'
 }
 
-Check 'upgrade: a source ZIP that is not the tested pair is refused before the first write' {
-    Set-UpgradeScenario
-    $otherSource = New-SyntheticRelease -Tag 'v1.0.0' -KeeperContent 'synthetic other build' -Legacy
-    $otherChecksum = Join-Path (Split-Path -Parent $otherSource.ZipPath) 'other-SHA256SUMS.txt'
-    [IO.File]::WriteAllText($otherChecksum, "$($otherSource.Sha256)  $(Split-Path -Leaf $otherSource.ZipPath)`n")
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $otherSource.ZipPath, $otherChecksum, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran for an untested source build'
-}
-
-Check 'upgrade: a checksum row that does not match the ZIP is refused before any write' {
-    Set-UpgradeScenario
-    $badChecksum = Join-Path (Split-Path -Parent $sourceRelease.ZipPath) 'bad-SHA256SUMS.txt'
-    [IO.File]::WriteAllText($badChecksum, ('0' * 64) + '  ' + (Split-Path -Leaf $sourceRelease.ZipPath) + "`n")
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $badChecksum, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran after a checksum mismatch'
-}
-
-Check 'upgrade: an install that is not the approved source release is refused' {
-    Set-UpgradeScenario -InstalledPackage $targetPackage
-    $output = & { Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE') } *>&1
-    $code = @($output | Where-Object { $_ -is [int] })
-    Expect ($code.Count -eq 1 -and $code[0] -eq 0) "exit code $code"
-    Expect (($output | Out-String).Contains((Get-CoworkerText -Key 'menu.unavailable' -Arguments @('')).Trim())) 'menu.unavailable not printed for the disabled upgrade'
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran on an install not proven to be the source'
-}
-
-Check 'upgrade: same-version and downgrade are refused' {
-    $sameRelease = New-SyntheticRelease -Tag 'v1.1.0' -KeeperContent 'synthetic keeper 1.1.0 legacy' -Legacy
-    Reset-MaintenanceMocks
-    Set-TestedPairs @([pscustomobject]@{ SourceTag = 'v1.1.0'; SourceKeeperSha256 = $sameRelease.KeeperSha256; TargetTag = 'v1.1.0'; KeepDataTested = $false })
-    Set-InstalledRelease -AppRoot $layout.AppRoot -Package (New-VerifiedTestPackage -Release $sameRelease)
-    $script:mock.Running = $true
-    $script:mock.InstallAction = { throw 'must not run for a same-version upgrade' }
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.1.0', $sameRelease.ZipPath, $sameRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'same-version upgrade ran'
-    Set-TestedPairs @()
-}
-
-Check 'upgrade: drift under the lock stops before the first write' {
-    Set-UpgradeScenario
-    $script:mock.OnLock = { Set-InstalledKeeper -KeeperSha256 ('d' * 64) -AppRoot $layout.AppRoot }
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran after drift'
-    $script:mock.OnLock = $null
-}
-
-# ---------------------------------------------------------------------------
-# Rollback: positive flow through the menu with the recovery point hash proven
-# ---------------------------------------------------------------------------
-
-function Set-RollbackScenario {
-    param([bool] $KeepDataTested = $false)
-    Reset-MaintenanceMocks
-    $script:ManagerTestedReleasePairs = @([pscustomobject]@{ SourceTag = 'v1.0.0'; SourceKeeperSha256 = $sourceKeeperSha; TargetTag = 'v1.1.0'; KeepDataTested = $KeepDataTested })
-    Set-InstalledRelease -AppRoot $layout.AppRoot -Package $targetPackage
-    $script:mock.AppRoot = $layout.AppRoot
-    $script:mock.Running = $true
-    $script:mock.InstalledPackages.Enqueue($sourcePackage)
-    $script:mock.InstallAction = {
-        param($arguments)
-        Set-InstalledRelease -AppRoot $script:mock.AppRoot -Package $script:mock.InstalledPackages.Dequeue()
+Check 'install script boundary: FAIL lines join the error and the rolled-back prefix stays first' {
+    $stub = Join-Path $tempRoot 'failing-upgrade.ps1'
+    [IO.File]::WriteAllText($stub, "param([string] `$Message)`nWrite-Host '  PASS  one'`nWrite-Host '  FAIL  gate two'`nthrow `$Message`n")
+    $messages = foreach ($text in @('Upgrade rolled back: gates failed', 'preflight failed')) {
+        try { & $script:realInstallScript -ScriptPath $stub -Arguments @{ Message = $text } | Out-Null } catch { $_.Exception.Message }
     }
-    New-RecoveryPoint -AppRoot $layout.AppRoot -Name '20261215-120000' -Version 'v1.0.0' -Package $sourcePackage -WithSnapshot | Out-Null
+    Expect ($messages[0].StartsWith('Upgrade rolled back: gates failed') -and $messages[0].Contains('FAIL  gate two')) "got '$($messages[0])'"
+    Expect ($messages[1].StartsWith('install script failed: preflight failed') -and -not $messages[1].Contains('PASS  one')) "got '$($messages[1])'"
 }
 
-Check 'rollback through the menu: recovery point proven, snapshot restored with approval, checks pass' {
-    Set-RollbackScenario
-    $script:mock.VerifyResults.Clear()
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'yes', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 0) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1) "rollback script calls: $($script:mock.InstallCalls.Count)"
-    $call = $script:mock.InstallCalls[0]
-    Expect ($call.ScriptPath -ceq (Join-Path $targetPackage.BundleDir 'Rollback-CoworkerKeeper.ps1')) 'rollback did not run from the verified current bundle'
-    Expect ($call.Arguments['RestoreDatabase'] -eq $true) 'database snapshot restore was not requested'
-    Expect (-not $call.Arguments.ContainsKey('PriorStartMode') -and -not $call.Arguments.ContainsKey('PriorDelayedAuto')) 'standalone rollback passed prior start-mode overrides'
-    Expect ($script:mock.VerifyCalls[0].Tag -ceq 'v1.0.0' -and $script:mock.VerifyCalls[0].GateBundle -ceq $targetPackage.BundleDir) 'restored release was not checked with the current gate'
+Check 'verification gate accepts no pricing model' {
+    $bundle = Join-Path $tempRoot 'gate-bundle'
+    New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $bundle 'Test-CoworkerKeeperDeployment.ps1'), "param([string] `$PricingModel)`nWrite-Host `"model-bound=`$(`$PSBoundParameters.ContainsKey('PricingModel'))`"`n")
+    $gate = & $script:realKeeperGate -BundleDir $bundle
+    Expect ($gate.ExitCode -eq 0 -and ($gate.Output -join "`n").Contains('model-bound=False')) "output: $($gate.Output -join ' ')"
 }
 
-Check 'rollback with keep-data chosen on a pair tested for keep-data omits the database restore' {
-    Set-RollbackScenario -KeepDataTested $true
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'KEEP', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 0) "exit code $code"
-    Expect (-not $script:mock.InstallCalls[0].Arguments.ContainsKey('RestoreDatabase')) 'keep-data rollback restored the database'
-}
-
-Check 'reversal of an upgrade without a database snapshot is blocked, and the service is held without a start' {
-    $noDbLayout = New-MaintenanceLayout -Root (Join-Path $tempRoot 'reversal-nodb')
-    Set-UpgradeScenario -AppRoot $noDbLayout.AppRoot -Results @('false')
-    New-RecoveryPoint -AppRoot $noDbLayout.AppRoot -Name '20261216-010000' -Version 'v1.0.0' -Package $sourcePackage | Out-Null
-    foreach ($answer in @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')) { $script:mock.Answers.Enqueue($answer) }
-    $code = Invoke-CoworkerUpgradeOperation -Package $targetPackage -Generation (Get-CoworkerTrustedGeneration -Package $targetPackage) -Layout $noDbLayout
-    Expect ($code -eq 2) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1) 'a reversal script ran without a database snapshot'
-    Expect ($script:mock.Events -contains 'hold:start=disabled' -and $script:mock.Events -contains 'hold:stop') 'service was not held'
-    Expect (-not (@($script:mock.Events | Where-Object { $_ -like 'start*' }).Count)) 'service was started'
-}
-
-Check 'a hold whose state cannot be verified is still never followed by a start' {
-    $holdLayout = New-MaintenanceLayout -Root (Join-Path $tempRoot 'reversal-holdfail')
-    Set-UpgradeScenario -AppRoot $holdLayout.AppRoot -Results @('false')
-    $script:mock.HoldStartMode = 'Auto'
-    New-RecoveryPoint -AppRoot $holdLayout.AppRoot -Name '20261216-020000' -Version 'v1.0.0' -Package $sourcePackage | Out-Null
-    foreach ($answer in @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')) { $script:mock.Answers.Enqueue($answer) }
-    $code = Invoke-CoworkerUpgradeOperation -Package $targetPackage -Generation (Get-CoworkerTrustedGeneration -Package $targetPackage) -Layout $holdLayout
-    Expect ($code -eq 2) "exit code $code"
-    Expect (-not (@($script:mock.Events | Where-Object { $_ -like 'start*' }).Count)) 'service was started after an unverified hold'
-}
-
-Check 'rollback choosing RESTORE on a point with no database snapshot is refused before any write' {
-    Set-RollbackScenario -KeepDataTested $true
-    Remove-Item -LiteralPath (Join-Path (Join-Path $layout.AppRoot 'versions') '20261215-120000/app.db.backup') -Force
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'RESTORE', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'rollback restored a database that is not in the point'
-}
-
-Check 'upgrade probes pricing before the downtime approval and again under the lock before the first write' {
-    Set-UpgradeScenario
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 0) "exit code $code"
-    $probes = @(0..($script:mock.Events.Count - 1) | Where-Object { $script:mock.Events[$_] -ceq 'probe' })
-    $downtime = Get-EventIndex -Pattern 'stops during the upgrade'
-    $lock = Get-EventIndex -Pattern '^lock$' -Exact:$false
-    $install = Get-EventIndex -Pattern '^install:Upgrade-CoworkerKeeper\.ps1$'
-    Expect ($probes.Count -eq 2) "probe count $($probes.Count)"
-    Expect ($probes[0] -lt $downtime -and $downtime -lt $lock -and $lock -lt $probes[1] -and $probes[1] -lt $install) 'pricing check is not ordered before downtime and again before the write'
-}
-
-Check 'upgrade stops when the pricing probe fails, before downtime is approved or anything is written' {
-    Set-UpgradeScenario
-    $script:mock.ProbeResults.Enqueue([pscustomobject]@{ Ok = $false; Failure = 'connection refused'; Warnings = @(); Revision = '' })
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran after a failed pricing probe'
-    Expect ((Get-EventIndex -Pattern 'stops during the upgrade') -lt 0) 'downtime was approved after a failed pricing probe'
-}
-
-Check 'upgrade proceeds when the pricing probe returns valid warnings' {
-    Set-UpgradeScenario
-    $script:mock.ProbeResults.Enqueue([pscustomobject]@{ Ok = $true; Failure = ''; Warnings = @('model is unpriced'); Revision = 'rev-1' })
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 0) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1) 'valid warnings blocked the upgrade'
-}
-
-Check 'upgrade refuses without a change when the pricing revision changes under the lock' {
-    Set-UpgradeScenario
-    $script:mock.ProbeResults.Enqueue([pscustomobject]@{ Ok = $true; Failure = ''; Warnings = @(); Revision = 'rev-1' })
-    $script:mock.ProbeResults.Enqueue([pscustomobject]@{ Ok = $true; Failure = ''; Warnings = @(); Revision = 'rev-2' })
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran after the pricing revision changed'
-}
-
-Check 'upgrade refuses when an installed managed script differs from the verified source' {
-    Set-UpgradeScenario
-    [IO.File]::WriteAllText((Join-Path $layout.AppRoot 'Rollback-CoworkerKeeper.ps1'), 'tampered rollback script')
-    $code = Invoke-MenuOperation -ActionId 'upgrade' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'low', 'yes', 'yes', 'UPGRADE')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'upgrade ran over a tampered installed script'
-}
-
-Check 'rollback whose restored release fails its checks is held and never started' {
-    Set-RollbackScenario
-    $script:mock.VerifyResults.Enqueue($false)
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'yes', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:mock.Events -contains 'hold:stop') 'failed restore was not held'
-    Expect (-not (@($script:mock.Events | Where-Object { $_ -like 'start*' }).Count)) 'failed restore was started'
-}
-
-Check 'rollback that leaves installed files different from the restored release is held' {
-    Set-RollbackScenario
-    $script:mock.InstallAction = {
-        param($arguments)
-        Set-InstalledRelease -AppRoot $layout.AppRoot -Package $script:mock.InstalledPackages.Dequeue()
-        [IO.File]::WriteAllText((Join-Path $layout.AppRoot 'Upgrade-CoworkerKeeper.ps1'), 'tampered after restore')
+# The manager runs in a child script scope below a script that holds the launcher's variables, as it
+# does in production. Only host boundaries are replaced; status, trust and pins are the real code.
+Check 'upgrade from a manager started with & below the launcher variables' {
+    $callLayout = New-MaintenanceLayout -Root (Join-Path $tempRoot 'call-operator')
+    Set-UpgradeScenario -AppRoot $callLayout.AppRoot
+    $inner = Join-Path $tempRoot 'inner.ps1'
+    [IO.File]::WriteAllText($inner, @'
+param($ManagerPath, $IsolationPath, $Package, $Layout, $Pair, $Target, $FixtureWinSw)
+. $ManagerPath
+. $IsolationPath
+$script:CoworkerActiveLanguage = 'en'
+$script:WinSWSha256 = $FixtureWinSw
+$script:ManagerTestedReleasePairs = @($Pair)
+$script:installed = $false
+function Test-CoworkerServicePresence { 'Present' }
+function Get-CoworkerServiceRunState { param($ServiceName) 'Running' }
+function Get-CoworkerJournal { $null }
+function Enter-CoworkerOperationLock { }
+function Exit-CoworkerOperationLock { }
+function Get-CoworkerInstalledKeeperIdentity {
+    param($Layout)
+    return [pscustomobject]@{
+        ServiceFound = $true; PathName = '"' + (Join-Path $Layout.AppRoot 'winsw.exe') + '"'; StartName = $script:CoworkerServiceIdentity
+        WinSwSha256 = $FixtureWinSw; KeeperSha256 = (Get-FileHash -LiteralPath (Join-Path $Layout.AppRoot 'cpa-usage-keeper.exe')).Hash.ToLowerInvariant()
     }
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'yes', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:mock.Events -contains 'hold:stop') 'tampered restore was not held'
 }
-
-Check 'rollback refuses when a recovery point script copy differs from the verified source' {
-    Set-RollbackScenario
-    [IO.File]::WriteAllText((Join-Path $layout.AppRoot 'versions/20261215-120000/scripts-backup/Rollback-CoworkerKeeper.ps1'), 'tampered point script')
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'yes', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'rollback restored a tampered recovery point'
+function Read-CoworkerLine { param($Prompt) 'UPGRADE' }
+function Invoke-CoworkerInstallScript {
+    param($ScriptPath, $Arguments)
+    Copy-Item -LiteralPath (Join-Path $Target.Root 'cpa-usage-keeper.exe') -Destination $Layout.AppRoot -Force
+    foreach ($file in Get-ChildItem -LiteralPath $Target.BundleDir -Filter '*.ps1') {
+        if ($file.Name -ne 'Manage-CoworkerKeeper.ps1') { Copy-Item -LiteralPath $file.FullName -Destination $Layout.AppRoot -Force }
+    }
+}
+function Invoke-CoworkerVerificationRun { [pscustomobject]@{ Passed = $true } }
+Invoke-CoworkerUpgradeOperation -Package $Package -Generation (Get-CoworkerTrustedGeneration -Package $Package) -Layout $Layout
+'@)
+    $outer = Join-Path $tempRoot 'outer.ps1'
+    [IO.File]::WriteAllText($outer, "param(`$Launcher, `$Inner, `$Arguments)`n. `$Launcher`n& `$Inner @Arguments`n")
+    $output = & $outer -Launcher $launcherPath -Inner $inner -Arguments @{
+        ManagerPath = (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1'); IsolationPath = (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
+        Package = $targetPackage; Layout = $callLayout; Pair = $testedPair; Target = $targetPackage
+        FixtureWinSw = $script:winswSha256
+    } *>&1
+    $codes = @($output | Where-Object { $_ -is [int] })
+    Expect ($codes.Count -eq 1 -and $codes[0] -eq 0) "output: $(($output | ForEach-Object { [string]$_ }) -join ' | ')"
 }
 
 Check 'release tags compare by numeric core, then numeric beta, with stable after its betas' {
@@ -1131,12 +1147,6 @@ Check 'unsupported release tags are refused' {
     }
 }
 
-Check 'a step from a stable release into a beta is refused, beta to stable is allowed' {
-    Expect (-not (Test-CoworkerReleaseChannelStep -Earlier 'v1.0.0' -Later 'v1.0.1-coworker-beta01')) 'stable to beta was allowed'
-    Expect (Test-CoworkerReleaseChannelStep -Earlier 'v1.0.0-coworker-beta02' -Later 'v1.0.0') 'beta to stable was refused'
-    Expect (Test-CoworkerReleaseChannelStep -Earlier 'v1.0.0' -Later 'v1.1.0') 'stable to stable was refused'
-}
-
 Check 'inventory proof names each differing file and refuses an incomplete source inventory' {
     Expect ((Get-CoworkerRequiredInventoryKeys).Count -eq 12) 'required inventory is not twelve files'
     $inventory = @($sourcePackage.Inventory)
@@ -1150,148 +1160,135 @@ Check 'inventory proof names each differing file and refuses an incomplete sourc
     Expect-Throw -Body { Get-CoworkerInventoryMismatches -Inventory $incomplete -Actual $actual } -Pattern 'not listed'
 }
 
-Check 'gate call passes the operator model and its readiness wait stays bounded' {
-    $upgradeText = [IO.File]::ReadAllText((Join-Path $windowsDir 'Upgrade-CoworkerKeeper.ps1'))
-    Expect ($upgradeText -match "\`$gateArguments\['PricingModel'\] = \`$PricingModel") 'upgrade gate does not forward the pricing model'
-    Expect ($upgradeText -match "Test-CoworkerKeeperDeployment\.ps1'\) @gateArguments") 'upgrade gate is not invoked with the forwarded arguments'
-    $gateText = [IO.File]::ReadAllText((Join-Path $windowsDir 'Test-CoworkerKeeperDeployment.ps1'))
-    $timeouts = @([regex]::Matches($gateText, '-TimeoutSeconds (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
-    Expect ($timeouts.Count -gt 0 -and @($timeouts | Where-Object { $_ -gt 60 }).Count -eq 0) "gate readiness wait is not bounded: $($timeouts -join ',')"
-}
-
-Check 'rollback: no recovery point with the proven hash is refused before any write' {
-    Set-RollbackScenario
-    Remove-Item -LiteralPath (Join-Path (Join-Path $layout.AppRoot 'versions') '20261215-120000') -Recurse -Force
-    $code = Invoke-MenuOperation -ActionId 'rollback' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'yes', 'low', 'yes', 'ROLLBACK')
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'rollback ran without a recovery point'
-}
-
 # ---------------------------------------------------------------------------
-# Interrupted recovery: journal-directed, same generation needs no pair
+# Interrupted recovery: the service identity and the recovery point are proven, not the installed files
 # ---------------------------------------------------------------------------
 
-Check 'recovery of the same generation needs no tested pair and runs the journal-directed restore' {
-    Reset-MaintenanceMocks
-    Set-TestedPairs @()
-    Set-InstalledRelease -AppRoot $layout.AppRoot -Package $targetPackage
-    $script:mock.Running = $false
-    $script:mock.Journal = [pscustomobject]@{ Operation = 'upgrade'; Fields = @{ status = 'in-progress' } }
-    $script:mock.InstallAction = { param($arguments) if ($arguments.ContainsKey('RecoverInterrupted')) { $script:mock.Journal = $null } }
-    $code = Invoke-MenuOperation -ActionId 'recover' -Package $targetPackage -Answers @('RECOVER')
-    Expect ($code -eq 0) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1 -and $script:mock.InstallCalls[0].Arguments['RecoverInterrupted'] -eq $true) 'recovery did not dispatch the journal-directed restore'
-    Expect ($script:mock.InstallCalls[0].ScriptPath -ceq (Join-Path $targetPackage.BundleDir 'Rollback-CoworkerKeeper.ps1')) 'recovery did not run the verified Rollback script'
-    Expect (@($script:mock.Prompts | Where-Object { $_ -match 'ZIP|checksum' }).Count -eq 0) 'same-generation recovery asked for a source ZIP'
-}
-
-Check 'recovery of an install that matches neither package nor a tested source is refused before prompts' {
-    Reset-MaintenanceMocks
-    Set-TestedPairs @()
-    Set-InstalledKeeper -KeeperSha256 ('e' * 64) -AppRoot $layout.AppRoot
-    $script:mock.Journal = [pscustomobject]@{ Operation = 'rollback'; Fields = @{ status = 'in-progress' } }
-    $script:mock.InstallAction = { throw 'must not run' }
-    $code = Invoke-MenuOperation -ActionId 'recover' -Package $targetPackage -Answers @()
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'recovery ran without proof'
-}
-
-Check 'recovery proven by the approved source ZIP and tested pair dispatches the journal restore' {
-    Reset-MaintenanceMocks
-    Set-TestedPairs @($testedPair)
-    Set-InstalledRelease -AppRoot $layout.AppRoot -Package $sourcePackage
-    $script:mock.Journal = [pscustomobject]@{ Operation = 'upgrade'; Fields = @{ status = 'in-progress' } }
-    $script:mock.InstallAction = { param($arguments) if ($arguments.ContainsKey('RecoverInterrupted')) { $script:mock.Journal = $null } }
-    $code = Invoke-MenuOperation -ActionId 'recover' -Package $targetPackage -Answers @('v1.0.0', $sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'RECOVER')
-    Expect ($code -eq 0) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1) 'source-proven recovery did not dispatch'
-    Set-TestedPairs @()
-}
-
-# Journal-directed recovery. The journal's recorded point is proven against its authenticated archive
-# before the confirmation and again under the lock; a stage that restores nothing from a point needs no proof.
+# Installed starts as the package (new exe and scripts); the recovery point holds the pinned source.
 function New-JournalRecoveryFixture {
     param(
         [string] $Name,
         [string] $Phase,
+        [pscustomobject] $Installed = $targetPackage,
         [string] $PointName = '20261215-120000',
+        [string] $PointVersion = 'v1.0.0',
         [switch] $NoRecordedPoint,
         [switch] $Tampered
     )
     $recLayout = New-MaintenanceLayout -Root (Join-Path $tempRoot $Name)
     Reset-MaintenanceMocks
     Set-TestedPairs @($testedPair)
-    Set-InstalledRelease -AppRoot $recLayout.AppRoot -Package $targetPackage
-    $pointDirectory = New-RecoveryPoint -AppRoot $recLayout.AppRoot -Name $PointName -Version 'v1.0.0' -Package $sourcePackage
+    Set-InstalledRelease -AppRoot $recLayout.AppRoot -Package $Installed
+    $pointDirectory = New-RecoveryPoint -AppRoot $recLayout.AppRoot -Name $PointName -Version $PointVersion -Package $sourcePackage
     if ($Tampered) { [IO.File]::WriteAllText((Join-Path $pointDirectory 'scripts-backup/Rollback-CoworkerKeeper.ps1'), 'tampered point script') }
-    $fields = @{ status = 'in-progress'; operation = 'upgrade' }
+    $fields = @{ status = 'in-progress'; staged_version = 'v1.1.0' }
     if ($Phase) { $fields['phase'] = $Phase }
     if (-not $NoRecordedPoint) { $fields['recovery_dir'] = $pointDirectory }
     $script:mock.Running = $false
     $script:mock.Journal = [pscustomobject]@{ Operation = 'upgrade'; Fields = $fields }
-    $script:mock.InstallAction = { param($arguments) if ($arguments.ContainsKey('RecoverInterrupted')) { $script:mock.Journal = $null } }
+    $script:mock.AppRoot = $recLayout.AppRoot
+    $script:mock.InstallAction = { param($arguments) if ($arguments.ContainsKey('RecoverInterrupted')) { $script:mock.Journal = $null; $script:mock.Running = $true } }
     return $recLayout
 }
 
 function Invoke-JournalRecovery {
-    param([pscustomobject] $RecLayout)
-    return (Invoke-CoworkerRecoveryOperation -Package $targetPackage -Generation (Get-CoworkerTrustedGeneration -Package $targetPackage) -Layout $RecLayout)
+    param([pscustomobject] $RecLayout, [string[]] $Answers = @('RECOVER'))
+    foreach ($answer in $Answers) { $script:mock.Answers.Enqueue($answer) }
+    $generation = Get-CoworkerTrustedGeneration -Package $targetPackage
+    $output = & { Invoke-CoworkerRecoveryOperation -Package $targetPackage -Generation $generation -Layout $RecLayout } *>&1
+    $codes = @($output | Where-Object { $_ -is [int] })
+    return [pscustomobject]@{ Code = $(if ($codes.Count -eq 1) { $codes[0] } else { -1 }); Text = (($output | ForEach-Object { [string]$_ }) -join "`n") }
 }
 
-function Add-SourceRecoveryAnswers {
-    foreach ($answer in @($sourceRelease.ZipPath, $sourceRelease.ChecksumPath, 'RECOVER')) { $script:mock.Answers.Enqueue($answer) }
+function Expect-Recovered {
+    param($Result, [string] $Label)
+    Expect ($Result.Code -eq 0) "$Label exit code $($Result.Code): $($Result.Text)"
+    Expect ($script:mock.InstallCalls.Count -eq 1 -and $script:mock.InstallCalls[0].Arguments['RecoverInterrupted'] -eq $true) "$Label did not dispatch the journal restore"
+    Expect ($script:mock.InstallCalls[0].ScriptPath -ceq (Join-Path $targetPackage.BundleDir 'Rollback-CoworkerKeeper.ps1')) "$Label did not run the verified Rollback script"
+    Expect ($script:mock.Prompts.Count -eq 1 -and $script:mock.Prompts[0] -ceq (Get-CoworkerText -Key 'maint.recoverQ')) "$Label prompts: $($script:mock.Prompts -join ' | ')"
 }
 
-Check 'recovery: the journal-selected point is proven against its archive and the restore is dispatched' {
-    $recLayout = New-JournalRecoveryFixture -Name 'recovery-proven' -Phase 'binary-swapped'
-    Add-SourceRecoveryAnswers
-    $code = Invoke-JournalRecovery -RecLayout $recLayout
-    Expect ($code -eq 0) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1 -and $script:mock.InstallCalls[0].Arguments['RecoverInterrupted'] -eq $true) 'proven point did not dispatch the journal restore'
+Check 'recovery: a new exe with old scripts is restored from the pinned source point, and Upgrade can be retried' {
+    $recLayout = New-JournalRecoveryFixture -Name 'recovery-mixed' -Phase 'binary-swapped'
+    Copy-Item -LiteralPath (Join-Path $sourcePackage.BundleDir 'Upgrade-CoworkerKeeper.ps1') -Destination $recLayout.AppRoot -Force
+    $script:mock.InstallAction = {
+        param($arguments)
+        Set-InstalledRelease -AppRoot $script:mock.AppRoot -Package $sourcePackage
+        $script:mock.Journal = $null
+        $script:mock.Running = $true
+    }
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect-Recovered $result 'mixed'
+    Expect ($result.Text.Contains((Get-CoworkerText -Key 'recover.done' -Arguments @('v1.0.0'))) -and $result.Text.Contains((Get-CoworkerText -Key 'recover.retryUpgrade'))) "text: $($result.Text)"
 }
 
-Check 'recovery: a journal-selected point whose script copy was tampered is refused before any write' {
+Check 'recovery: a truncated script and a failed script refresh are recovered' {
+    foreach ($phase in @('binary-swapped', 'scripts-refresh-failed')) {
+        $recLayout = New-JournalRecoveryFixture -Name "recovery-truncated-$phase" -Phase $phase
+        [IO.File]::WriteAllText((Join-Path $recLayout.AppRoot 'Upgrade-CoworkerKeeper.ps1'), 'synth')
+        Expect-Recovered (Invoke-JournalRecovery -RecLayout $recLayout) $phase
+    }
+}
+
+Check 'recovery: stages that restore nothing accept the package or a pinned source exe' {
+    $recLayout = New-JournalRecoveryFixture -Name 'recovery-writer-stopped' -Phase 'writer-stopped' -Installed $sourcePackage -NoRecordedPoint
+    Expect-Recovered (Invoke-JournalRecovery -RecLayout $recLayout) 'writer-stopped'
+    $recLayout = New-JournalRecoveryFixture -Name 'recovery-finalize' -Phase 'scripts-refreshed' -NoRecordedPoint
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect-Recovered $result 'scripts-refreshed'
+    Expect ($result.Text.Contains((Get-CoworkerText -Key 'recover.done' -Arguments @('v1.1.0'))) -and -not $result.Text.Contains((Get-CoworkerText -Key 'recover.retryUpgrade'))) "text: $($result.Text)"
+}
+
+Check 'recovery: scripts-refreshed with the old exe, or an exe of no known release, is refused' {
+    $recLayout = New-JournalRecoveryFixture -Name 'recovery-finalize-old' -Phase 'scripts-refreshed' -Installed $sourcePackage -NoRecordedPoint
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "old exe exit code $($result.Code)"
+    $recLayout = New-JournalRecoveryFixture -Name 'recovery-unknown-exe' -Phase 'writer-stopped' -NoRecordedPoint
+    Set-InstalledKeeper -KeeperSha256 ('e' * 64) -AppRoot $recLayout.AppRoot
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "unknown exe exit code $($result.Code)"
+    Expect ($result.Text.Contains((Get-CoworkerText -Key 'maint.recoverUnknownVersion' -Arguments @('v1.1.0')))) "text: $($result.Text)"
+}
+
+Check 'recovery: a point of an unknown release is refused naming the installer to use' {
+    $recLayout = New-JournalRecoveryFixture -Name 'recovery-unknown-point' -Phase 'binary-swapped' -PointVersion 'v0.9.0'
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "exit code $($result.Code)"
+    Expect ($result.Text.Contains((Get-CoworkerText -Key 'maint.recoverUnknownVersion' -Arguments @('v1.1.0')))) "text: $($result.Text)"
+}
+
+Check 'recovery: an altered recovery point is refused, and never substituted' {
     $recLayout = New-JournalRecoveryFixture -Name 'recovery-tampered' -Phase 'binary-swapped' -Tampered
-    Add-SourceRecoveryAnswers
-    $code = Invoke-JournalRecovery -RecLayout $recLayout
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'tampered recovery point was restored'
+    New-RecoveryPoint -AppRoot $recLayout.AppRoot -Name '20261214-090000' -Version 'v1.0.0' -Package $sourcePackage | Out-Null
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "exit code $($result.Code)"
 }
 
-Check 'recovery: a valid point that the journal does not name is never substituted for the recorded one' {
-    $recLayout = New-JournalRecoveryFixture -Name 'recovery-substitute' -Phase 'binary-swapped' -PointName '20261215-120000' -Tampered
-    New-RecoveryPoint -AppRoot $recLayout.AppRoot -Name '20261214-090000' -Version 'v1.0.0' -Package $sourcePackage | Out-Null
-    Add-SourceRecoveryAnswers
-    $code = Invoke-JournalRecovery -RecLayout $recLayout
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'a substituted recovery point was restored'
+Check 'recovery: an altered winsw.exe or a foreign service identity is refused' {
+    foreach ($case in @('winsw', 'path', 'account')) {
+        $recLayout = New-JournalRecoveryFixture -Name "recovery-identity-$case" -Phase 'binary-swapped'
+        if ($case -eq 'winsw') { $script:mock.Identity.WinSwSha256 = ('d' * 64) }
+        if ($case -eq 'path') { $script:mock.Identity.PathName = '"C:\other\winsw.exe"' }
+        if ($case -eq 'account') { $script:mock.Identity.StartName = 'LocalSystem' }
+        $result = Invoke-JournalRecovery -RecLayout $recLayout
+        Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0 -and $script:mock.Prompts.Count -eq 0) "$case exit code $($result.Code)"
+    }
 }
 
 Check 'recovery: a point changed after review and before the lock is refused under the lock' {
     $recLayout = New-JournalRecoveryFixture -Name 'recovery-under-lock' -Phase 'binary-swapped'
     $changedScript = Join-Path (Join-Path (Join-Path $recLayout.AppRoot 'versions') '20261215-120000') 'scripts-backup/Rollback-CoworkerKeeper.ps1'
     $script:mock.OnLock = { [IO.File]::WriteAllText($changedScript, 'changed under the lock') }
-    Add-SourceRecoveryAnswers
-    $code = Invoke-JournalRecovery -RecLayout $recLayout
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
     $script:mock.OnLock = $null
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'recovery wrote after the point changed under the lock'
-}
-
-Check 'recovery: a stage that restores nothing from a point proceeds without proving one' {
-    $recLayout = New-JournalRecoveryFixture -Name 'recovery-finalize' -Phase 'scripts-refreshed' -NoRecordedPoint
-    $script:mock.Answers.Enqueue('RECOVER')
-    $code = Invoke-JournalRecovery -RecLayout $recLayout
-    Expect ($code -eq 0) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 1) 'finalize-stage recovery was blocked'
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "exit code $($result.Code)"
 }
 
 Check 'recovery: a restoring or unrecognised stage without a recorded point is refused' {
     foreach ($phase in @('binary-swapped', 'future-unknown-phase')) {
         $recLayout = New-JournalRecoveryFixture -Name ("recovery-nopoint-" + $phase) -Phase $phase -NoRecordedPoint
-        Add-SourceRecoveryAnswers
-        $code = Invoke-JournalRecovery -RecLayout $recLayout
-        Expect ($code -eq 1) "phase $phase exit code $code"
+        $result = Invoke-JournalRecovery -RecLayout $recLayout
+        Expect ($result.Code -eq 1) "phase $phase exit code $($result.Code)"
         Expect ($script:mock.InstallCalls.Count -eq 0) "phase $phase restored without a recorded point"
     }
 }
@@ -1300,39 +1297,20 @@ Check 'recovery: a recorded point outside the versions folder is refused' {
     $recLayout = New-JournalRecoveryFixture -Name 'recovery-outside' -Phase 'binary-swapped' -NoRecordedPoint
     $outside = New-RecoveryPoint -AppRoot (Join-Path $tempRoot 'recovery-elsewhere') -Name '20261215-120000' -Version 'v1.0.0' -Package $sourcePackage
     $script:mock.Journal.Fields['recovery_dir'] = $outside
-    Add-SourceRecoveryAnswers
-    $code = Invoke-JournalRecovery -RecLayout $recLayout
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'a point outside versions was restored'
-}
-
-Check 'reversal does not start while a journal remains, and the service is held' {
-    Reset-MaintenanceMocks
-    Set-TestedPairs @($testedPair)
-    $script:mock.Journal = [pscustomobject]@{ Operation = 'upgrade'; Fields = @{ status = 'in-progress' } }
-    $script:mock.InstallAction = { throw 'the reversal must not run with a journal present' }
-    $code = Invoke-CoworkerReversal -Layout $layout -CurrentGeneration (Get-CoworkerTrustedGeneration -Package $targetPackage) `
-        -Release $sourcePackage -Pair $testedPair -Model 'low'
-    Expect ($code -eq 2) "exit code $code"
-    Expect ($script:mock.InstallCalls.Count -eq 0) 'reversal ran with a journal present'
-    Expect ($script:mock.Events -contains 'hold:stop') 'service was not held'
+    $result = Invoke-JournalRecovery -RecLayout $recLayout
+    Expect ($result.Code -eq 1 -and $script:mock.InstallCalls.Count -eq 0) "exit code $($result.Code)"
 }
 
 Check 'every maintenance catalog key used by the new code exists' {
     foreach ($key in @(
-            'menu.remove', 'menu.upgrade', 'menu.rollback', 'menu.recover', 'maint.noTestedPair',
+            'menu.remove', 'menu.upgrade', 'menu.recover', 'maint.noTestedPair',
             'maint.refused', 'maint.failed', 'maint.changed', 'maint.fingerprint', 'maint.interrupted',
-            'maint.alreadyCurrent', 'maint.untestedPair', 'maint.notNewer', 'maint.sourceNotInstalled', 'maint.stopped',
-            'maint.zipPrompt', 'maint.checksumPrompt', 'maint.sourceTagPrompt', 'maint.sourceTagInvalid', 'maint.sourceNoKeeper',
-            'maint.tagUnsupported', 'maint.channelUnsafe', 'maint.notOlder', 'maint.pricingBlocked', 'maint.pricingChanged',
+            'maint.alreadyCurrent', 'maint.notNewer', 'maint.stopped', 'maint.tagUnsupported', 'maint.channelUnsafe',
             'maint.inventoryIncomplete', 'maint.inventoryMismatch', 'maint.recoveryNoProvenance', 'maint.recoveryTampered',
-            'maint.untestedKeepData', 'maint.held', 'maint.holdFailed', 'maint.downtimeQ', 'maint.reversalQ', 'maint.upgradeQ', 'maint.upgradeDone',
-            'maint.upgradeVerifyFailed', 'maint.reversed', 'maint.reversalFailed', 'maint.noRecoveryPoint',
-            'maint.journalNoPoint', 'maint.pointNotJournal', 'maint.reversalJournal', 'maint.recoverPoint',
-            'maint.startModeUnknown', 'maint.dataChoiceQ', 'maint.dataChoiceInvalid', 'maint.dataLossQ', 'maint.noDatabaseSnapshot',
-            'maint.rollbackDowntimeQ', 'maint.rollbackQ', 'maint.rollbackDone', 'maint.rollbackVerifyFailed',
-            'maint.noJournal', 'maint.recoverNotProven', 'maint.recoverJournal', 'maint.proofSame', 'maint.proofSource',
-            'maint.recoverQ', 'recover.pending', 'remove.journalPending', 'remove.summary', 'remove.keepsData',
+            'maint.held', 'maint.holdFailed', 'maint.upgradeQ', 'maint.upgradeDone', 'maint.journalNoPoint',
+            'maint.pointNotJournal', 'maint.recoverPoint', 'maint.noJournal', 'maint.recoverNotProven', 'maint.recoverJournal',
+            'maint.proofSame', 'maint.proofSource', 'maint.recoverQ',
+            'remove.journalPending', 'remove.summary', 'remove.keepsData',
             'remove.purgePrompt', 'remove.purgeWarn', 'remove.removeQ', 'remove.changed', 'remove.refused', 'remove.failed',
             'remove.locationUnsafe', 'remove.scriptMissing', 'remove.fingerprint', 'remove.checkService', 'remove.checkApp',
             'remove.checkListener', 'remove.checkPurged', 'remove.checkKept', 'remove.checkPass', 'remove.checkFail',

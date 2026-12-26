@@ -191,24 +191,6 @@ function Restore-CoworkerPreviousBinary {
     Invoke-CoworkerAtomicFileReplace -SourcePath $RecoveryExe -TargetPath $TargetExe -ExpectedSha256 $expected
 }
 
-# Bytes a recovery-point capture needs: the live binary plus the staging rule for the database and its WAL.
-function Get-CoworkerCaptureBudgetBytes {
-    param(
-        [Parameter(Mandatory)] [string] $ExePath,
-        [Parameter(Mandatory)] [string] $DatabasePath
-    )
-    $exeBytes = [long](Get-Item -LiteralPath $ExePath -ErrorAction Stop).Length
-    $databaseBytes = 0L
-    $walBytes = 0L
-    if (Test-Path -LiteralPath $DatabasePath -PathType Leaf) {
-        $databaseBytes = [long](Get-Item -LiteralPath $DatabasePath -ErrorAction Stop).Length
-        if (Test-Path -LiteralPath "$DatabasePath-wal" -PathType Leaf) {
-            $walBytes = [long](Get-Item -LiteralPath "$DatabasePath-wal" -ErrorAction Stop).Length
-        }
-    }
-    return ($exeBytes + (Get-CoworkerRequiredStagingBytes -DatabaseBytes $databaseBytes -WalBytes $walBytes))
-}
-
 if ($FunctionsOnly) { return }
 
 Assert-Pwsh7
@@ -300,8 +282,11 @@ catch {
 # service change, and the post-stop check below still measures the quiesced database.
 Write-Step 'Checking recovery point capacity before downtime'
 try {
-    Assert-CoworkerVolumeBudget -Path $script:CoworkerAppRoot -RequiredBytes (Get-CoworkerCaptureBudgetBytes -ExePath $targetExe `
-            -DatabasePath (Join-Path $script:CoworkerConfigRoot 'app.db'))
+    # The recovery point plus the archive a rollback takes, so an undo never stops for want of room.
+    $databasePath = Join-Path $script:CoworkerConfigRoot 'app.db'
+    Assert-CoworkerVolumeBudget -Path $script:CoworkerAppRoot -RequiredBytes (
+        (Get-CoworkerCaptureBudgetBytes -ExePath $targetExe -DatabasePath $databasePath) +
+        (Get-CoworkerRollbackArchiveBytes -AppRoot $script:CoworkerAppRoot -DatabasePath $databasePath))
 }
 catch {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -310,10 +295,24 @@ catch {
 
 # The own firewall rule is ensured before any downtime, so a missing or drifted rule is created or
 # repaired while the old generation still serves. A same-named foreign rule refuses here with no
-# service change. The post-upgrade gate then proves the rule.
+# service change. The gates then prove the rule, first against the installed version: whatever is
+# already broken refuses here, so that a failure after the swap points at the new one.
 $firewallLedger = @{}
 try {
-    Invoke-CoworkerOwnedFirewallRuleEnsure -Ledger $firewallLedger | Out-Null
+    # Without a saved scope the ensure would use Any and could widen a rule narrowed by hand.
+    $ruleName = "$($script:CoworkerServiceName)-TCP$($script:CoworkerPort)"
+    if ($null -ne (Read-CoworkerProtectedNetworkScope) -or -not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+        Invoke-CoworkerOwnedFirewallRuleEnsure -Ledger $firewallLedger | Out-Null
+    }
+
+    Write-Step 'Checking the installed version before downtime'
+    $installedVersion = (& $targetExe --version 2>&1 | Out-String).Trim()
+    $preflightArguments = @{ ExpectedVersion = $installedVersion; ParserPath = $ParserPath }
+    if ($PricingModel) { $preflightArguments['PricingModel'] = $PricingModel }
+    & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') @preflightArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The installed keeper fails the deployment checks (see the FAIL lines above). Nothing was changed.'
+    }
 }
 catch {
     Undo-CoworkerOwnedFirewallRuleEnsure -Ledger $firewallLedger
@@ -666,10 +665,13 @@ try {
     # reach the same rollback lane as a failed start — the new binary is
     # already in place either way.
     Restore-CoworkerStartMode -Mode $originalStartMode -DelayedAuto $originalDelayedAuto
+    # The gates accept only copies made after this moment.
+    $upgradeStartedUtc = [datetime]::UtcNow
     Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop
     Add-CoworkerJournalEntry -Entry 'phase=service-started'
 }
 catch {
+    $startError = $_.Exception.Message
     # Symmetry with the gate-failure path below: a new binary that migrated the
     # schema before dying leaves the old binary facing a foreign-generation
     # database, so the same snapshot decision applies to both failure modes.
@@ -691,9 +693,10 @@ catch {
     # Rollback returns only after /readyz verified the restored generation; a
     # failed rollback throws and leaves this journal for -RecoverInterrupted.
     Complete-CoworkerJournal -Status 'rolled-back'
-    throw "Upgrade failed to start the service and was rolled back."
+    throw "Upgrade rolled back: the new version did not start the service ($startError)."
 }
 $gatesFailed = $false
+$gateError = 'the checks after the swap failed (see the FAIL lines above)'
 try {
     # Gates run from the DEPLOYMENT folder (the new generation), not the
     # installed one: refreshing installed scripts before downtime used to be
@@ -701,14 +704,15 @@ try {
     # any recovery point. Running the new gates from here lets the refresh move
     # to the post-gate commit where it can be backed up properly. The staged
     # version is still passed explicitly for the same reason as before.
-    # The gate's readiness wait is bounded (30 s); the pricing model is the one the operator chose.
-    $gateArguments = @{ ExpectedVersion = $stagedVersion; ParserPath = $ParserPath }
+    # The gate's waits are bounded; the pricing model is the one the operator chose.
+    $gateArguments = @{ ExpectedVersion = $stagedVersion; ParserPath = $ParserPath; UpgradeStartedUtc = $upgradeStartedUtc }
     if ($PricingModel) { $gateArguments['PricingModel'] = $PricingModel }
     & (Join-Path $PSScriptRoot 'Test-CoworkerKeeperDeployment.ps1') @gateArguments
     if ($LASTEXITCODE -ne 0) { $gatesFailed = $true }
 }
 catch {
     $gatesFailed = $true
+    $gateError = $_.Exception.Message
 }
 if ($gatesFailed) {
     Write-Host "Post-upgrade gates failed — invoking rollback" -ForegroundColor Yellow
@@ -721,7 +725,7 @@ if ($gatesFailed) {
             -PriorStartMode $originalStartMode -PriorDelayedAuto:$originalDelayedAuto -ParserPath $ParserPath -InheritedJournal
     }
     Complete-CoworkerJournal -Status 'rolled-back'
-    throw "Upgrade failed and was rolled back."
+    throw "Upgrade rolled back: $gateError."
 }
 Add-CoworkerJournalEntry -Entry 'phase=gates-passed'
 

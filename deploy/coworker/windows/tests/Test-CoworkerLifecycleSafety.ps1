@@ -1826,6 +1826,448 @@ Check 'volume budget: a copy that exceeds free space is refused before it starts
     Assert-CoworkerVolumeBudget -Path 'C:\' -RequiredBytes 100 -AvailableBytes 100
 }
 
+# --- Script sandboxes: the real gate, Upgrade and Rollback scripts in a child pwsh -----------
+# A sandbox is a temp folder holding the script under test beside a stub Common that loads the real
+# one, isolates its state and then fakes the service, firewall and account probes.
+$commonStubHead = @'
+. '__WINDOWS__/CoworkerKeeper.Common.ps1'
+. '__WINDOWS__/tests/Use-IsolatedCoworkerState.ps1'
+$script:CoworkerAppRoot = Join-Path $env:STUB_ROOT 'app'
+$script:CoworkerConfigRoot = Join-Path $env:STUB_ROOT 'config'
+$script:IncumbentAppRoot = Join-Path $env:STUB_ROOT 'incumbent'
+function Assert-Administrator { }
+function Assert-CoworkerLocationsResolved { }
+function Write-Call { param([string] $Line) Add-Content -LiteralPath (Join-Path $env:STUB_ROOT 'calls.txt') -Value $Line }
+function Test-CoworkerServicePresence { 'Present' }
+'@
+function New-ScriptSandbox {
+    param([Parameter(Mandatory)] [string] $Script, [Parameter(Mandatory)] [string] $Stub)
+    $root = New-TempRoot
+    foreach ($dir in 'bundle', 'app', 'config', 'incumbent') { New-Item -ItemType Directory -Path (Join-Path $root $dir) | Out-Null }
+    Copy-Item -LiteralPath (Join-Path $windowsDir $Script) -Destination (Join-Path $root 'bundle')
+    $text = ($commonStubHead + "`n" + $Stub).Replace('__WINDOWS__', $windowsDir)
+    Set-Content -LiteralPath (Join-Path $root 'bundle/CoworkerKeeper.Common.ps1') -Value $text -Encoding utf8
+    return $root
+}
+function Write-TestVersionExe {
+    param([string] $Path, [string] $Version)
+    [IO.File]::WriteAllText($Path, "#!/bin/sh`necho $Version`n")
+    & chmod +x $Path
+}
+function Invoke-SandboxScript {
+    param([string] $Root, [string] $Name, [string[]] $Arguments = @(), [hashtable] $Environment = @{})
+    $all = @{ STUB_ROOT = $Root; TEMP = $Root } + $Environment
+    foreach ($key in $all.Keys) { Set-Item -LiteralPath "env:$key" -Value ([string]$all[$key]) }
+    try {
+        $output = & ([Environment]::ProcessPath) -NoProfile -NonInteractive -File (Join-Path $Root "bundle/$Name") @Arguments 2>&1 | Out-String -Width 4096
+        $calls = Join-Path $Root 'calls.txt'
+        return [pscustomobject]@{
+            Exit   = $LASTEXITCODE
+            Output = ($output -replace "`e\[[0-9;]*m", '')
+            Calls  = @(if (Test-Path -LiteralPath $calls) { Get-Content -LiteralPath $calls })
+        }
+    }
+    finally { foreach ($key in $all.Keys) { Remove-Item -LiteralPath "env:$key" -ErrorAction SilentlyContinue } }
+}
+
+# The gate and Upgrade sandboxes run a shell script as the keeper binary, so they need Linux.
+if (-not $IsWindows) {
+
+# --- Deployment gates ----------------------------------------------------------------------
+# The clock only moves when a script sleeps, so the 180 s waits finish at once.
+$gateStub = @'
+$script:CoworkerPort = [int]$env:STUB_PORT
+$script:stubNow = [datetime]::Now
+function Get-Date { $script:stubNow }
+function Start-Sleep { param([int] $Seconds, [int] $Milliseconds) $script:stubNow = $script:stubNow.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }
+$stubWait = ${function:Wait-HealthyEndpoint}
+function Wait-HealthyEndpoint { param($Url, $Label, $TimeoutSeconds) Write-Call "wait $Label $TimeoutSeconds"; & $stubWait -Url $Url -Label $Label -TimeoutSeconds $TimeoutSeconds }
+function Get-Service { [CmdletBinding()] param($Name) [pscustomobject]@{ Status = 'Running' } }
+function Assert-CoworkerRegisteredService { param($ExpectedPathName) }
+function Get-CoworkerServiceFailureActions { }
+function Test-CoworkerScFailureShape { param($Parsed, $ResetSeconds, $RestartDelaysMs) [pscustomobject]@{ Ok = $true } }
+# The port has a listener only once /readyz has answered 200.
+function Get-NetTCPConnection { [CmdletBinding()] param($LocalPort, $State) if ((Invoke-RestMethod "http://127.0.0.1:$($env:STUB_PORT)/_ready").ready) { [pscustomobject]@{ OwningProcess = 1 } } }
+function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) [pscustomobject]@{ ExecutablePath = 'keeper' } }
+function Test-CoworkerListenerIsKeeper { param($ExecutablePath, $ExpectedExecutable) $true }
+function Get-CoworkerHealthUrls { param($ParserPath) @{ Health = "http://127.0.0.1:$($env:STUB_PORT)/healthz"; Readyz = "http://127.0.0.1:$($env:STUB_PORT)/readyz"; Base = '/base' } }
+function Read-DotenvEntries { param($EnvFilePath, $ParserPath) @{} }
+function Assert-DotenvNoCaseCollisions { param($Parsed, $Source) }
+function Get-CoworkerIncumbentAppPort { param($Entries) 1 }
+function Get-KeeperHealthUrl { param($EnvFilePath, $Port, $ParserPath) "http://127.0.0.1:$($env:STUB_PORT)/main" }
+function Assert-CoworkerWinSwAutoRefreshDisabled { param($XmlPath) }
+function Read-CoworkerEnv {
+    param($ParserPath)
+    @{ CREDIT_MANAGER_BASE_URL = 'http://stub'; CREDIT_MANAGER_ADMIN_KEY = 'k'; LOGIN_PASSWORD = ' stub-pässword-رمز '; MAIN_SQLITE_PATH = (Join-Path $env:STUB_ROOT 'incumbent/app.db') }
+}
+function Invoke-CreditManagerPricingRequest { param($BaseUrl, $BearerToken, $Model, $TimeoutSec) if ($env:STUB_OUTAGE -eq '1') { throw 'pricing unreachable' } }
+function Test-CreditManagerEffectivePricing { param($Response, $Model) [pscustomobject]@{ Ok = $true; Warnings = @() } }
+function Get-CoworkerPhysicalPath { param($Path) $Path }
+function New-StubAccount {
+    [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name Translate -Value { param($Type) [pscustomobject]@{ Value = 'S-1-5-80-1' } } -PassThru
+}
+function New-Object {
+    param([Parameter(Position = 0)] $TypeName, [Parameter(Position = 1)] $ArgumentList)
+    if ($TypeName -eq 'System.Security.Principal.NTAccount') { return New-StubAccount }
+    Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName -ArgumentList $ArgumentList
+}
+function Get-Acl {
+    param($LiteralPath)
+    if ($env:STUB_OUTAGE -eq '1') { throw 'acl unreadable' }
+    [pscustomobject]@{ Access = @([pscustomobject]@{ IdentityReference = (New-StubAccount); AccessControlType = 'Allow'; FileSystemRights = [System.Security.AccessControl.FileSystemRights]::Read
+                InheritanceFlags = [System.Security.AccessControl.InheritanceFlags]::ObjectInherit; PropagationFlags = [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit }) }
+}
+function Test-CoworkerFileReadGranted { param($Path, $Sid) $env:STUB_OUTAGE -ne '1' }
+function Read-CoworkerAclLedger { if ($env:STUB_OUTAGE -eq '1') { throw 'ledger unreadable' }; [pscustomobject]@{ Entries = @(); Path = 'ledger' } }
+function Test-CoworkerPortCovered { $true }
+function Get-NetFirewallRule { [CmdletBinding()] param($Name) [pscustomobject]@{ Name = $Name } }
+function Test-CoworkerOwnedFirewallRuleCorrect { param($Rule) $env:STUB_RULE_NARROWED -ne '1' }
+function Test-CoworkerFirewallRuleIdentity { param($Rule, $Port) $true }
+function Read-CoworkerProtectedNetworkScope { if ($env:STUB_NO_SCOPE -ne '1') { [pscustomobject]@{ Canonical = '192.168.1.5' } } }
+function Get-CoworkerForeignExposureNotice { }
+'@
+
+# One loopback server plays the coworker keeper and the Main keeper.
+$gateState = [hashtable]::Synchronized(@{})
+$gatePort = 0
+$gateListener = $null
+for ($attempt = 1; $attempt -le 20; $attempt++) {
+    $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $gatePort = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+    $probe.Stop()
+    $gateListener = [System.Net.HttpListener]::new()
+    $gateListener.Prefixes.Add("http://127.0.0.1:$gatePort/")
+    try { $gateListener.Start(); break }
+    catch { if ($attempt -eq 20) { throw } }
+}
+$gateServer = [powershell]::Create()
+[void]$gateServer.AddScript({
+        param($Listener, $State)
+        while ($Listener.IsListening) {
+            try { $context = $Listener.GetContext() } catch { break }
+            $request = $context.Request
+            $response = $context.Response
+            $body = ''
+            $code = 200
+            # The real router refuses every non-GET without the request-intent header, before any handler.
+            if ($request.HttpMethod -cne 'GET' -and $request.Headers['X-CPA-Usage-Keeper-Request'] -cne 'fetch') {
+                $State.Refused++
+                $response.StatusCode = 403
+                $response.Close()
+                continue
+            }
+            switch ($request.Url.AbsolutePath) {
+                '/healthz' { }
+                '/readyz' { if ($State.NotReady -gt 0) { $State.NotReady--; $code = 503 } else { $State.Ready = $true } }
+                '/_ready' { $body = '{"ready":' + ([string][bool]$State.Ready).ToLowerInvariant() + '}' }
+                '/main' { if ($State.MainDown) { $code = 500 } }
+                '/base/api/v1/auth/login' {
+                    $State.Logins++
+                    $State.ContentType = $request.ContentType
+                    $sent = [IO.StreamReader]::new($request.InputStream, [Text.UTF8Encoding]::new($false, $true)).ReadToEnd() | ConvertFrom-Json
+                    # A coworker install answers 204 and sets its own cookie name under the base path.
+                    if ($request.HttpMethod -ceq 'POST' -and $sent.password -ceq 'stub-pässword-رمز') {
+                        $code = 204
+                        $response.Headers.Add('Set-Cookie', 'cpa_usage_keeper_coworker_session=stub-cookie; Path=/base; HttpOnly; SameSite=Lax')
+                    }
+                    else { $code = 401 }
+                }
+                '/base/api/v1/status' {
+                    $cookie = $request.Cookies['cpa_usage_keeper_coworker_session']
+                    if (-not $cookie -or $cookie.Value -cne 'stub-cookie') { $code = 401 }
+                    else {
+                        $index = [math]::Min([int]$State.Reads, $State.Statuses.Count - 1)
+                        $State.Reads++
+                        $body = $State.Statuses[$index]
+                    }
+                }
+                default { $code = 404 }
+            }
+            $response.StatusCode = $code
+            if ($body) {
+                $response.ContentType = 'application/json'
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                $response.OutputStream.Write($bytes, 0, $bytes.Length)
+            }
+            $response.Close()
+        }
+    }).AddArgument($gateListener).AddArgument($gateState)
+$gateServerHandle = $gateServer.BeginInvoke()
+
+$upgradeStart = [datetime]::UtcNow
+function New-MirrorStatus {
+    param([int] $Round, [string] $State = 'fresh', [string] $ErrorClass = '', [int] $SuccessMinutes = 1)
+    $success = $upgradeStart.AddMinutes($SuccessMinutes).ToString('o')
+    return @{ coworker_sync = @{ last_attempt_at = $upgradeStart.AddSeconds($Round).ToString('o'); tables = @(
+                @{ name = 'usage_events'; state = 'fresh'; error_class = ''; last_success_at = $success }
+                @{ name = 'quota_cycles'; state = $State; error_class = $ErrorClass; last_success_at = $(if ($State -eq 'pending') { $null } else { $success }) }
+            )
+        }
+    } | ConvertTo-Json -Depth 5 -Compress
+}
+function Invoke-GateRun {
+    param([string[]] $Statuses = @((New-MirrorStatus -Round 1)), [switch] $Install, [switch] $Outage, [int] $NotReady = 0, [hashtable] $Environment = @{})
+    $gateState.Statuses = $Statuses
+    $gateState.Reads = 0
+    $gateState.Logins = 0
+    $gateState.Refused = 0
+    $gateState.Ready = $false
+    $gateState.NotReady = $NotReady
+    $gateState.MainDown = [bool]$Outage
+    $root = New-ScriptSandbox -Script 'Test-CoworkerKeeperDeployment.ps1' -Stub $gateStub
+    try {
+        Write-TestVersionExe -Path (Join-Path $root 'app/cpa-usage-keeper.exe') -Version 'v-test'
+        [IO.File]::WriteAllText((Join-Path $root 'incumbent/app.db'), 'db')
+        $arguments = @('-ExpectedVersion', 'v-test')
+        if (-not $Install) { $arguments += @('-UpgradeStartedUtc', $upgradeStart.ToString('o')) }
+        return Invoke-SandboxScript -Root $root -Name 'Test-CoworkerKeeperDeployment.ps1' -Arguments $arguments `
+            -Environment (@{ STUB_PORT = $gatePort; STUB_OUTAGE = $(if ($Outage) { '1' } else { '0' }) } + $Environment)
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+$outsideGates = 'incumbent keeper health', 'pricing/effective', 'inherited read ACE', 'read every existing incumbent', 'ACL ledger'
+try {
+    Check 'gates: a listener that appears only once the keeper is ready passes' {
+        $run = Invoke-GateRun -Install -NotReady 3
+        Expect ($run.Exit -eq 0) "exit $($run.Exit): $($run.Output)"
+        Expect (@($run.Calls -like 'wait coworker keeper* 30').Count -eq 2) "install waits: $($run.Calls -join '|')"
+        Expect ($gateState.Logins -eq 0) 'the install gates logged in'
+    }
+    Check 'gates: an upgrade waits 180 s for a slow keeper' {
+        $run = Invoke-GateRun -NotReady 60
+        Expect ($run.Exit -eq 0) "exit $($run.Exit): $($run.Output)"
+        Expect ($run.Calls -contains 'wait coworker keeper readiness 180') "upgrade waits: $($run.Calls -join '|')"
+    }
+    Check 'gates: an outside outage fails the install gates' {
+        $run = Invoke-GateRun -Install -Outage
+        Expect ($run.Exit -eq 1) "exit $($run.Exit): $($run.Output)"
+        foreach ($gate in $outsideGates) { Expect ($run.Output -match "FAIL  [^\r\n]*$gate") "$gate did not fail: $($run.Output)" }
+    }
+    Check 'gates: an outside outage only warns after an upgrade swap' {
+        $run = Invoke-GateRun -Outage
+        Expect ($run.Exit -eq 0) "exit $($run.Exit): $($run.Output)"
+        Expect ($run.Output -notmatch 'FAIL  ') "a gate failed: $($run.Output)"
+        foreach ($gate in $outsideGates) { Expect ($run.Output -match "WARN  [^\r\n]*$gate") "$gate did not warn: $($run.Output)" }
+    }
+    Check 'mirror gate: tables copied after the start pass and no secret is printed' {
+        $run = Invoke-GateRun
+        Expect ($run.Exit -eq 0 -and $run.Output -match 'PASS  mirror') "exit $($run.Exit): $($run.Output)"
+        Expect ($gateState.Logins -eq 1) "logins $($gateState.Logins)"
+        Expect ($run.Output -notmatch 'stub-p|stub-cookie|last_success_at') 'a secret or response body was printed'
+        Expect ($gateState.Refused -eq 0 -and $gateState.ContentType -ceq 'application/json; charset=utf-8') "refused $($gateState.Refused), content type '$($gateState.ContentType)'"
+    }
+    # One status read per 5 s: 30 reads per attempt time is a new sync round every 150 s.
+    Check 'mirror gate: slow rounds extend the wait until a seen failure is confirmed' {
+        $statuses = @(foreach ($round in 1, 2, 3) { @(New-MirrorStatus -Round $round -State failed -ErrorClass source_schema) * 30 })
+        $run = Invoke-GateRun -Statuses $statuses
+        Expect ($run.Exit -eq 1 -and $run.Output -match 'FAIL  mirror[^\r\n]*quota_cycles[^\r\n]*source_schema') "exit $($run.Exit): $($run.Output)"
+    }
+    Check 'mirror gate: a failure cleared after 180 s passes' {
+        $run = Invoke-GateRun -Statuses (@(@(New-MirrorStatus -Round 1 -State failed -ErrorClass sync) * 50) + (New-MirrorStatus -Round 2))
+        Expect ($run.Exit -eq 0 -and $run.Output -match 'PASS  mirror') "exit $($run.Exit): $($run.Output)"
+    }
+    Check 'mirror gate: an unconfirmed failure warns at the 600 s cap and names the table' {
+        $run = Invoke-GateRun -Statuses @(New-MirrorStatus -Round 1 -State failed -ErrorClass source_schema)
+        Expect ($run.Exit -eq 0 -and $run.Output -match 'WARN  mirror[^\r\n]*quota_cycles \(failed: source_schema\)') "exit $($run.Exit): $($run.Output)"
+        Expect ($gateState.Reads -ge 115 -and $gateState.Reads -le 125) "status reads $($gateState.Reads)"
+    }
+    Check 'mirror gate: a pending table is named in the warning' {
+        $run = Invoke-GateRun -Statuses @(New-MirrorStatus -Round 1 -State pending)
+        Expect ($run.Output -match 'WARN  mirror[^\r\n]*quota_cycles \(pending\)' -and $gateState.Reads -le 40) "reads $($gateState.Reads): $($run.Output)"
+    }
+    Check 'gates: without a saved scope a hand-narrowed rule of this install passes' {
+        $run = Invoke-GateRun -Install -Environment @{ STUB_NO_SCOPE = '1'; STUB_RULE_NARROWED = '1' }
+        Expect ($run.Exit -eq 0) "exit $($run.Exit): $($run.Output)"
+        $run = Invoke-GateRun -Install -Environment @{ STUB_RULE_NARROWED = '1' }
+        Expect ($run.Exit -eq 1 -and $run.Output -match 'FAIL  [^\r\n]*firewall rule') "saved scope: exit $($run.Exit): $($run.Output)"
+    }
+    Check 'mirror gate: a table failed in two rounds fails and names table and class' {
+        $run = Invoke-GateRun -Statuses @(1, 2, 3 | ForEach-Object { New-MirrorStatus -Round $_ -State failed -ErrorClass source_schema })
+        Expect ($run.Exit -eq 1 -and $run.Output -match 'FAIL  mirror[^\r\n]*quota_cycles[^\r\n]*source_schema') "exit $($run.Exit): $($run.Output)"
+        Expect ($gateState.Logins -eq 1) "logins $($gateState.Logins)"
+    }
+    Check 'mirror gate: a table that failed once and is then copied passes' {
+        # The second read is the next round before it reached this table, so it still shows the first failure.
+        $run = Invoke-GateRun -Statuses @((New-MirrorStatus -Round 1 -State failed -ErrorClass sync), (New-MirrorStatus -Round 2 -State failed -ErrorClass sync), (New-MirrorStatus -Round 2))
+        Expect ($run.Exit -eq 0 -and $run.Output -match 'PASS  mirror') "exit $($run.Exit): $($run.Output)"
+    }
+    Check 'mirror gate: an unreachable Main warns and keeps the upgrade' {
+        $run = Invoke-GateRun -Statuses @(1, 2, 3, 4 | ForEach-Object { New-MirrorStatus -Round $_ -State failed -ErrorClass source_unavailable })
+        Expect ($run.Exit -eq 0 -and $run.Output -match 'WARN  mirror') "exit $($run.Exit): $($run.Output)"
+    }
+    Check 'mirror gate: tables still pending, or copied only before the start, warn after the wait' {
+        foreach ($status in (New-MirrorStatus -Round 1 -State pending), (New-MirrorStatus -Round 1 -SuccessMinutes -5)) {
+            $run = Invoke-GateRun -Statuses @($status)
+            Expect ($run.Exit -eq 0 -and $run.Output -match 'WARN  mirror') "exit $($run.Exit): $($run.Output)"
+            Expect ($gateState.Reads -ge 30) "only $($gateState.Reads) status reads"
+        }
+    }
+    Check 'mirror gate: a status without coworker_sync fails' {
+        $run = Invoke-GateRun -Statuses @('{"running":true}')
+        Expect ($run.Exit -eq 1 -and $run.Output -match 'FAIL  mirror[^\r\n]*coworker_sync') "exit $($run.Exit): $($run.Output)"
+    }
+}
+finally {
+    $gateListener.Close()
+    try { [void]$gateServer.EndInvoke($gateServerHandle) } catch { }
+    $gateServer.Dispose()
+}
+
+# --- Upgrade script --------------------------------------------------------------------------
+$upgradeStub = @'
+function Enter-CoworkerOperationLock { }
+function Exit-CoworkerOperationLock { }
+function Assert-NoCoworkerJournal { }
+function Assert-KeeperZipVerified { param($ZipPath, $ExpectedSha256) }
+function Expand-Archive { param($LiteralPath, $DestinationPath, [switch] $Force) Copy-Item -LiteralPath $LiteralPath -Destination (Join-Path $DestinationPath 'cpa-usage-keeper.exe') }
+function Get-CoworkerAvailableFreeBytes { param($Path) if ($env:STUB_FREE) { [long]$env:STUB_FREE } else { 1GB } }
+function Invoke-CoworkerOwnedFirewallRuleEnsure { param($Ledger) Write-Call 'firewall-ensure' }
+function Undo-CoworkerOwnedFirewallRuleEnsure { param($Ledger) Write-Call 'firewall-undo' }
+$script:stubStartMode = 'Auto'
+$script:stubState = 'Running'
+function sc.exe { $script:stubStartMode = 'Disabled'; Write-Call 'disable'; $global:LASTEXITCODE = 0 }
+function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) [pscustomobject]@{ StartMode = $script:stubStartMode; State = $script:stubState; DelayedAutoStart = $false } }
+function Get-Service { [CmdletBinding()] param($Name) [pscustomobject]@{ Status = $script:stubState } }
+function Stop-Service { [CmdletBinding()] param($Name, [switch] $Force) $script:stubState = 'Stopped'; Write-Call 'stop' }
+function Start-Service {
+    [CmdletBinding()] param($Name)
+    Write-Call "start $([datetime]::UtcNow.ToString('o'))"
+    if ($env:STUB_START_FAILS -eq '1') { throw 'the service did not start' }
+}
+function Set-CoworkerServiceStartMode { param($ScStartMode) $script:stubStartMode = 'Auto' }
+function Assert-CoworkerServiceAvailableForOperation { param($StartMode, $State, $Operation) }
+function Start-CoworkerJournal { param($Operation, $Fields) Write-Call "journal-start $Operation" }
+function Add-CoworkerJournalEntry { param($Entry, $Fields) }
+function Complete-CoworkerJournal { param($Status) Write-Call "journal-complete $Status" }
+function Invoke-CoworkerRecoveryHold { }
+function Read-CoworkerProtectedNetworkScope { if ($env:STUB_NO_SCOPE -ne '1') { [pscustomobject]@{ Canonical = '192.168.1.5' } } }
+function Get-NetFirewallRule { [CmdletBinding()] param($Name) if ($env:STUB_NO_RULE -ne '1') { [pscustomobject]@{ Name = $Name } } }
+function New-CoworkerProtectedDirectory { param($Path, $ReparseCheckStopAt) New-Item -ItemType Directory -Force -Path $Path }
+'@
+$upgradeGateStub = @'
+[CmdletBinding()]
+param([string] $ExpectedVersion, [string] $PricingModel, [string] $ParserPath, [datetime] $UpgradeStartedUtc)
+$mode = if ($PSBoundParameters.ContainsKey('UpgradeStartedUtc')) { "after $($UpgradeStartedUtc.ToUniversalTime().ToString('o'))" } else { 'preflight' }
+Add-Content -LiteralPath (Join-Path $env:STUB_ROOT 'calls.txt') -Value "gate $ExpectedVersion $mode"
+$fails = if ($mode -eq 'preflight') { $env:STUB_PREFLIGHT_FAILS } else { $env:STUB_GATES_FAIL }
+exit $(if ($fails -eq '1') { 1 } else { 0 })
+'@
+function Invoke-UpgradeRun {
+    param([hashtable] $Environment = @{})
+    $root = New-ScriptSandbox -Script 'Upgrade-CoworkerKeeper.ps1' -Stub $upgradeStub
+    try {
+        foreach ($name in $script:CoworkerManagedScriptNames) {
+            Set-Content -LiteralPath (Join-Path $root "app/$name") -Value '# installed'
+            if ($name -ne 'CoworkerKeeper.Common.ps1' -and $name -ne 'Upgrade-CoworkerKeeper.ps1') {
+                Set-Content -LiteralPath (Join-Path $root "bundle/$name") -Value '# bundle'
+            }
+        }
+        Set-Content -LiteralPath (Join-Path $root 'bundle/Test-CoworkerKeeperDeployment.ps1') -Value $upgradeGateStub
+        Set-Content -LiteralPath (Join-Path $root 'bundle/Rollback-CoworkerKeeper.ps1') -Value "Add-Content -LiteralPath (Join-Path `$env:STUB_ROOT 'calls.txt') -Value 'rollback'"
+        Write-TestVersionExe -Path (Join-Path $root 'app/cpa-usage-keeper.exe') -Version 'v-old'
+        Write-TestVersionExe -Path (Join-Path $root 'package.zip') -Version $script:KeeperVersion
+        [IO.File]::WriteAllBytes((Join-Path $root 'config/app.db'), (New-Object byte[] 100000))
+        $run = Invoke-SandboxScript -Root $root -Name 'Upgrade-CoworkerKeeper.ps1' -Arguments @('-KeeperZipPath', (Join-Path $root 'package.zip')) -Environment $Environment
+        # Measured before the sandbox is removed: what the recovery point alone needs.
+        $budget = Get-CoworkerCaptureBudgetBytes -ExePath (Join-Path $root 'app/cpa-usage-keeper.exe') -DatabasePath (Join-Path $root 'config/app.db')
+        return $run | Add-Member -NotePropertyName CaptureBudget -NotePropertyValue $budget -PassThru
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Check 'upgrade: the installed version is gated before downtime and the new one against the start time' {
+    $run = Invoke-UpgradeRun
+    Expect ($run.Exit -eq 0) "exit $($run.Exit): $($run.Output)"
+    $calls = $run.Calls -join '|'
+    Expect ($calls.StartsWith('firewall-ensure|gate v-old preflight|journal-start upgrade|disable|')) "preflight order: $calls"
+    $after = @($run.Calls -match '^gate \S+ after ')
+    Expect ($after.Count -eq 1 -and $after[0].StartsWith("gate $($script:KeeperVersion) after ")) "post-upgrade gate: $calls"
+    $started = @($run.Calls -like 'start *')[0].Substring(6)
+    Expect (([datetime]($after[0] -split ' after ')[1]).ToUniversalTime() -le ([datetime]$started).ToUniversalTime()) "start time recorded after the start: $calls"
+}
+Check 'upgrade: without a saved scope the existing firewall rule is left untouched' {
+    $run = Invoke-UpgradeRun -Environment @{ STUB_NO_SCOPE = '1' }
+    Expect ($run.Exit -eq 0 -and @($run.Calls -like 'firewall-*').Count -eq 0) "exit $($run.Exit): $($run.Calls -join '|')"
+    $run = Invoke-UpgradeRun -Environment @{ STUB_NO_SCOPE = '1'; STUB_PREFLIGHT_FAILS = '1' }
+    # The undo still runs on a refusal; with nothing recorded it changes nothing.
+    Expect (@($run.Calls -like 'firewall-ensure').Count -eq 0) "refusal touched the rule: $($run.Calls -join '|')"
+    $run = Invoke-UpgradeRun -Environment @{ STUB_NO_SCOPE = '1'; STUB_NO_RULE = '1' }
+    Expect (@($run.Calls -like 'firewall-ensure').Count -eq 1) "a missing rule was not created: $($run.Calls -join '|')"
+}
+Check 'upgrade: a failed preflight gate refuses with nothing changed' {
+    $run = Invoke-UpgradeRun -Environment @{ STUB_PREFLIGHT_FAILS = '1' }
+    $calls = $run.Calls -join '|'
+    Expect ($run.Exit -ne 0 -and $run.Output -notmatch 'Upgrade rolled back:') "exit $($run.Exit): $($run.Output)"
+    Expect ($calls -ceq 'firewall-ensure|gate v-old preflight|firewall-undo') "calls: $calls"
+}
+Check 'upgrade: room for the recovery point but not for a rollback archive refuses before downtime' {
+    $probe = Invoke-UpgradeRun
+    $run = Invoke-UpgradeRun -Environment @{ STUB_FREE = $probe.CaptureBudget }
+    Expect ($run.Exit -ne 0 -and $run.Output -match 'Free space') "exit $($run.Exit): $($run.Output)"
+    Expect ($run.Calls.Count -eq 0) "calls: $($run.Calls -join '|')"
+}
+Check 'upgrade: both undone paths report with the fixed rolled-back prefix' {
+    foreach ($case in @{ STUB_GATES_FAIL = '1' }, @{ STUB_START_FAILS = '1' }) {
+        $run = Invoke-UpgradeRun -Environment $case
+        Expect ($run.Exit -ne 0 -and $run.Calls -contains 'rollback' -and $run.Calls -contains 'journal-complete rolled-back') "calls: $($run.Calls -join '|') $($run.Output)"
+        Expect ($run.Output -match 'Upgrade rolled back: \S') "no prefix: $($run.Output)"
+    }
+}
+
+}
+
+# --- Rollback space check ---------------------------------------------------------------------
+$rollbackStub = @'
+function Enter-CoworkerOperationLock { }
+function Exit-CoworkerOperationLock { }
+function Assert-NoCoworkerJournal {
+    param($AllowedOperations)
+    if ($AllowedOperations) {
+        [pscustomobject]@{ Operation = 'upgrade'; Path = 'journal'; Entries = @()
+            Fields = @{ operation = 'upgrade'; status = 'in-progress'; phase = 'binary-swapped'; prior_start_mode = 'Auto'; recovery_dir = (Join-Path $env:STUB_ROOT 'app/versions/1') } }
+    }
+}
+function Get-CoworkerAvailableFreeBytes { param($Path) 0 }
+function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter) [pscustomobject]@{ StartMode = 'Auto'; State = 'Running'; DelayedAutoStart = $false } }
+function sc.exe { Write-Call 'disable'; $global:LASTEXITCODE = 0 }
+function Get-Service { [CmdletBinding()] param($Name) [pscustomobject]@{ Status = 'Stopped' } }
+function Stop-Service { [CmdletBinding()] param($Name, [switch] $Force) Write-Call 'stop' }
+function Start-CoworkerJournal { param($Operation, $Fields) Write-Call 'journal-start' }
+function Add-CoworkerJournalEntry { param($Entry, $Fields) Write-Call "journal $Entry" }
+function Complete-CoworkerJournal { param($Status) Write-Call "journal-complete $Status" }
+function Invoke-CoworkerRecoveryHold { Write-Call 'hold' }
+'@
+function Invoke-RollbackRun {
+    param([string[]] $Arguments = @())
+    $root = New-ScriptSandbox -Script 'Rollback-CoworkerKeeper.ps1' -Stub $rollbackStub
+    try {
+        $point = Join-Path $root 'app/versions/1'
+        New-Item -ItemType Directory -Force -Path $point | Out-Null
+        Set-Content -LiteralPath (Join-Path $root 'app/cpa-usage-keeper.exe') -Value 'live'
+        Set-Content -LiteralPath (Join-Path $point 'cpa-usage-keeper.exe') -Value 'previous'
+        Set-Content -LiteralPath (Join-Path $point 'version.txt') -Value 'v-old'
+        [IO.File]::WriteAllText((Join-Path $point 'manifest.txt'), "cpa-usage-keeper.exe`nversion.txt`ncomplete`n")
+        $arguments = @($Arguments | ForEach-Object { $_.Replace('__POINT__', $point) })
+        return Invoke-SandboxScript -Root $root -Name 'Rollback-CoworkerKeeper.ps1' -Arguments $arguments
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'rollback capacity: a short volume refuses a standalone rollback with nothing changed' {
+    $run = Invoke-RollbackRun
+    Expect ($run.Exit -ne 0 -and $run.Output -match 'Free space') "exit $($run.Exit): $($run.Output)"
+    Expect (@($run.Calls | Where-Object { $_ -ne 'hold' }).Count -eq 0) "calls: $($run.Calls -join '|')"
+}
+Check 'rollback capacity: an inherited or recovery run keeps the journal and the hold' {
+    foreach ($arguments in @('-InheritedJournal', '-PriorStartMode', 'Auto', '-RecoveryDir', '__POINT__'), @('-RecoverInterrupted')) {
+        $run = Invoke-RollbackRun -Arguments $arguments
+        $calls = $run.Calls -join '|'
+        Expect ($run.Exit -ne 0 -and $run.Output -match 'Free' -and $run.Output -match 'choose Recover') "exit $($run.Exit): $($run.Output)"
+        Expect ($run.Calls -contains 'hold' -and $calls -notmatch 'stop|disable|journal-complete') "calls: $calls"
+    }
+}
+
 Remove-Item function:Get-CimInstance -ErrorAction SilentlyContinue
 Write-Host "$($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) { exit 1 }

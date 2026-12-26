@@ -2,7 +2,8 @@
 # Releases a coworker beta from WSL. Every gate must pass before the tag is pushed:
 # 1. bump and commit the KeeperVersion pin; this commit is the only one that can be tagged,
 # 2. run the Go and PowerShell tests on Linux,
-# 3. run the PowerShell suites on this machine's Windows as administrator, and delete every temporary file,
+# 3. run the PowerShell suites on this machine's Windows as administrator, then rehearse the guided upgrade
+#    there with the real release ZIPs under a second service identity, and delete every temporary file,
 # 4. push coworker and the tag, then wait for the release run and check its files.
 # The release run repeats the full CI and publishes only if it passes, so no separate CI run is started.
 # A failed run is fixed, committed and run again with the same tag. Running it again on an already
@@ -12,18 +13,28 @@
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
 
-usage="usage: scripts/release-coworker.sh v2.M.P-coworker-betaNN | --test-only | --setup"
+usage="usage: scripts/release-coworker.sh v2.M.P-coworker-betaNN | --test-only | --rehearse | --setup
+  --test-only  Linux and Windows tests and the upgrade rehearsal; nothing is committed or published
+  --rehearse   only the upgrade rehearsal (real release ZIPs, second service identity, two elevated runs)
+  --setup      register the elevated test task once (one administrator click)"
 pin_file=deploy/coworker/windows/CoworkerKeeper.Common.ps1
 suites=deploy/coworker/windows/tests/Invoke-CoworkerTests.ps1
 task=CpaCoworkerTests
+# Source releases of the rehearsal; keep in step with the manager's tested pairs.
+rehearsal_sources=(v2.2.3-coworker-beta09 v2.2.3-coworker-beta08)
+rehearsal_repo=https://github.com/SSgumS/cpa-usage-keeper
+rehearsal_cache=$HOME/.cache/cpa-coworker-rehearsal
+mingw=$HOME/.cache/cpa-mingw
 
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 
 tag=''
 test_only=0
+rehearse_only=0
 case "${1:-}" in
   --test-only) test_only=1 ;;
+  --rehearse) test_only=1 rehearse_only=1 ;;
   --setup) tag=--setup ;;
   '') die "$usage" ;;
   *) tag=$1 ;;
@@ -117,7 +128,7 @@ if (( ! test_only )); then
 fi
 
 if (( ! resume )); then
-  for tool in go pwsh pwsh.exe schtasks.exe wslpath; do
+  for tool in go pwsh pwsh.exe schtasks.exe wslpath curl python3 npm unzip; do
     command -v "$tool" >/dev/null || die "$tool is not on PATH"
   done
   task_exists || die "the $task scheduled task is missing; run: scripts/release-coworker.sh --setup (one administrator click)"
@@ -146,7 +157,7 @@ remove_windows_files() {
   if [[ -e $work/started && ! -e $work/done ]]; then
     printf 'release: waiting for the elevated Windows run to finish\n' >&2
     sleep 15
-    for _ in $(seq 70); do
+    for _ in $(seq 125); do
       [[ -e $work/done ]] && break
       task_running || break
       sleep 10
@@ -156,16 +167,231 @@ remove_windows_files() {
   [[ ! -e $work ]] || printf 'release: temporary files are left on Windows: %s\n' "$work" >&2
 }
 
-local_tests() {
-  step 'Linux: Go tests'
-  # CI runs in UTC; some date tests fail in other time zones.
-  TZ=UTC go test ./cmd/... ./internal/...
+# Ubuntu's cross compiler for the cgo keeper, unpacked without root.
+ensure_mingw() {
+  local root=$mingw/root
+  if [[ ! -x $root/usr/bin/x86_64-w64-mingw32-gcc-posix ]]; then
+    mkdir -p "$mingw/debs" "$root"
+    (cd "$mingw/debs" && apt-get download gcc-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix-runtime \
+      gcc-mingw-w64-base binutils-mingw-w64-x86-64 mingw-w64-common mingw-w64-x86-64-dev) ||
+      die 'could not download the Windows cross compiler packages'
+    local deb
+    for deb in "$mingw"/debs/*.deb; do dpkg -x "$deb" "$root"; done
+  fi
+  mingw_cc=$root/usr/bin/x86_64-w64-mingw32-gcc-posix
+  "$mingw_cc" --version >/dev/null || die 'the Windows cross compiler does not run'
+}
 
-  step 'Linux: PowerShell suites'
-  pwsh -NoProfile -File "$suites"
+# A published release and its checksum list, checked, kept between runs.
+fetch_release() {
+  local tag_name=$1 out=$2 zip="cpa-usage-keeper_${1}_windows_amd64.zip" dir=$rehearsal_cache/$1 file
+  mkdir -p "$dir" "$out"
+  for file in "$zip" checksums.txt; do
+    if [[ ! -s $dir/$file ]]; then
+      curl -fsSL --retry 5 -o "$dir/$file.part" "$rehearsal_repo/releases/download/$tag_name/$file" ||
+        die "could not download $file of $tag_name"
+      mv "$dir/$file.part" "$dir/$file"
+    fi
+  done
+  (cd "$dir" && grep -F "  $zip" checksums.txt | sha256sum -c --quiet -) ||
+    die "$dir/$zip does not match its published checksum"
+  cp "$dir/$zip" "$dir/checksums.txt" "$out/"
+}
 
-  step 'Windows: PowerShell suites (elevated scheduled task)'
-  local appdata log_dir result file
+# The target release as the release job would pack it, built from the working tree.
+build_target() {
+  local version=$1 out=$2 base_zip=$3 build=$4
+  local name="cpa-usage-keeper_${version}_windows_amd64"
+  step "Linux: cross-build $version"
+  ensure_mingw
+  [[ -d web/node_modules ]] || npm --prefix web ci
+  npm --prefix web run build
+  # The build empties web/dist, which holds a tracked placeholder.
+  : >web/dist/.gitkeep
+  CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=$mingw_cc \
+    go build -trimpath -ldflags="-s -w -X cpa-usage-keeper/internal/version.Version=${version}" -o "$build/cpa-usage-keeper.exe" ./cmd/server/main.go
+  bash scripts/build-coworker-deploy-parser.sh "$build/coworker-deploy-parser.exe" >/dev/null
+  mkdir -p "$out"
+  python3 - "$base_zip" "$out/$name.zip" "$name" "$build" <<'PY'
+import glob, hashlib, os, sys, zipfile
+
+base_path, out_path, name, build = sys.argv[1:]
+deploy = 'deploy/coworker/windows/'
+
+
+def read(path):
+    with open(path, 'rb') as handle:
+        return handle.read()
+
+
+def crlf(data):
+    return data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+
+
+files = {'cpa-usage-keeper.exe': read(build + '/cpa-usage-keeper.exe')}
+for path in ['.env.example', 'README.md', 'README.zh.md', 'LICENSE'] + sorted(glob.glob('docs/*.md')):
+    files[path] = crlf(read(path))
+for path in sorted(glob.glob(deploy + '*.ps1')):
+    files['coworker-deploy/' + os.path.basename(path)] = crlf(read(path))
+files['coworker-deploy/README.md'] = crlf(read('deploy/coworker/README.md'))
+files['coworker-deploy/coworker-deploy-parser.exe'] = read(build + '/coworker-deploy-parser.exe')
+
+# WinSW and its license are release downloads: take them from a published ZIP and hold them to their pins.
+pins = {}
+for line in read(deploy + 'CoworkerKeeper.Common.ps1').decode('utf-8-sig').splitlines():
+    if line.startswith("$script:WinSWSha256 = '"):
+        pins['WinSW-x64.exe'] = line.split("'")[1]
+for line in read('.github/workflows/release-binaries.yml').decode().splitlines():
+    if line.strip().startswith('WINSW_LICENSE_SHA256:'):
+        pins['WinSW-LICENSE.txt'] = line.split(':')[1].strip()
+with zipfile.ZipFile(base_path) as base:
+    names = {entry.filename.replace('\\', '/').split('/', 1)[1]: entry for entry in base.infolist()}
+    for leaf in ('WinSW-x64.exe', 'WinSW-LICENSE.txt'):
+        data = base.read(names['coworker-deploy/' + leaf])
+        if hashlib.sha256(data).hexdigest() != pins.get(leaf):
+            sys.exit(leaf + ' does not match its pin')
+        files['coworker-deploy/' + leaf] = data
+    expected = {path for path in names if path and not path.endswith('/')}
+if set(files) != expected:
+    sys.exit('the built layout differs from the published one: %s' % sorted(set(files) ^ expected))
+
+with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as out:
+    out.writestr(name + '/data/', b'')
+    for path, data in files.items():
+        out.writestr(name + '/' + path, data)
+PY
+  (cd "$out" && sha256sum "$name.zip" >checksums.txt)
+}
+
+# A small Main database with the current schema and synthetic rows, and a copy without quota_cycles.
+build_main_database() {
+  local out=$1 build=$2 port pid ready=0
+  step 'Linux: synthetic Main database'
+  CGO_ENABLED=1 go build -o "$build/keeper-linux" ./cmd/server/main.go
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  mkdir -p "$build/main"
+  printf '%s\n' "APP_HOST=127.0.0.1" "APP_PORT=$port" "WORK_DIR=$build/main" 'AUTH_ENABLED=false' \
+    'CPA_BASE_URL=http://127.0.0.1:9' 'CPA_MANAGEMENT_KEY=synthetic' >"$build/main.env"
+  env -i PATH="$PATH" HOME="$build" TZ=UTC "$build/keeper-linux" --env "$build/main.env" >"$build/main.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 120); do
+    if curl -fs -m 2 "http://127.0.0.1:$port/readyz" >/dev/null; then ready=1; break; fi
+    sleep 0.5
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  (( ready )) || die "the Linux keeper did not get ready; log: $build/main.log"
+  python3 - "$build/main/app.db" "$out/main.db" "$out/main-noquota.db" <<'PY'
+import datetime, shutil, sqlite3, sys
+
+source, main, noquota = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc)
+tables = ['usage_events', 'usage_identities', 'cpa_api_keys', 'quota_cycles', 'error_events']
+db = sqlite3.connect(source)
+
+
+def value(table, column, kind, index):
+    kind = kind.upper()
+    stamp = (now - datetime.timedelta(minutes=index + 5)).strftime('%Y-%m-%d %H:%M:%S+00:00')
+    if column in ('id', 'source_event_id'):
+        return index + 1
+    if column == 'reset_at_source':
+        return 'absolute'
+    if column == 'deleted_at':
+        return None
+    if column in ('reset_at', 'window_end', 'auth_quota_next_recover_at'):
+        return (now + datetime.timedelta(hours=index + 1)).strftime('%Y-%m-%d %H:%M:%S+00:00')
+    if 'DATE' in kind or 'TIME' in kind or column.endswith('_at') or column == 'timestamp':
+        return stamp
+    if 'BOOL' in kind or 'NUMERIC' in kind or column.startswith('is_') or column in ('disabled', 'failed', 'dirty'):
+        return 0
+    if column == 'auth_type':
+        return 1
+    if column == 'window_seconds':
+        return 18000
+    if column in ('status_code',):
+        return 429
+    if 'INT' in kind:
+        return 1 + index % 7
+    if 'REAL' in kind or 'FLOA' in kind or 'DOUB' in kind:
+        return 1.0
+    return '%s-%s-%d' % (table, column, index % 40 if column in ('model', 'auth_index') and table == 'usage_events' else index)
+
+
+for table in tables:
+    columns = db.execute('SELECT name, type FROM pragma_table_info(?)', (table,)).fetchall()
+    if not columns:
+        sys.exit('the schema has no table ' + table)
+    count = 300 if table == 'usage_events' else 40
+    marks = ','.join('?' * len(columns))
+    names = ','.join('"%s"' % name for name, _ in columns)
+    db.executemany('INSERT INTO %s (%s) VALUES (%s)' % (table, names, marks),
+                   [[value(table, name, kind, index) for name, kind in columns] for index in range(count)])
+db.commit()
+# No Main Keeper writes in the rehearsal, and a WAL file set could not be opened read-only.
+db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+db.execute('PRAGMA journal_mode=DELETE')
+db.close()
+shutil.copyfile(source, main)
+shutil.copyfile(source, noquota)
+copy = sqlite3.connect(noquota)
+copy.execute('DROP TABLE quota_cycles')
+copy.commit()
+copy.close()
+PY
+}
+
+rehearsal_prepare() {
+  local out=$1 version build tag_name
+  version=$(pinned_version)
+  grep -qE "TargetTag[[:space:]]*=[[:space:]]*'${version//./\\.}'" deploy/coworker/windows/Manage-CoworkerKeeper.ps1 ||
+    die "no tested pair targets $version; add it to the manager before releasing"
+  step 'Linux: published source releases'
+  for tag_name in "${rehearsal_sources[@]}"; do
+    fetch_release "$tag_name" "$out/${tag_name##*-}"
+  done
+  build=$(mktemp -d)
+  build_target "$version" "$out/target" "$out/${rehearsal_sources[0]##*-}/cpa-usage-keeper_${rehearsal_sources[0]}_windows_amd64.zip" "$build"
+  build_main_database "$out" "$build"
+  rm -rf "$build"
+}
+
+# Event counts of the coworker database copies must all equal the synthetic Main database's.
+check_event_counts() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import glob, os, sqlite3, sys
+
+main, out, part = sys.argv[1:]
+
+
+def count(path):
+    db = sqlite3.connect(path)
+    total = db.execute('SELECT COUNT(*) FROM usage_events').fetchone()[0]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'usage_events_archive'").fetchone():
+        total += db.execute('SELECT COUNT(*) FROM usage_events_archive').fetchone()[0]
+    db.close()
+    return total
+
+
+expected = count(main)
+names = [part + '-installed', part + '-upgraded']
+if part == 'beta09':
+    names += ['recovered-interruption', 'undone', 'recovered-refresh']
+bad = []
+for name in names:
+    path = os.path.join(out, name + '.db')
+    found = count(path) if os.path.exists(path) else 'no copy'
+    if found != expected:
+        bad.append('%s: %s' % (name, found))
+if expected == 0 or bad:
+    print('FAIL event counts differ from %d: %s' % (expected, ', '.join(bad)))
+    sys.exit(1)
+print('PASS event count %d kept in every %s scenario' % (expected, part))
+PY
+}
+
+windows_folder() {
+  local appdata
   appdata=$(win_powershell -Command '[Environment]::GetFolderPath("LocalApplicationData")') || appdata=''
   [[ -n $appdata ]] || die 'could not find the Windows local application data folder'
   work="$(wslpath -u "$appdata")/cpa-coworker-tests"
@@ -176,19 +402,67 @@ local_tests() {
   trap 'exit 143' TERM
 
   mkdir -p "$work"
-  rm -rf "$work/src" "$work/started" "$work/running" "$work/done" "$work/exit.txt" "$work/suites.log" "$work/suites.err"
+  rm -rf "$work/src" "$work/payload" "$work/out" "$work/started" "$work/running" "$work/done" "$work/exit.txt" \
+    "$work/suites.log" "$work/suites.err" "$work/cleanup.log" "$work/part.txt"
   mkdir "$work/src"
+  local file
   git ls-files -z -co --exclude-standard -- cmd scripts deploy .github |
     while IFS= read -r -d '' file; do
       if [[ -e $file ]]; then printf '%s\0' "$file"; fi
     done | tar -c --null -T - | tar -x -C "$work/src"
+}
+
+# Runs $work/run.ps1 through the elevated task and collects its result and log.
+# Arguments: label, minutes to wait (longer than the limit inside run.ps1).
+run_windows() {
+  local label=$1 minutes=$2 result
+  : >"$work/started"
+  (cd /mnt/c && schtasks.exe /run /tn "$task") >/dev/null || die "could not start the $task task"
+  for _ in $(seq $((minutes * 6))); do
+    [[ -e $work/done ]] && break
+    sleep 10
+  done
+  [[ -e $work/done ]] || die "the Windows run did not finish within $minutes minutes (is the Windows user signed in?)"
+
+  log_dir=$(mktemp -d)
+  cat "$work/suites.log" "$work/suites.err" "$work/cleanup.log" 2>/dev/null | tr -d '\r' >"$log_dir/windows-$label.log" || true
+  result=$(cat "$work/exit.txt" 2>/dev/null | tr -d '\r\n' || true)
+  if [[ -d $work/out ]]; then cp -r "$work/out" "$log_dir/out" || true; fi
+  if [[ $label == rehearsal-* && $result == 0 ]]; then
+    check_event_counts "$work/payload/main.db" "$log_dir/out" "${label#rehearsal-}" || result=1
+  fi
+  grep -E '^(PASS|WARN|FAIL)|^[[:space:]]+FAIL' "$log_dir/windows-$label.log" || true
+  [[ ! -e $work/t && ! -e $work/src ]] ||
+    die "the elevated $label run (exit ${result:-unknown}) left temporary files in $work; logs: $log_dir"
+  remove_windows_files
+  [[ ! -e $work ]] || die "temporary files are left on Windows: $work; logs: $log_dir"
+  trap - EXIT INT TERM
+  [[ $result == 0 ]] || die "Windows $label failed (exit ${result:-unknown}); logs: $log_dir"
+  rm -rf "$log_dir"
+}
+
+windows_suites() {
+  step 'Windows: PowerShell suites (elevated scheduled task)'
+  windows_folder
 
   # The suites create folders that only Administrators can delete, so the elevated run cleans up itself.
   # Its own 10 minute limit is shorter than the wait below, so cleanup still happens when a suite hangs.
+  # A rehearsal cut off by a reboot or sign-out leaves its service running from t, so that is cleared first.
   cat >"$work/run.ps1" <<'PS1'
 Set-Content -LiteralPath (Join-Path $PSScriptRoot 'running') -Value 1
 $temp = Join-Path $PSScriptRoot 't'
 try {
+    $rehearsal = Join-Path $PSScriptRoot 'src\deploy\coworker\windows\tests\Rehearse-CoworkerUpgrade.ps1'
+    $cleanup = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -NoNewWindow `
+        -ArgumentList '-NoProfile', '-File', "`"$rehearsal`"", '-CleanupOnly' `
+        -RedirectStandardOutput (Join-Path $PSScriptRoot 'cleanup.log') `
+        -RedirectStandardError (Join-Path $PSScriptRoot 'cleanup.err')
+    $null = $cleanup.Handle
+    if (-not $cleanup.WaitForExit(180000)) { $cleanup.Kill($true); $cleanup.WaitForExit() }
+    if ($cleanup.ExitCode -ne 0) {
+        Set-Content -LiteralPath (Join-Path $PSScriptRoot 'exit.txt') -Value 125
+        return
+    }
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
     New-Item -ItemType Directory -Path $temp | Out-Null
     $env:TEMP = $env:TMP = $temp
@@ -208,25 +482,83 @@ finally {
 }
 PS1
 
-  : >"$work/started"
-  (cd /mnt/c && schtasks.exe /run /tn "$task") >/dev/null || die "could not start the $task task"
-  for _ in $(seq 72); do
-    [[ -e $work/done ]] && break
-    sleep 10
-  done
-  [[ -e $work/done ]] || die 'the Windows run did not finish within 12 minutes (is the Windows user signed in?)'
-
-  log_dir=$(mktemp -d)
-  cat "$work/suites.log" "$work/suites.err" 2>/dev/null | tr -d '\r' >"$log_dir/windows-suites.log" || true
-  result=$(cat "$work/exit.txt" 2>/dev/null | tr -d '\r\n' || true)
-  [[ ! -e $work/t && ! -e $work/src ]] || die "the elevated run left temporary files in $work"
-  remove_windows_files
-  [[ ! -e $work ]] || die "temporary files are left on Windows: $work"
-  trap - EXIT INT TERM
-  grep -E '^(PASS|FAIL)|^[[:space:]]+FAIL' "$log_dir/windows-suites.log" || true
-  [[ $result == 0 ]] || die "Windows suites failed (exit ${result:-unknown}); log: $log_dir/windows-suites.log"
-  rm -rf "$log_dir"
+  run_windows suites 17
 }
+
+# One elevated run of the rehearsal: the sandbox of one source release.
+rehearse_part() {
+  local payload=$1 part=$2
+  step "Windows: upgrade rehearsal from $part (elevated scheduled task)"
+  windows_folder
+  cp -r "$payload" "$work/payload"
+  printf '%s' "$part" >"$work/part.txt"
+
+  # 15 minutes for the rehearsal and 3 for the cleanup, inside the task's 20 minute limit. The cleanup-only
+  # call always runs, so a hung or failed rehearsal does not leave its service behind.
+  cat >"$work/run.ps1" <<'PS1'
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'running') -Value 1
+$temp = Join-Path $PSScriptRoot 't'
+$script = Join-Path $PSScriptRoot 'src\deploy\coworker\windows\tests\Rehearse-CoworkerUpgrade.ps1'
+$code = 124
+function Start-Rehearsal {
+    param([string[]] $Arguments, [string] $Log, [int] $Milliseconds)
+    $process = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -NoNewWindow `
+        -ArgumentList (@('-NoProfile', '-File', "`"$script`"") + $Arguments) `
+        -RedirectStandardOutput (Join-Path $PSScriptRoot "$Log.log") -RedirectStandardError (Join-Path $PSScriptRoot "$Log.err")
+    $null = $process.Handle
+    if ($process.WaitForExit($Milliseconds)) { return $process.ExitCode }
+    $process.Kill($true)
+    $process.WaitForExit()
+    return 124
+}
+try {
+    # A rehearsal cut off earlier may still hold files in t; the rehearsal clears it before it starts.
+    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $temp -Force | Out-Null
+    $env:TEMP = $env:TMP = $temp
+    $part = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'part.txt') -Raw
+    $code = Start-Rehearsal -Log 'suites' -Milliseconds 900000 -Arguments @(
+        '-Part', $part, '-Payload', "`"$(Join-Path $PSScriptRoot 'payload')`"", '-Out', "`"$(Join-Path $PSScriptRoot 'out')`"")
+}
+finally {
+    $cleanup = Start-Rehearsal -Log 'cleanup' -Milliseconds 180000 -Arguments @('-CleanupOnly')
+    if ($cleanup -ne 0) { $code = 125 }
+    else { Remove-Item -LiteralPath $temp, (Join-Path $PSScriptRoot 'src') -Recurse -Force -ErrorAction SilentlyContinue }
+    Set-Content -LiteralPath (Join-Path $PSScriptRoot 'exit.txt') -Value $code
+    Set-Content -LiteralPath (Join-Path $PSScriptRoot 'done') -Value 1
+}
+PS1
+
+  run_windows "rehearsal-$part" 21
+}
+
+# Two task runs keep each inside the task's limit. The first that fails stops the release.
+windows_rehearsal() {
+  local payload
+  payload=$(mktemp -d)
+  rehearsal_prepare "$payload"
+  rehearse_part "$payload" beta09
+  rehearse_part "$payload" beta08
+  rm -rf "$payload"
+}
+
+local_tests() {
+  step 'Linux: Go tests'
+  # CI runs in UTC; some date tests fail in other time zones.
+  TZ=UTC go test ./cmd/... ./internal/...
+
+  step 'Linux: PowerShell suites'
+  pwsh -NoProfile -File "$suites"
+
+  windows_suites
+  windows_rehearsal
+}
+
+if (( rehearse_only )); then
+  windows_rehearsal
+  step 'The rehearsal passed; nothing was committed, pushed or tagged'
+  exit 0
+fi
 
 if (( ! resume )); then local_tests; fi
 
