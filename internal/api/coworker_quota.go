@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -22,14 +23,36 @@ func coworkerPersonalQuota(upstream *coworkerupstream.Client) gin.HandlerFunc {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "session key unavailable"})
 			return
 		}
+		started := time.Now()
 		quota, err := upstream.FetchPersonalQuota(c.Request.Context(), entry.key)
 		if err != nil {
+			// A browser that left the page cancels the fetch; that is not an upstream failure.
+			if !errors.Is(c.Request.Context().Err(), context.Canceled) {
+				logPersonalQuotaFailure(err, time.Since(started))
+			}
 			// upstream failure surfaces as 503 without raw error detail.
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "personal quota unavailable"})
 			return
 		}
 		c.JSON(http.StatusOK, quota)
 	}
+}
+
+// logPersonalQuotaFailure records only a classification: decode errors can
+// quote raw upstream values, so err itself never reaches the log.
+func logPersonalQuotaFailure(err error, elapsed time.Duration) {
+	fields := logrus.Fields{"reason": "invalid_response", "elapsed_ms": elapsed.Milliseconds()}
+	var statusErr *coworkerupstream.UpstreamStatusError
+	var netErr net.Error
+	switch {
+	case errors.As(err, &statusErr):
+		fields["reason"], fields["status"] = "upstream_status", statusErr.Status
+	case errors.As(err, &netErr) && netErr.Timeout():
+		fields["reason"] = "timeout"
+	case errors.As(err, &netErr):
+		fields["reason"] = "transport"
+	}
+	logrus.WithFields(fields).Warn("coworker personal quota unavailable")
 }
 
 // ConnectedAccountsCache is the server-side snapshot cache; incomplete fetches

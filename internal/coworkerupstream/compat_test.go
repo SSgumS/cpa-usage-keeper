@@ -171,6 +171,31 @@ func TestFetchPersonalQuotaToleratesAdditiveFieldsWithoutLeaking(t *testing.T) {
 	assertNoMarker(t, "personal quota", quota)
 }
 
+// The keeper narrows the history window, so upstream history totals are zeros
+// that must never reach the browser as known values.
+func TestFetchPersonalQuotaOmitsHistorySummary(t *testing.T) {
+	quota, err := serveBody(t, personalLookupBody).FetchPersonalQuota(context.Background(), testUserKey)
+	if err != nil {
+		t.Fatalf("control fixture must be valid: %v", err)
+	}
+	encoded, err := json.Marshal(quota)
+	if err != nil {
+		t.Fatalf("marshal quota: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatalf("decode quota: %v", err)
+	}
+	if _, ok := fields["usage_summary"]; ok {
+		t.Fatalf("usage_summary must not cross the adapter: %s", encoded)
+	}
+	for _, name := range []string{"overview", "model_token_usage"} {
+		if _, ok := fields[name]; !ok {
+			t.Fatalf("%s must survive: %s", name, encoded)
+		}
+	}
+}
+
 // mutateBody replaces the first occurrence and fails the test when the
 // replacement does not change the body, so a typo in a fixture can never turn a
 // malformed case into a vacuous pass.

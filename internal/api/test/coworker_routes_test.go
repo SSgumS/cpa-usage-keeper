@@ -26,6 +26,8 @@ import (
 	"cpa-usage-keeper/internal/helper"
 	"cpa-usage-keeper/internal/pricing"
 	"cpa-usage-keeper/internal/service"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"gorm.io/gorm"
 )
 
@@ -89,6 +91,7 @@ type coworkerUpstreamStub struct {
 	accountsExtraField bool
 	quotasQueries      []url.Values
 	quotasMaxPage      int
+	quotaDelay         time.Duration
 }
 
 func newCoworkerUpstreamStub() *coworkerUpstreamStub {
@@ -150,8 +153,14 @@ func (s *coworkerUpstreamStub) server(t *testing.T) *httptest.Server {
 				return
 			}
 			s.mu.Lock()
-			status, body := s.quotaStatus, s.quotaBody
+			status, body, delay := s.quotaStatus, s.quotaBody, s.quotaDelay
 			s.mu.Unlock()
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+				}
+			}
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(body))
 		case strings.HasSuffix(r.URL.Path, "/credit-manager/pricing/effective"):
@@ -258,12 +267,17 @@ type coworkerHarness struct {
 
 func newCoworkerHarness(t *testing.T, stub *coworkerUpstreamStub, staleAfter time.Duration) *coworkerHarness {
 	t.Helper()
+	return newCoworkerHarnessWithUpstreamTimeout(t, stub, staleAfter, 5*time.Second)
+}
+
+func newCoworkerHarnessWithUpstreamTimeout(t *testing.T, stub *coworkerUpstreamStub, staleAfter, upstreamTimeout time.Duration) *coworkerHarness {
+	t.Helper()
 	db := openAPITestDatabase(t)
 	if err := db.AutoMigrate(&entities.UsageEvent{}, &entities.UsageEventArchive{}, &entities.CoworkerSyncState{}); err != nil {
 		t.Fatalf("migrate coworker db: %v", err)
 	}
 	server := stub.server(t)
-	client := coworkerupstream.NewClient(server.URL, coworkerTestAdminKey, 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
+	client := coworkerupstream.NewClient(server.URL, coworkerTestAdminKey, upstreamTimeout, false).WithPseudonymizer(testCoworkerPseudonyms())
 	config := keeperapi.AuthConfig{Enabled: true, LoginPassword: coworkerTestPassword, SessionTTL: time.Hour}
 	handler := keeperapi.NewAuthHandler(config, auth.NewSessionManager(time.Hour))
 	providers := &keeperapi.CoworkerProviders{
@@ -738,4 +752,99 @@ func testCoworkerPseudonyms() *coworkerupstream.Pseudonymizer {
 		panic(err)
 	}
 	return pseudonyms
+}
+
+const coworkerQuotaFailureMessage = "coworker personal quota unavailable"
+
+func coworkerQuotaFailureLogs(hook *logtest.Hook) []logrus.Entry {
+	var entries []logrus.Entry
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == coworkerQuotaFailureMessage {
+			entries = append(entries, *entry)
+		}
+	}
+	return entries
+}
+
+func newQuotaLogHook(t *testing.T) *logtest.Hook {
+	t.Helper()
+	original := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(original) })
+	return hook
+}
+
+func TestCoworkerQuotaFailureIsLoggedWithoutUpstreamDetail(t *testing.T) {
+	const marker = "upstream-secret-marker"
+	cases := map[string]struct {
+		break_ func(*coworkerUpstreamStub)
+		reason string
+		status any
+	}{
+		"upstream status": {
+			break_: func(s *coworkerUpstreamStub) {
+				s.quotaStatus, s.quotaBody = http.StatusBadGateway, `{"error":"`+marker+`"}`
+			},
+			reason: "upstream_status",
+			status: http.StatusBadGateway,
+		},
+		"timeout": {
+			break_: func(s *coworkerUpstreamStub) { s.quotaDelay = 2 * time.Second },
+			reason: "timeout",
+		},
+		"malformed body": {
+			break_: func(s *coworkerUpstreamStub) {
+				s.quotaBody = strings.Replace(s.quotaBody, `"expires_at": null`, `"expires_at": "`+marker+`"`, 1)
+			},
+			reason: "invalid_response",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stub := newCoworkerUpstreamStub()
+			h := newCoworkerHarnessWithUpstreamTimeout(t, stub, 15*time.Minute, 300*time.Millisecond)
+			cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+			tc.break_(stub)
+			hook := newQuotaLogHook(t)
+
+			response := coworkerGet(t, h.router, "/api/v1/coworker/quota", cookie)
+
+			if response.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503: %s", response.Code, response.Body.String())
+			}
+			entries := coworkerQuotaFailureLogs(hook)
+			if len(entries) != 1 {
+				t.Fatalf("want one failure log, got %d", len(entries))
+			}
+			entry := entries[0]
+			if entry.Level != logrus.WarnLevel || entry.Data["reason"] != tc.reason || entry.Data["status"] != tc.status {
+				t.Fatalf("log = %s %v", entry.Level, entry.Data)
+			}
+			if _, ok := entry.Data["elapsed_ms"]; !ok {
+				t.Fatalf("log must carry elapsed_ms: %v", entry.Data)
+			}
+			logged := fmt.Sprintf("%v %s", entry.Data, entry.Message)
+			for _, secret := range []string{marker, coworkerTestUserKey} {
+				if strings.Contains(logged, secret) || strings.Contains(response.Body.String(), secret) {
+					t.Fatalf("%q leaked: log=%s body=%s", secret, logged, response.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestCoworkerQuotaBrowserCancelIsNotLogged(t *testing.T) {
+	h := newCoworkerHarness(t, newCoworkerUpstreamStub(), 15*time.Minute)
+	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
+	hook := newQuotaLogHook(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/coworker/quota", nil).WithContext(ctx)
+	request.AddCookie(cookie)
+
+	h.router.ServeHTTP(httptest.NewRecorder(), request)
+
+	if entries := coworkerQuotaFailureLogs(hook); len(entries) != 0 {
+		t.Fatalf("a cancelled browser request is not an upstream failure: %v", entries[0].Data)
+	}
 }

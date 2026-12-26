@@ -437,3 +437,43 @@ func TestFetchKeyInventoryRejectsExcessivePageCount(t *testing.T) {
 		t.Fatal("expected page cap to reject oversized inventory")
 	}
 }
+
+// Both lookup calls must ask for an empty history window: Credit Manager scans
+// the key's whole ledger otherwise, and the keeper discards that part.
+func TestLookupCallsSkipUsageHistory(t *testing.T) {
+	cases := map[string]struct {
+		call func(*Client) error
+		want url.Values
+	}{
+		"personal quota": {
+			call: func(c *Client) error {
+				_, err := c.FetchPersonalQuota(context.Background(), testUserKey)
+				return err
+			},
+			want: url.Values{"page_size": {"1"}, "from": {"2099-01-01T00:00:00Z"}},
+		},
+		"revalidation probe": {
+			call: func(c *Client) error {
+				_, err := c.RevalidateKey(context.Background(), testUserKey)
+				return err
+			},
+			want: url.Values{"page_size": {"1"}, "recent_only": {"1"}, "from": {"2099-01-01T00:00:00Z"}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			captured := &capturedRequest{}
+			server := captureServer(t, captured)
+			client := NewClient(server.URL, testAdminKey, 5*time.Second, false).WithPseudonymizer(testClientPseudonyms)
+			// The capture server's stub body is not a lookup envelope; only the request matters here.
+			_ = tc.call(client)
+			got, err := url.ParseQuery(captured.query)
+			if err != nil {
+				t.Fatalf("parse query: %v", err)
+			}
+			if got.Encode() != tc.want.Encode() {
+				t.Fatalf("lookup query = %q, want %q", got.Encode(), tc.want.Encode())
+			}
+		})
+	}
+}

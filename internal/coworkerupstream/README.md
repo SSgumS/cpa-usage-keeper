@@ -26,6 +26,11 @@ connected-account inventory (ref: DL-004, DL-005, DL-007).
   boundary: identifiers, indices, names, emails, paths, base_urls,
   credentials, raw errors, warmup detail, and aggregate pool usage are never
   re-exported (ref: DL-007).
+- Both `lookup/data` calls send a far-future `from`: Credit Manager otherwise
+  scans the key's whole ledger for history the keeper discards, on the one
+  database connection it shares with live traffic. `key`, `overview` and
+  `model_token_usage` ignore the filter; history totals come back as zeros, so
+  they are never relayed.
 - Key revalidation probes `lookup/data?recent_only=1&page_size=1`; zero usage
   and zero balance are valid states, and errors classify into invalid key
   (401) versus upstream failure (503) (ref: DL-004).

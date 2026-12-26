@@ -9,6 +9,20 @@ import (
 	"time"
 )
 
+// lookupHistoryFrom empties the usage history window of lookup/data. Credit
+// Manager otherwise scans the key's whole ledger on its single database
+// connection for sections the keeper discards; key, overview and
+// model_token_usage ignore this filter.
+const lookupHistoryFrom = "2099-01-01T00:00:00Z"
+
+// UpstreamStatusError carries only the status, so callers can log it without
+// the upstream body.
+type UpstreamStatusError struct{ Status int }
+
+func (e *UpstreamStatusError) Error() string {
+	return fmt.Sprintf("lookup upstream status %d", e.Status)
+}
+
 // KeyValidation is the minimal revocation answer; quota detail is a separate
 // concern fetched by the balance endpoints through the typed allowlist.
 type KeyValidation struct {
@@ -47,6 +61,7 @@ func (c *Client) RevalidateKey(ctx context.Context, userKey string) (KeyValidati
 	query := url.Values{}
 	query.Set("recent_only", "1")
 	query.Set("page_size", "1")
+	query.Set("from", lookupHistoryFrom)
 	payload, status, err := c.doWithUserKey(ctx, http.MethodGet, c.resourceURL("lookup/data"), query, nil, userKey)
 	if err != nil {
 		return KeyValidation{}, fmt.Errorf("revalidation probe failed: %w", err)
@@ -87,27 +102,12 @@ type PersonalQuota struct {
 	ModelTokenLimits      []PersonalModelTokenLimit `json:"model_token_limits"`
 	UnmatchedModelsMode   string                    `json:"unmatched_models_mode"`
 	ExpiresAt             *time.Time                `json:"expires_at"`
-	// UsageSummary 与 ModelTokenUsage 是 keys 自身用量的事实区：spec 要求
+	// Overview 与 ModelTokenUsage 是 keys 自身用量的事实区：spec 要求
 	// 个人额度视图覆盖周期消耗与分模型 token 用量，它们来自同一 key 的
 	// lookup/data 自服务响应，绝不携带任何池或他人信息。
-	UsageSummary    *PersonalUsageSummary     `json:"usage_summary,omitempty"`
 	ModelTokenUsage []PersonalModelTokenUsage `json:"model_token_usage,omitempty"`
 	Overview        *PersonalOverview         `json:"overview,omitempty"`
 	FetchedAt       time.Time                 `json:"fetched_at"`
-}
-
-// PersonalUsageSummary mirrors lookupUsageSummaryView exactly: the caller-key
-// usage totals for the active filter window.
-type PersonalUsageSummary struct {
-	RequestCount        int64 `json:"request_count"`
-	InputTokens         int64 `json:"input_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
-	ReasoningTokens     int64 `json:"reasoning_tokens"`
-	CachedTokens        int64 `json:"cached_tokens"`
-	CacheReadTokens     int64 `json:"cache_read_tokens"`
-	CacheCreationTokens int64 `json:"cache_creation_tokens"`
-	TotalTokens         int64 `json:"total_tokens"`
-	CostMicroUSD        int64 `json:"cost_micro_usd"`
 }
 
 // PersonalModelTokenUsage mirrors one modelTokenUsageViews row: per-model
@@ -203,13 +203,13 @@ type personalQuotaAllowlist struct {
 		ExpiresAt             *time.Time                `json:"expires_at"`
 	} `json:"key"`
 	Overview *PersonalOverview `json:"overview"`
-	// ModelTokenUsage 与 UsageSummary 必须按真实契约解码而不是 RawMessage：
+	// ModelTokenUsage 必须按真实契约解码而不是 RawMessage：
 	// RawMessage 只验证"是合法 JSON"，字段拼错也不会失败，契约漂移就会静默
 	// 变成空视图。它们是 owner 自身的用量事实，允许越过边界。
 	ModelTokenUsage  []PersonalModelTokenUsage `json:"model_token_usage"`
 	ByModel          json.RawMessage           `json:"by_model"`
 	DailyTrend       json.RawMessage           `json:"daily_trend"`
-	UsageSummary     *PersonalUsageSummary     `json:"usage_summary"`
+	UsageSummary     json.RawMessage           `json:"usage_summary"`
 	RecentUsage      json.RawMessage           `json:"recent_usage"`
 	RecentPagination json.RawMessage           `json:"recent_pagination"`
 }
@@ -220,12 +220,13 @@ type personalQuotaAllowlist struct {
 func (c *Client) FetchPersonalQuota(ctx context.Context, userKey string) (*PersonalQuota, error) {
 	query := url.Values{}
 	query.Set("page_size", "1")
+	query.Set("from", lookupHistoryFrom)
 	payload, status, err := c.doWithUserKey(ctx, http.MethodGet, c.resourceURL("lookup/data"), query, nil, userKey)
 	if err != nil {
 		return nil, fmt.Errorf("personal quota fetch failed: %w", err)
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("personal quota upstream status %d", status)
+		return nil, &UpstreamStatusError{Status: status}
 	}
 	var decoded personalQuotaAllowlist
 	if err := decodeAllowlist(payload, &decoded); err != nil {
@@ -252,7 +253,6 @@ func (c *Client) FetchPersonalQuota(ctx context.Context, userKey string) (*Perso
 		ModelTokenLimits:      decoded.Key.ModelTokenLimits,
 		UnmatchedModelsMode:   decoded.Key.UnmatchedModelsMode,
 		ExpiresAt:             decoded.Key.ExpiresAt,
-		UsageSummary:          decoded.UsageSummary,
 		ModelTokenUsage:       decoded.ModelTokenUsage,
 		Overview:              decoded.Overview,
 		FetchedAt:             time.Now().UTC(),
