@@ -483,26 +483,23 @@ function Invoke-CoworkerTerminalJournalCleanup {
     return 'cleared'
 }
 
-# Real SCM and filesystem adapters for the recovery flow. Closures are created
-# with GetNewClosure so each scriptblock keeps its own captured values.
+# Real SCM and filesystem adapters for the recovery flow. They run after this function has returned,
+# and the manager starts this script with '&'. A GetNewClosure block sees neither this script's
+# functions nor its $script: values, so only blocks that need neither are closures.
 function New-CoworkerRecoveryOps {
     param([Parameter(Mandatory)] [string] $TargetExe, [string] $ParserPath)
-    $serviceName = $script:CoworkerServiceName
+    $script:RecoveryParserPath = $ParserPath
     $appRoot = $script:CoworkerAppRoot
     $upgradeScript = Join-Path $PSScriptRoot 'Upgrade-CoworkerKeeper.ps1'
     return @{
-        GetPresence     = { Test-CoworkerServicePresence }.GetNewClosure()
-        GetServiceState = {
-            $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
-            if (-not $svc) { throw "Service $serviceName configuration is unreadable." }
-            [pscustomobject]@{ StartMode = [string]$svc.StartMode; State = [string]$svc.State }
-        }.GetNewClosure()
-        SetStartMode    = { param([string] $ScStartMode) Set-CoworkerServiceStartMode -ScStartMode $ScStartMode }.GetNewClosure()
-        StartService    = { Start-Service -Name $serviceName -ErrorAction Stop }.GetNewClosure()
+        GetPresence     = { Test-CoworkerServicePresence }
+        GetServiceState = (New-CoworkerHoldOps).GetServiceState
+        SetStartMode    = { param([string] $ScStartMode) Set-CoworkerServiceStartMode -ScStartMode $ScStartMode }
+        StartService    = { Start-Service -Name $script:CoworkerServiceName -ErrorAction Stop }
         WaitReady       = {
-            Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $ParserPath).Readyz `
+            Wait-HealthyEndpoint -Url (Get-CoworkerHealthUrls -ParserPath $script:RecoveryParserPath).Readyz `
                 -Label 'coworker keeper readiness during recovery' -TimeoutSeconds 45
-        }.GetNewClosure()
+        }
         GetInstalledVersion = { (& $TargetExe --version 2>&1 | Out-String).Trim() }.GetNewClosure()
         GetFileSha256   = { param([string] $Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
         CopyFile        = { param([string] $Source, [string] $Destination) Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop }
@@ -510,6 +507,7 @@ function New-CoworkerRecoveryOps {
         PathExists      = { param([string] $Path) Test-Path -LiteralPath $Path -PathType Leaf }
         AppendJournal   = { param([string] $Entry) Add-CoworkerJournalEntry -Entry $Entry }
         CompleteJournal = { param([string] $Status) Complete-CoworkerJournal -Status $Status }
+        # A closure on purpose: it loads its own functions, and loading them here would reset this script's state.
         RunRetention    = {
             param([string] $KeepPath)
             . $upgradeScript -FunctionsOnly

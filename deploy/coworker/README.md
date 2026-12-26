@@ -123,59 +123,42 @@ recovery set and current installs remain upgradeable.
   separate typed confirmation for every
   change (`yes` for approvals; `INSTALL`, `UPGRADE`, `RECOVER`,
   `REMOVE`, `PURGE`, `UPDATE`, `RESTORE`, `RESOLVE`,
-  `STOPPED`, `STARTED`; `c` cancels). A machine-wide operation lock is held
+  `STOPPED`, `STARTED`, `RESUME`; `c` cancels). A machine-wide operation lock is held
   while it writes. Its review fingerprint covers SCM state, folder ACLs,
   the approved scope and retained data; network changes are not fingerprinted.
   Drift under the lock stops the operation with nothing changed.
-- **Plugin hold and interruption.** Plugin maintenance (`UPDATE`, `RESTORE`,
-  `RESOLVE`, `RECOVER HOLD`) only stops CPA when the
-  operator does it by hand. For `UPDATE` (which also creates a missing DLL) and `RESTORE`, a verified
-  running Coworker is held. The controller writes `plugin-hold-intent.json` in
-  `<app root>`, a separate protected schema-3 record (a schema-2 record from an earlier beta is still read and is rewritten as schema 3 on its next phase change) that never touches the
-  install receipt or the journal. Its phase moves in order. `holding` is written
-  before the first SCM change. `held` is written only after the stop and the
-  disabled start type are read back. `resuming` is written before any start-type
-  or start change. The record is deleted only after a verified run. It stores a
-  stable operation id, the exact package (Keeper tag and SHA-256), the service
-  name, the prior start type and delayed flag, the running state, the resolved
-  DLL path, and
-  the original and candidate DLL SHA-256 values. Every use re-reads the exact
-  record text under the lock and refuses if it changed. A failed start or
-  verification re-holds the service, verified stopped and disabled, and moves the
-  record to `held` only when that verifies. A failed re-hold leaves the record in
-  its phase for manual recovery. Nothing starts the service at boot while the
-  record is open. While a record is open, install, removal, upgrade,
-  journal recovery, scope adoption and every changing Credit Manager operation
-  are refused. `RECOVER HOLD` in the plugin menu closes the record. It refuses a
-  damaged, altered, stale or other-tag record, an open journal or swap attempt,
-  an untrusted service, a live DLL that is neither the original nor the
-  candidate, and a service state the phase does not allow. A `holding` record,
-  or a `held` record whose service was started by hand, needs typed `HOLD` to
-  complete or re-establish the stop and disable. Resuming then needs typed
-  `RESUME`, a hand-started CPA, and a passing pricing check. A Coworker already
-  running with its prior start type is verified in place and never started
-  twice. `RESOLVE` operates on the recorded target while a
-  record is open, and it never changes the hold or the service. A Coworker that
-  was stopped before the operation never gets a record and is never started. A
-  Coworker that was not running is never held.
-  Before the typed `RESUME` prompt, an already-running Coworker in its prior
-  start mode produces a warning: if the operation is canceled or fails before it
-  is verified, Coworker is stopped and disabled again. Rejected consent (a
-  wrong typed word three times, which the prompt treats as cancellation) exits
-  before any start, and a running Coworker is not re-held. After approval, a
-  canceled step or a failed pricing check first re-proves the record, the
-  trusted service identity and the live DLL under the lock. If all still match,
-  the controller stops and disables Coworker and verifies that. If they do not
-  match, or the hold cannot be verified, the record stays open and the
-  controller warns that the hold is not proven. A failed start or verification
-  inside the resume window re-holds Coworker the same way, without repeating the
-  identity proof. An interrupted stop or disable of a Coworker that is still
-  running needs typed `HOLD` before `RESUME`. CPA stop and start are always
-  manual; the controller never stops or starts CPA.
-  `RESOLVE` reconciles an interrupted swap attempt with the live DLL: if the
-  live file equals the attempted candidate it writes the swap record, if it
+- **Plugin maintenance and the keeper.** Guided plugin maintenance (`UPDATE`,
+  `RESTORE`, `RESOLVE`) never reads, checks, stops or starts the Coworker keeper.
+  It runs whatever keeper is installed, stopped or absent, also while a Keeper
+  journal or an older hold record is open, and shares only the machine-wide
+  operation lock. The keeper tolerates the plugin changing or failing, so holding
+  it bought nothing, and requiring a matching keeper blocked plugin updates.
+  `UPDATE` (which also creates a missing DLL) and `RESTORE` run in this order:
+  review and typed approval, CPA stopped by hand (`STOPPED`), recheck under the
+  lock, swap, CPA started by hand (`STARTED`), pricing check. A failed or canceled
+  pricing check exits 3, states that the DLL was changed and Coworker was not
+  touched, and says how to go back: after an update it names the ledger backup to
+  restore; a first creation had no earlier DLL, so it names the file to delete; a
+  restore keeps no copy of the DLL it replaced. CPA stop and start are always
+  manual. `RESOLVE` reconciles an interrupted swap attempt with the live DLL: if
+  the live file equals the attempted candidate it writes the swap record, if it
   equals the original it only clears the attempt, and otherwise it changes
   nothing. It never changes the DLL.
+- **Hold records from older releases.** Releases up to `v2.2.3-coworker-beta12`
+  held Coworker around plugin maintenance and recorded the hold in
+  `<app root>\plugin-hold-intent.json` (schema 2 or 3). That hold never stopped
+  the service, so a host can be left with an open record and a service that is
+  `Disabled` but still running. Nothing writes the record any more. While one
+  exists, install, removal, upgrade, journal recovery and scope adoption are
+  refused, and the plugin menu offers one item that closes it out. The close-out
+  ignores the package tag, the plugin DLL, CPA and pricing. It requires no open
+  Keeper journal, the expected service path, account and WinSW hash, and an
+  installed keeper whose hash equals the record's or this package's. After typed
+  `RESUME` it restores the recorded start type if the service is `Disabled`,
+  starts the service if it is not running, reads both back and deletes the record.
+  If a check or a step fails, the record stays and the manual steps are printed.
+  With an open journal those steps are: do not start the service, delete the
+  record, then run the main menu's recovery.
 - **Deployment locations.** Four locations are not fixed: the incumbent app
   folder (holds the incumbent `.env`), the coworker app folder (`AppRoot`), the
   Main database, and the coworker data folder (`ConfigRoot`). The protected state
@@ -409,7 +392,7 @@ the tag, the parser build check and the dev-zip rule below stay manual:
 | Script | What it does |
 | --- | --- |
 | `scripts/Start-CoworkerDeployment.ps1` | Operator entry point, published as a separate release asset beside the Windows ZIP and never inside it. Language prompt, source prompt (GitHub release or local files; Enter chooses GitHub), `-ReleaseTag` direct download, numbered release picker, staging under `ProgramData\CoworkerKeeperDeployment\staging` (admin-only, owned marker, removed on exit), a verified GitHub pair saved under `ProgramData\CoworkerKeeperDeployment\releases\<tag>` (kept, reused on later runs after `checksums.txt` is refetched, replaced when invalid), local mode defaulting to that folder with a version list, source folders refused from the deployment-locations record, checksum and package-shape verification, then in-process dispatch of the verified controller. Exit codes: controller's 0..3; 2 when the controller fails; 1 when refused before dispatch. Not part of the 14-file bundle. |
-| `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then a menu loop until Exit (exit code = most severe operation code, 2 > 3 > 1 > 0): guided install (resolves the incumbent folder, Main DB and coworker data folder before any approval; takes a checked Main database backup after `INSTALL`), install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade is offered for a pinned source release; there is no guided rollback. Its status states are clean install, retained data, running, stopped, upgradable, interrupted, mixed and unknown. |
+| `windows/Manage-CoworkerKeeper.ps1` | Release-only guided controller, part of the 14-file bundle and not one of the nine installed scripts. Read-only status, then a menu loop until Exit (exit code = most severe operation code, 2 > 3 > 1 > 0): guided install (resolves the incumbent folder, Main DB and coworker data folder before any approval; takes a checked Main database backup after `INSTALL`), install with retained-data adoption, read-only verify and pricing probe, Credit Manager plugin maintenance (never touches the keeper) with the close-out of older hold records, scope adoption, guided removal (separate PURGE and REMOVE confirmations), and journal-directed recovery. Upgrade is offered for a pinned source release; there is no guided rollback. Its status states are clean install, retained data, running, stopped, upgradable, interrupted, mixed and unknown. |
 | `windows/Install-CoworkerKeeper.ps1` | Validates inputs (destination, free space, firewall rule name collision and an other-rules warning, port and path independence) before any directory creation or mutation, verifies the binary, resolves the bundled deployment parser and renders the env in memory, prompts for secrets with hidden input (`-ManagementKey` and `-LoginPassword` are `SecureString`), registers the service STOPPED so the virtual account becomes resolvable, adds additive ACL grants (the incumbent directory Read ACE only with `-ApproveIncumbentDirectoryRead` after listing the directory's direct file names, recorded in `acl-ledger.json`), creates `versions` with a protected DACL, installs the payload (binary, WinSW from explicit/bundle/pinned download, parser, nine scripts), publishes `.env` with its protected DACL at creation via one atomic rename, then completes registration, firewall, and gates. Failure unwinds only what this attempt did: files it created are deleted, files it OVERWROTE are restored from unique per-attempt backups, each additive grant is reversed only while the live DACL still matches the recorded delta, and a firewall rule it created is removed. Data trees are never deleted, and never-created artifacts are never removed. Once the commit is journaled, no later failure unwinds the install. The installer never swaps the Credit Manager plugin DLL. Location findings (profile, owner and ACL, name, links, foreign files, Main database placement) are warnings from the shared risk helpers, never refusals; the destination preflight refuses only an overlap on the resolved physical path (including the Main database folder), a port clash, and a non-standard folder that already holds an installer file or `app.db`. |
 | `windows/Register-CoworkerKeeperService.ps1` | Writes the WinSW v3 XML (`autoRefresh=false`, no `onfailure` elements), registers through sc.exe (not `winsw install` — virtual accounts don't resolve pre-creation), proves the quoted `PathName` and `StartName` (`NT SERVICE\CPAUsageKeeperCoworker`), sets SCM failure actions (restart 10s, restart 30s, then `none/0`; reset 86400) and verifies them through `sc.exe qfailure` plus the stored registry value (an unconfirmed result is a WARN and the service stays installed), ensures the own firewall rule (create or repair, Domain and Private only, never skipped because another rule covers the port; foreign rules only warn), starts. |
 | `windows/Test-CoworkerKeeperDeployment.ps1` | Non-mutating gates: identity and quoted `PathName`, listener ownership, version, health, pricing contract (shared validator; pass `-PricingModel` to also validate that model's item with the same rules as the standalone probe), DB readability, own firewall rule present and correct (foreign rules only warn), ACL ledger present and consistent with the live ACE. Failure-action shape and firewall coverage only warn. |
@@ -741,8 +724,8 @@ settle after recovery.
   reused before every capture only when it already has exactly that DACL. An existing directory with any other DACL, or a link or reparse point, is refused for manual review and never rewritten; the operation stops before any binary or database replacement. After a committed upgrade only the newest
   manifest-valid recovery point is kept, and stale `.capturing-*` remnants
   are removed.
-- **Plugin target resolution.** Plugin maintenance resolves the DLL on every run and stores no target for later runs (the open hold record and the swap and attempt records name the path only until the operation closes). Order: ask the running CPA (`GET /v8/management/plugins`, then `/v0/management/plugins`, with the management key asked once up front and reused for the pricing check); a relative or escaped path counts only when it exists on disk, and a matching `artifact_sha256` marks it verified. Next, derive it from CPA's service, process and `config.yaml`. Last, ask the operator for this run only. A `credit-manager-v*.dll` sitting in either CPA folder (`windows\amd64` or the plugins root; CPA prefers it), and a root-level file that the `windows\amd64` one shadows, draw a warning, because CPA keeps loading its own file. A missing folder is created by the swap when `-CreateTarget` is given and is warned about then. Only a file name other than `credit-manager.dll` is refused, along with a missing file unless the swap creates it. A 401 or 403 from CPA stops the run before any downtime. On Windows CPA loads a shadow copy of the DLL, so an unlocked source file does not prove CPA stopped; only the process and service check does.
-- **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps three records; the controller adds a fourth, `plugin-hold-intent.json`, for the open Coworker hold (see Plugin hold and interruption above).
+- **Plugin target resolution.** Plugin maintenance resolves the DLL on every run and stores no target for later runs (the swap and attempt records name the path only until the operation closes). Order: ask the running CPA (`GET /v8/management/plugins`, then `/v0/management/plugins`, with the management key asked once up front and reused for the pricing check); a relative or escaped path counts only when it exists on disk, and a matching `artifact_sha256` marks it verified. Next, derive it from CPA's service, process and `config.yaml`. Last, ask the operator for this run only. A `credit-manager-v*.dll` sitting in either CPA folder (`windows\amd64` or the plugins root; CPA prefers it), and a root-level file that the `windows\amd64` one shadows, draw a warning, because CPA keeps loading its own file. A missing folder is created by the swap when `-CreateTarget` is given and is warned about then. Only a file name other than `credit-manager.dll` is refused, along with a missing file unless the swap creates it. A 401 or 403 from CPA stops the run before any downtime. On Windows CPA loads a shadow copy of the DLL, so an unlocked source file does not prove CPA stopped; only the process and service check does.
+- **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps three records.
   Earlier betas also kept `credit-manager-active-path.txt` in `<app root>`, a saved
   operator-typed DLL path; it is never read now and is deleted after the next
   successful plugin change and by removal. `credit-manager.backup-ledger.txt` beside the
@@ -854,7 +837,7 @@ Run on the target host after install, once:
 17. Cancel at each guided prompt (`c`, or a wrong typed word such as `Yes` for `yes`): the controller must report no deployment change, and the status afterwards must match the status before.
 18. Enter `Any`, `*`, an empty answer, a public address, or a `169.254.x`, `127.x` or `100.64.x` entry at the scope prompt: each must be refused, while a comma-separated list of private ranges such as `192.168.2.0/24,192.168.22.0/24` and the keyword `private` must be accepted (the rule then shows the Domain and Private profiles and one remote-address entry per range), and the other-rules warning must appear before any change.
 19. Run the launcher with a ZIP whose checksum row is missing or duplicated, and with a `checksums.txt` beside the ZIP that is not typed `YES`: both must stop before extraction.
-20. Interrupt a plugin `UPDATE` after Coworker is held, or cancel at its start step: `plugin-hold-intent.json` must remain in the app root, the service must stay stopped with start type `Disabled`, and a guided install, removal or upgrade must be refused. Then run plugin `RECOVER HOLD`: typed `HOLD` completes the stop and disable when the record is still `holding`; with CPA started by hand and a passing pricing check, typed `RESUME` must start Coworker only at that point, and the record must be removed only after the verified run. Interrupt a first creation of a missing DLL: recovery must need no declaration step, and the typed path may appear only in the open hold record and the swap or attempt records, never as a saved target for later runs. With CPA running, `UPDATE` must show the DLL path as reported by CPA and not ask for a path; with CPA stopped and no CPA service, it must ask for the path for that run only, re-ask on an empty answer, and ask again on the next run.
+20. Run plugin `UPDATE` and `RESTORE` with the Coworker service running, stopped and absent: its state and start type must not change, and no `plugin-hold-intent.json` may appear. Cancel at `STOPPED`: nothing changes. Cancel at `STARTED`: exit 3, and after an update the backup to restore is named. Then, on a host left with a hold record by `v2.2.3-coworker-beta12` (service `Disabled`), a guided upgrade must be refused; the plugin menu's close-out with typed `RESUME` must restore the start type, leave the service running and delete the record. Interrupt a first creation of a missing DLL: the typed path may appear only in the swap or attempt records, never as a saved target for later runs. With CPA running, `UPDATE` must show the DLL path as reported by CPA and not ask for a path; with CPA stopped and no CPA service, it must ask for the path for that run only, re-ask on an empty answer, and ask again on the next run.
 21. Online, current beta: on a clean host with network access, run the launcher, choose `1`, and pick the current release (`v2.2.3-coworker-beta01` or the newer tag in the picker). Confirm the two downloads come from `https://github.com/SSgumS/cpa-usage-keeper/releases/download/<tag>/`, that the saved pair appears under `ProgramData\CoworkerKeeperDeployment\releases\<tag>\`, and that the staging folder is gone after exit.
 22. Offline reuse: with network access disabled, run the launcher with `-PackagePath` and `-ChecksumPath` pointing at the saved pair (or `-PackagePath` at the saved folder); it must dispatch the same pair without any download.
 23. Refusals: with network access disabled, choose `1` (the launcher stops with the local fallback message and saves nothing, and an existing saved pair stays untouched). With a tampered saved ZIP run it again online: it prints `SavedInvalid`, replaces the pair with a fresh verified download and dispatches.

@@ -292,6 +292,7 @@ function Get-RehearsalPromptKind {
         'INSTALL'       = '^Type INSTALL '
         'UPGRADE'       = "^Type 'UPGRADE' "
         'RECOVER'       = "^Type 'RECOVER' "
+        'RESUME'        = "^Type 'RESUME' "
     }
     foreach ($kind in $table.Keys) {
         if ($Prompt -cmatch $table[$kind]) { return $kind }
@@ -310,7 +311,7 @@ function Get-RehearsalAnswer {
         'model' { return '' }
         'key' { return $RehearsalKey }
         { $_ -cin @('password', 'password2') } { return $RehearsalPassword }
-        { $_ -cin @('INSTALL', 'UPGRADE', 'RECOVER') } { return $Kind }
+        { $_ -cin @('INSTALL', 'UPGRADE', 'RECOVER', 'RESUME') } { return $Kind }
         default { throw "no answer for prompt kind '$Kind'" }
     }
 }
@@ -398,9 +399,11 @@ function Invoke-RehearsalController {
                 $actions = @((Get-Variable -Name actions).Value)
                 $record.State = [string]$status.State
                 $record.Actions = @($actions | ForEach-Object { $_.Id })
+                # A comma-separated action walks into a submenu; 'exit' always follows.
+                $steps = @(([string]$plan.Action) -split ',') + 'exit'
                 $global:RehearsalMenus++
-                if ($global:RehearsalMenus -gt 2) { throw 'the menu was shown a third time' }
-                $wanted = if ($global:RehearsalMenus -eq 1) { [string]$plan.Action } else { 'exit' }
+                if ($global:RehearsalMenus -gt $steps.Count) { throw 'a menu was shown more often than planned' }
+                $wanted = $steps[$global:RehearsalMenus - 1]
                 $index = [array]::IndexOf([string[]]$record.Actions, $wanted)
                 if ($index -lt 0 -or -not $actions[$index].Enabled) {
                     $reason = if ($index -lt 0) { 'absent' } else { $actions[$index].Reason }
@@ -961,6 +964,8 @@ function Invoke-RehearsalFailures {
     try {
         $null = Invoke-RehearsalSession -Box $Box -Tag $target -Action 'upgrade' -ExitCode 2 -Prompts $script:UpgradePrompts
         Expect (Test-RehearsalJournal $Box) 'a failed script refresh left no journal'
+        $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:RehearsalName)'"
+        Expect ($service.State -ceq 'Stopped' -and $service.StartMode -ceq 'Disabled') "the recovery hold left the service $($service.State), $($service.StartMode)"
     }
     finally { $held.Dispose() }
     $null = Invoke-RehearsalSession -Box $Box -Tag $target -Action 'recover' -ExitCode 0 -Prompts $script:RecoverPrompts
@@ -968,6 +973,27 @@ function Invoke-RehearsalFailures {
     Wait-RehearsalReady $Box
     Save-RehearsalDatabase $Box 'recovered-refresh'
     Write-Host 'PASS script refresh failure: Recover returns the previous version'
+}
+
+# The state an older release's failed plugin hold leaves behind: an open record, the service Disabled
+# but still running.
+function Invoke-RehearsalCloseOut {
+    param($Box)
+    $filter = "Name='$($script:RehearsalName)'"
+    $before = Get-CimInstance -ClassName Win32_Service -Filter $filter
+    $record = Join-Path $Box.App 'plugin-hold-intent.json'
+    [ordered]@{
+        Schema = 3; Owner = 'plugin-hold'; ServiceName = $script:RehearsalName
+        KeeperSha256 = (Get-FileHash -LiteralPath (Join-Path $Box.App 'cpa-usage-keeper.exe')).Hash.ToLowerInvariant()
+        PriorStartMode = [string]$before.StartMode; PriorDelayedAutoStart = [bool]$before.DelayedAutoStart
+    } | ConvertTo-Json | Set-Content -LiteralPath $record
+    Set-Service -Name $script:RehearsalName -StartupType Disabled
+
+    $null = Invoke-RehearsalSession -Box $Box -Tag $Box.TargetTag -Action 'plugin,recover-hold' -ExitCode 0 -Prompts @('menu', 'menu', 'RESUME', 'menu')
+    $after = Get-CimInstance -ClassName Win32_Service -Filter $filter
+    Expect ($after.State -ceq 'Running' -and $after.StartMode -ceq $before.StartMode -and $after.DelayedAutoStart -eq $before.DelayedAutoStart) "the close-out left the service $($after.State), $($after.StartMode)"
+    Expect (-not (Test-Path -LiteralPath $record)) 'the close-out kept the hold record'
+    Write-Host 'PASS hold record: the close-out restores the service and deletes the record'
 }
 
 function Measure-RehearsalPhase {
@@ -1003,6 +1029,7 @@ function Invoke-RehearsalMain {
         Measure-RehearsalPhase 'install' { Invoke-RehearsalInstall $box }
         Measure-RehearsalPhase 'failure scenarios' { Invoke-RehearsalFailures $box }
         Measure-RehearsalPhase 'upgrade' { Invoke-RehearsalSuccess $box }
+        Measure-RehearsalPhase 'hold record close-out' { Invoke-RehearsalCloseOut $box }
     }
     catch {
         $failed = $true

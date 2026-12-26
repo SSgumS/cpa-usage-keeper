@@ -231,7 +231,7 @@ function Reset-MaintenanceMocks {
         InstalledPackages = [System.Collections.Generic.Queue[object]]::new()
         Events = [System.Collections.Generic.List[string]]::new()
         ProbeResults = [System.Collections.Generic.Queue[object]]::new()
-        Secret = [Security.SecureString]::new(); HoldState = 'Stopped'; HoldStartMode = 'Disabled'; AppRoot = ''
+        Secret = [Security.SecureString]::new(); AppRoot = ''
         Answers = [System.Collections.Generic.Queue[string]]::new()
         Prompts = [System.Collections.Generic.List[string]]::new()
         InstallCalls = [System.Collections.Generic.List[object]]::new()
@@ -323,13 +323,6 @@ function Invoke-CoworkerPricingProbe {
     $script:mock.Events.Add('probe')
     if ($script:mock.ProbeResults.Count -gt 0) { return $script:mock.ProbeResults.Dequeue() }
     return [pscustomobject]@{ Ok = $true; Failure = ''; Warnings = @(); Revision = 'rev-1' }
-}
-function New-CoworkerHoldOps {
-    return @{
-        SetStartMode    = { param($mode) $script:mock.Events.Add("hold:start=$mode") }
-        StopService     = { $script:mock.Events.Add('hold:stop') }
-        GetServiceState = { [pscustomobject]@{ State = $script:mock.HoldState; StartMode = $script:mock.HoldStartMode } }
-    }
 }
 function Get-EventIndex {
     param([string] $Pattern, [switch] $Exact)
@@ -587,6 +580,40 @@ Check 'menu: upgrade is enabled for a running Upgradable install, and refused wh
     $reason = (Get-ActionById $unknown 'upgrade').Reason
     Expect ((Get-ActionById $unknown 'upgrade').Enabled -eq $false -and $reason.Contains('v1.0.0')) "unsupported version reason was '$reason'"
     Set-TestedPairs @()
+}
+
+Check 'text: a refusal states that nothing changed exactly once, whatever the inner message language' {
+    # Persian phrases come from the catalog or code points, so this file stays ASCII.
+    $done = -join [char[]]@(0x0627, 0x0646, 0x062C, 0x0627, 0x0645)
+    $given = -join [char[]]@(0x062F, 0x0627, 0x062F, 0x0647)
+    $drift = Get-CoworkerText -Key 'drift.values' -Language 'fa'
+    $anyChange = [regex]::Match($drift, "(\S+ \S+) $given (\S+)\.")
+    Expect $anyChange.Success 'drift.values no longer carries the Persian sentence'
+    $phrase = 'nothing was changed|no change was made|' + $anyChange.Groups[1].Value + " ($given|$done) " + $anyChange.Groups[2].Value
+    $inners = @(
+        'The package cannot be held safely; nothing was changed.'
+        'NOTHING WAS CHANGED.'
+        'Another Coworker Keeper deployment operation holds the machine-wide lock (Global\CoworkerKeeper). Wait for it to finish, then retry. No change was made.'
+        (Get-CoworkerText -Key 'drift.values' -Language 'en')
+        (Get-CoworkerText -Key 'plugin.keyRejected' -Language 'en')
+        $drift
+        (Get-CoworkerText -Key 'plugin.keyRejected' -Language 'fa')
+        ($anyChange.Groups[1].Value + " $done " + $anyChange.Groups[2].Value + '.')
+    )
+    foreach ($key in @('install.refused', 'maint.refused', 'remove.refused')) {
+        foreach ($language in @('fa', 'en')) {
+            foreach ($inner in $inners) {
+                $text = Get-CoworkerText -Key $key -Arguments @($inner) -Language $language
+                $count = [regex]::Matches($text, $phrase, 'IgnoreCase').Count
+                Expect ($count -eq 1 -and $text.EndsWith($inner)) "$key ($language) stated it $count times: '$text'"
+            }
+            $plain = Get-CoworkerText -Key $key -Arguments @('Boom.') -Language $language
+            $full = $script:CoworkerTextCatalog[$key][$language] -f 'Boom.'
+            Expect ($plain -ceq $full) "$key ($language) changed a plain refusal: '$plain'"
+        }
+    }
+    $other = Get-CoworkerText -Key 'loc.refused' -Arguments @('Nothing was changed.') -Language 'en'
+    Expect ($other -ceq 'Refused: Nothing was changed.') "another key changed: '$other'"
 }
 
 Check 'state: Upgradable names the Upgrade item and Interrupted names the Recover item, in fa and en' {
@@ -1021,7 +1048,6 @@ Check 'upgrade: a failed later check keeps the new version, reports pending veri
     $result = Invoke-Upgrade
     Expect ($result.Code -eq 3) "exit code $($result.Code)"
     Expect ($script:mock.InstallCalls.Count -eq 1) 'something ran after the failed check'
-    Expect (-not ($script:mock.Events -contains 'hold:stop')) 'the good version was held'
     Expect ($result.Text.Contains((Get-CoworkerText -Key 'install.verifyPending'))) 'pending verification text missing'
 }
 
@@ -1331,7 +1357,7 @@ Check 'every maintenance catalog key used by the new code exists' {
             'maint.refused', 'maint.failed', 'maint.changed', 'maint.fingerprint', 'maint.interrupted',
             'maint.alreadyCurrent', 'maint.notNewer', 'maint.stopped', 'maint.tagUnsupported', 'maint.channelUnsafe',
             'maint.inventoryIncomplete', 'maint.inventoryMismatch', 'maint.recoveryNoProvenance', 'maint.recoveryTampered',
-            'maint.held', 'maint.holdFailed', 'maint.upgradeQ', 'maint.upgradeDone', 'maint.journalNoPoint',
+            'maint.upgradeQ', 'maint.upgradeDone', 'maint.journalNoPoint',
             'maint.pointNotJournal', 'maint.recoverPoint', 'maint.noJournal', 'maint.recoverNotProven', 'maint.recoverJournal',
             'maint.proofSame', 'maint.proofSource', 'maint.recoverQ',
             'remove.journalPending', 'remove.summary', 'remove.keepsData',

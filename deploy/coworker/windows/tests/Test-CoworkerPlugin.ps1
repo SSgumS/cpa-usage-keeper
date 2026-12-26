@@ -2,13 +2,14 @@
 .SYNOPSIS
     Offline behavioral tests for the Credit Manager plugin maintenance flow in
     Manage-CoworkerKeeper.ps1: update, first creation, ledger restore, interrupted-attempt
-    resolution and declaration, plus the downtime window that wraps every changing operation.
+    resolution and declaration, the downtime window that wraps every changing operation (which must
+    never touch the Coworker keeper), and the close-out of a hold record left by an older release.
 
     Real code runs for the swap and restore primitives, the swap and attempt records, the ledger,
-    the atomic replace, the typed-consent prompts, the reviewed fingerprint, trust, the pricing
+    the atomic replace, the typed-consent prompts, the reviewed fingerprint, keeper trust, the pricing
     validator and release staging. Host boundaries are fake: the CPA stop state, the operation
-    journal and lock, service facts and the hold, start and start-mode calls, the verification run,
-    the release download and the pricing HTTP call. Releases are synthetic zips with placeholder PE
+    journal and lock, service facts, start and start-mode calls, the release download and the
+    pricing HTTP call. Releases are synthetic zips with placeholder PE
     bytes. Nothing starts or stops a service, contacts a server or runs an installed script.
 
 .EXAMPLE
@@ -24,6 +25,11 @@ $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'Manage-CoworkerKeeper.ps1')
 . (Join-Path $PSScriptRoot 'Use-IsolatedCoworkerState.ps1')
 $script:CoworkerActiveLanguage = 'en'
+# The service adapters are faked below; one close-out test puts the real ones back.
+$script:realAdapters = @{}
+foreach ($name in @('Get-CoworkerInstalledKeeperIdentity', 'Get-CoworkerServiceRunState', 'Get-CoworkerServiceStartFacts', 'Set-CoworkerServiceStartMode')) {
+    $script:realAdapters[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
+}
 
 $script:failed = 0
 $script:passed = 0
@@ -101,8 +107,6 @@ function Reset-PluginMocks {
         StartMode          = 'Auto'
         DelayedAutoStart   = $false
         Identity           = $null
-        HoldOutcome        = 'held'
-        VerificationPassed = $true
         PricingResponse    = (New-PricingResponse)
         ChecksumsText      = ''
         ZipSource          = ''
@@ -110,17 +114,19 @@ function Reset-PluginMocks {
         ReplaceFails       = $false
         OnAnswer           = $null
         StartFails         = $false
-        VerifyThrows       = $false
-        ReholdOutcome      = $null
-        HoldCalls          = 0
-        Package            = [pscustomobject]@{ Tag = 'v1.0.0' }
+        StartIgnored       = $false
+        StartModeIgnored   = $false
         CpaList            = $null
         DerivedTargets     = @()
     }
 }
 
 # Host boundaries. Each replaces one external effect; the operations under test call them normally.
-function Get-CoworkerJournal { param([string] $Path) return $script:m.Journal }
+function Get-CoworkerJournal {
+    param([string] $Path)
+    if ($script:m.Journal -is [string]) { throw $script:m.Journal }
+    return $script:m.Journal
+}
 function Assert-Administrator { }
 function Enter-CoworkerOperationLock {
     param([string] $Name)
@@ -151,48 +157,63 @@ function Assert-CpaStopped {
     if ($script:m.CpaRunning) { throw 'CPA is still running (synthetic).' }
 }
 function Get-CoworkerMaintenanceStagingRoot { return $script:m.StagingRoot }
-function Get-CoworkerInstalledKeeperIdentity { param($Layout) return $script:m.Identity }
-function Get-CoworkerServiceRunState { param([string] $ServiceName) return $script:m.ServiceState }
+# Every keeper service read and write leaves a 'keeper:' event, so a test can prove there were none.
+function Get-CoworkerInstalledKeeperIdentity {
+    param($Layout)
+    $script:m.Events.Add('keeper:identity')
+    return $script:m.Identity
+}
+function Get-CoworkerServiceRunState {
+    param([string] $ServiceName)
+    $script:m.Events.Add('keeper:runstate')
+    return $script:m.ServiceState
+}
 function Get-CoworkerServiceStartFacts {
     param([string] $ServiceName)
+    $script:m.Events.Add('keeper:startfacts')
     return [pscustomobject]@{ StartMode = $script:m.StartMode; DelayedAutoStart = $script:m.DelayedAutoStart }
-}
-function Invoke-CoworkerServiceHold {
-    param([hashtable] $Ops = $null)
-    $script:m.HoldCalls++
-    $script:m.Events.Add('hold')
-    $outcome = $script:m.HoldOutcome
-    if ($script:m.HoldCalls -gt 1 -and $null -ne $script:m.ReholdOutcome) { $outcome = $script:m.ReholdOutcome }
-    if ($outcome -ceq 'held') {
-        $script:m.ServiceState = 'Stopped'
-        $script:m.StartMode = 'Disabled'
-        $script:m.DelayedAutoStart = $false
-    }
-    if ($outcome -ceq 'hold-failed') { $script:m.ServiceState = 'Running' }
-    return $outcome
 }
 function Set-CoworkerServiceStartMode {
     param([string] $ScStartMode)
-    $script:m.Events.Add("startmode:$ScStartMode")
+    $script:m.Events.Add("keeper:startmode:$ScStartMode")
+    if ($script:m.StartModeIgnored) { return }
     switch ($ScStartMode) {
         'auto'         { $script:m.StartMode = 'Auto'; $script:m.DelayedAutoStart = $false }
         'delayed-auto' { $script:m.StartMode = 'Auto'; $script:m.DelayedAutoStart = $true }
         'demand'       { $script:m.StartMode = 'Manual'; $script:m.DelayedAutoStart = $false }
-        'disabled'     { $script:m.StartMode = 'Disabled'; $script:m.DelayedAutoStart = $false }
+        default        { throw "unexpected start type '$ScStartMode'" }
     }
 }
 function Start-Service {
     [CmdletBinding()]
     param([string] $Name)
-    $script:m.Events.Add("start:$Name")
+    $script:m.Events.Add("keeper:start:$Name")
     if ($script:m.StartFails) { throw 'simulated start failure (synthetic)' }
-    $script:m.ServiceState = 'Running'
+    if (-not $script:m.StartIgnored) { $script:m.ServiceState = 'Running' }
 }
-function Invoke-CoworkerVerificationRun {
-    param($Package, $Generation, $Layout, [string] $Model, [int] $ReadinessTimeoutSeconds = 90, $GateGeneration = $null)
-    $script:m.Events.Add('verify')
-    if ($script:m.VerifyThrows) { throw 'simulated verification crash (synthetic)' }
-    return [pscustomobject]@{ Passed = [bool]$script:m.VerificationPassed }
+# Backstops under the adapters: nothing here may reach the host's service manager.
+function Stop-Service {
+    [CmdletBinding()]
+    param([string] $Name, [switch] $Force)
+    $script:m.Events.Add("keeper:stop:$Name")
+}
+function Get-Service {
+    [CmdletBinding()]
+    param([string] $Name)
+    $script:m.Events.Add('keeper:get-service')
+}
+function sc.exe {
+    $script:m.Events.Add('keeper:sc')
+    $global:LASTEXITCODE = 0
+}
+function Get-CimInstance {
+    [CmdletBinding()]
+    param([string] $ClassName, [string] $Filter)
+    if ($ClassName -ceq 'Win32_Service') {
+        $script:m.Events.Add('keeper:cim')
+        return
+    }
+    CimCmdlets\Get-CimInstance @PSBoundParameters
 }
 function Invoke-CreditManagerPricingRequest {
     param([string] $BaseUrl, [string] $BearerToken, [string] $Model, [int] $TimeoutSec = 30)
@@ -290,7 +311,7 @@ function Set-PluginAnswers {
 
 function Invoke-PluginAction {
     param([Parameter(Mandatory)] [string] $Id, [Parameter(Mandatory)] [pscustomobject] $Fixture)
-    return (Invoke-CoworkerCreditAction -Id $Id -Package $script:m.Package -Generation $Fixture.Generation -Layout $Fixture.Layout)
+    return (Invoke-CoworkerCreditAction -Id $Id -Generation $Fixture.Generation -Layout $Fixture.Layout)
 }
 
 function Test-Prompted {
@@ -303,9 +324,47 @@ function Test-Event {
     return ($script:m.Events -contains $Name)
 }
 
-function Get-EventIndex {
-    param([string] $Name)
-    return $script:m.Events.IndexOf($Name)
+function Get-KeeperCalls {
+    return @($script:m.Events | Where-Object { $_ -like 'keeper:*' })
+}
+
+function Expect-NoKeeperCalls {
+    param([string] $Label = '')
+    $calls = @(Get-KeeperCalls)
+    Expect ($calls.Count -eq 0) "${Label}the keeper was touched: $($calls -join ', ')"
+}
+
+function Invoke-WithSeams {
+    param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
+    $saved = @{}
+    foreach ($name in $Seams.Keys) {
+        $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
+        Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
+    }
+    try { & $Body }
+    finally {
+        foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
+    }
+}
+
+# The record as earlier releases wrote it: schema 2 (beta01-beta05) also carried the declaration fields.
+function Set-HoldRecord {
+    param([Parameter(Mandatory)] $Fixture, [int] $Schema = 3, [hashtable] $Fields = @{})
+    $record = [ordered]@{
+        Schema = $Schema; Owner = 'plugin-hold'; OperationId = ('a' * 32); Operation = 'update'
+        ServiceName = $script:CoworkerServiceName; KeeperTag = 'v1.0.0'; KeeperSha256 = $Fixture.Generation.KeeperSha256
+        PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true; ActivePath = $Fixture.Live
+        OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64); Phase = 'holding'; Written = '2026-01-01T00:00:00Z'
+    }
+    if ($Schema -eq 2) { $record['Binding'] = 'none'; $record['DeclarationHash'] = 'none' }
+    foreach ($name in $Fields.Keys) { $record[$name] = $Fields[$name] }
+    $text = ConvertTo-Json -InputObject $record -Depth 4
+    [IO.File]::WriteAllText((Get-CoworkerPluginHoldIntentPath), $text)
+    return $text
+}
+
+function Test-HoldRecord {
+    return (Test-Path -LiteralPath (Get-CoworkerPluginHoldIntentPath))
 }
 
 # --- Pure helpers ------------------------------------------------------------
@@ -343,7 +402,7 @@ Check 'every plugin catalog key has an English fallback' {
 
 # --- Happy paths -------------------------------------------------------------
 
-Check 'update: verified tag swaps the DLL, keeps the previous copy in the ledger and resumes Coworker after a passing pricing check' {
+Check 'update: verified tag swaps the DLL, keeps the previous copy in the ledger and ends after a passing pricing check' {
     $f = New-PluginFixture -LiveSeed 'live-original'
     $originalSha = Get-Sha256 -Path $f.Live
     $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
@@ -356,8 +415,8 @@ Check 'update: verified tag swaps the DLL, keeps the previous copy in the ledger
     Expect ($backups.Count -eq 1 -and (Get-Sha256 -Path $backups[0].FullName) -ceq $originalSha) 'previous DLL not kept in .backup'
     Expect ((Read-CmBackupLedger -Path (Get-CmBackupLedgerPath -RecordDir $f.Target)).ContainsKey($backups[0].Name)) 'previous DLL not recorded in the ledger'
     Expect (-not (Test-Path -LiteralPath (Get-CmAttemptRecordPath -RecordPath (Join-Path $f.Target 'credit-manager.swap-record.txt')))) 'attempt file survived a completed swap'
-    Expect ((Get-EventIndex 'hold') -lt (Get-EventIndex 'pricing') -and (Get-EventIndex 'pricing') -lt (Get-EventIndex 'start:CPAUsageKeeperCoworker')) "event order: $($script:m.Events -join ', ')"
-    Expect ((Get-EventIndex 'start:CPAUsageKeeperCoworker') -lt (Get-EventIndex 'verify') -and (Test-Event 'startmode:auto')) 'Coworker start type or verification missing after the passing check'
+    Expect (Test-Event 'pricing') 'the pricing check did not run'
+    Expect-NoKeeperCalls
     Expect ($script:m.Answers.Count -eq 0) 'scripted answers left unused'
 }
 
@@ -373,7 +432,7 @@ Check 'a missing DLL is created at a path typed for this run only, and nothing i
     Expect ((Get-Sha256 -Path $target) -ceq $newSha) 'created DLL does not match the verified tag build'
     $record = Read-CmSwapRecord -Path (Join-Path $f.Target 'credit-manager.swap-record.txt')
     Expect ($record.Fields['backup_path'] -ceq '(none)' -and $record.Fields['original_sha256'] -ceq 'none') 'first creation recorded a backup'
-    Expect (-not (Test-Event 'hold')) 'an absent Coworker was held'
+    Expect-NoKeeperCalls
     $saved = @(Get-ChildItem -LiteralPath $script:CoworkerAppRoot -Force -Recurse -File | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*$target*" })
     Expect ($saved.Count -eq 0) 'the typed path was saved in the app root'
     Expect (@($script:m.Events | Where-Object { $_ -ceq 'secret' }).Count -eq 1) 'the management key was asked more than once'
@@ -498,10 +557,10 @@ Check 'a wrong typed approval changes nothing and ends as canceled' {
     Expect ($code -eq 0) "exit code $code"
     Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'live DLL changed without approval'
     Expect (-not (Test-Prompted 'STOPPED')) 'asked to stop CPA without approval'
-    Expect ($script:m.LockEnters -eq 0 -and -not (Test-Event 'hold')) 'lock or Coworker hold taken without approval'
+    Expect ($script:m.LockEnters -eq 0) 'the lock was taken without approval'
 }
 
-Check 'a byte-identical release is a no-op before any consent, hold or backup' {
+Check 'a byte-identical release is a no-op before any consent, lock or backup' {
     $f = New-PluginFixture -LiveSeed 'same-bytes'
     [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'same-bytes')
     Set-PluginAnswers @('v1.1.0', 'low')
@@ -509,18 +568,8 @@ Check 'a byte-identical release is a no-op before any consent, hold or backup' {
     $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 0) "exit code $code"
     Expect (-not (Test-Prompted 'UPDATE')) 'asked for approval on a byte-identical no-op'
-    Expect ($script:m.LockEnters -eq 0 -and -not (Test-Event 'hold')) 'no-op took the lock or held Coworker'
+    Expect ($script:m.LockEnters -eq 0) 'no-op took the lock'
     Expect (-not (Test-Path -LiteralPath (Join-Path $f.Target '.backup'))) 'a backup folder was created for a no-op'
-}
-
-Check 'an interrupted Keeper journal blocks the operation before any prompt' {
-    $f = New-PluginFixture
-    $script:m.Journal = [pscustomobject]@{ Operation = 'upgrade' }
-    Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:m.Prompts.Count -eq 0) 'prompted while a journal was pending'
 }
 
 Check 'an empty path answer re-asks and a canceled prompt changes nothing' {
@@ -535,21 +584,7 @@ Check 'an empty path answer re-asks and a canceled prompt changes nothing' {
     Expect (-not (Test-Path -LiteralPath $f.Live)) 'a DLL appeared'
 }
 
-Check 'an untrusted Coworker service is refused before approval and is never held' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    $liveBefore = Get-Sha256 -Path $f.Live
-    $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    Set-PluginAnswers @('v1.1.0', 'low')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect (-not (Test-Prompted 'UPDATE')) 'asked for approval with an untrusted Coworker'
-    Expect (-not (Test-Event 'hold')) 'an untrusted Coworker was held'
-    Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'live DLL changed'
-}
-
-Check 'CPA still running at the stop recheck refuses without holding Coworker or changing the DLL' {
+Check 'CPA still running at the stop recheck refuses without changing the DLL' {
     $f = New-PluginFixture -LiveSeed 'live-original'
     $liveBefore = Get-Sha256 -Path $f.Live
     [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
@@ -558,7 +593,6 @@ Check 'CPA still running at the stop recheck refuses without holding Coworker or
 
     $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 1) "exit code $code"
-    Expect (-not (Test-Event 'hold')) 'Coworker was held while CPA still ran'
     Expect (-not (Test-Prompted 'STARTED')) 'reached the start step after a refused stop check'
     Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'live DLL changed'
 }
@@ -572,7 +606,6 @@ Check 'drift in the live DLL between review and the lock refuses the change' {
     $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 1) "exit code $code"
     Expect ((Get-Sha256 -Path $f.Live) -ceq (Get-BytesSha256 -Bytes (New-SyntheticPe -Seed 'drifted-by-operator'))) 'operator change was overwritten'
-    Expect (-not (Test-Event 'hold')) 'Coworker was held after drift'
 }
 
 Check 'a staged candidate altered before the lock is detected and not installed' {
@@ -602,7 +635,6 @@ Check 'a ledger backup whose bytes differ from the ledger is refused before cons
     $code = Invoke-PluginAction -Id 'restore' -Fixture $f
     Expect ($code -eq 1) "exit code $code"
     Expect (-not (Test-Prompted 'RESTORE')) 'asked for approval of a tampered backup'
-    Expect (-not (Test-Event 'hold')) 'Coworker was held for a tampered backup'
 }
 
 Check 'a restore name the ledger does not record is refused before any downtime prompt' {
@@ -645,18 +677,6 @@ Check 'a missing plugin folder warns and the target is still offered for the tag
     Expect (Test-Prompted 'release tag') 'the tag was not asked for a missing folder'
 }
 
-function Invoke-WithHoldSeams {
-    param([hashtable] $Seams, [Parameter(Mandatory)] [scriptblock] $Body)
-    $saved = @{}
-    foreach ($name in $Seams.Keys) {
-        $saved[$name] = (Get-Item -LiteralPath "function:$name").ScriptBlock
-        Set-Item -LiteralPath "function:$name" -Value $Seams[$name]
-    }
-    try { & $Body }
-    finally {
-        foreach ($name in $saved.Keys) { Set-Item -LiteralPath "function:$name" -Value $saved[$name] }
-    }
-}
 # A refusal counts only when it carries the expected reason key, so an unrelated exception cannot pass.
 function Expect-HoldRefusal {
     param([Parameter(Mandatory)] [scriptblock] $Action, [Parameter(Mandatory)] [string] $Key, [Parameter(Mandatory)] [string] $Label)
@@ -664,16 +684,7 @@ function Expect-HoldRefusal {
     try { & $Action | Out-Null } catch { $reasonKey = [string]$_.Exception.Data['CoworkerReasonKey'] }
     Expect ($reasonKey -ceq $Key) "$Label (reason key '$reasonKey', expected '$Key')"
 }
-function New-HoldIntentText {
-    $fields = @{
-        OperationId = ('a' * 32); Operation = 'update'; ServiceName = 'CPAUsageKeeperCoworker'; KeeperTag = 'v1.0.0'
-        KeeperSha256 = ('b' * 64); PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true
-        ActivePath = 'C:\CPA\plugins\credit-manager.dll'; OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64)
-        Phase = 'holding'; Written = '2026-01-01T00:00:00Z'
-    }
-    return ConvertTo-CoworkerPluginHoldText -Fields $fields
-}
-Check 'hold intent: written and read back when the app folder is a link under an unprotected ACL' {
+Check 'hold record: read when the app folder is a link under an unprotected ACL' {
     $root = Join-Path ([IO.Path]::GetTempPath()) ('coworker-hold-link-' + [guid]::NewGuid().ToString('N'))
     $script:tempRoots.Add($root)
     $real = Join-Path $root 'real-app'
@@ -689,19 +700,14 @@ Check 'hold intent: written and read back when the app folder is a link under an
             'New-CoworkerProtectedDirectory'         = { param([string] $Path, [string] $ReparseCheckStopAt = '') throw "directory created or checked: $Path" }
             'Assert-CoworkerNoReparsePointOnPath'   = { param([string] $Path, [string] $StopAt = '') throw "ancestors walked: $Path" }
         }
-        Invoke-WithHoldSeams -Seams $seams -Body {
-            $text = New-HoldIntentText
-            [void](Write-CoworkerPluginHoldIntent -Fields @{
-                    OperationId = ('a' * 32); Operation = 'update'; ServiceName = 'CPAUsageKeeperCoworker'; KeeperTag = 'v1.0.0'
-                    KeeperSha256 = ('b' * 64); PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true
-                    ActivePath = 'C:\CPA\plugins\credit-manager.dll'; OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64)
-                    Phase = 'holding'; Written = '2026-01-01T00:00:00Z' })
-            Expect ((Read-CoworkerPluginHoldIntentText) -ceq $text) 'hold intent read back differs from the written text'
+        Invoke-WithSeams -Seams $seams -Body {
+            [IO.File]::WriteAllText((Get-CoworkerPluginHoldIntentPath), 'synthetic record')
+            Expect ((Read-CoworkerPluginHoldIntentText) -ceq 'synthetic record') 'the record was not read through the link'
         }
     }
     finally { $script:CoworkerAppRoot = $savedAppRoot }
 }
-Check 'hold intent: a link or a directory at the hold path is refused on read and on write' {
+Check 'hold record: a link or a directory at its path is refused on read and still counts as a record' {
     $root = Join-Path ([IO.Path]::GetTempPath()) ('coworker-hold-refuse-' + [guid]::NewGuid().ToString('N'))
     $script:tempRoots.Add($root)
     $app = Join-Path $root 'app'
@@ -713,8 +719,8 @@ Check 'hold intent: a link or a directory at the hold path is refused on read an
         $target = Join-Path $root 'elsewhere.json'
         Set-Content -LiteralPath $target -Value '{}' -NoNewline
         New-Item -ItemType SymbolicLink -Path $intentPath -Target $target | Out-Null
-        Expect-HoldRefusal -Action { Read-CoworkerPluginHoldIntentText } -Key 'plugin.holdIntentInvalid' -Label 'a linked hold intent was read'
-        Expect-HoldRefusal -Action { Write-CoworkerPluginHoldIntent -Fields @{ OperationId = ('a' * 32); Operation = 'update'; ServiceName = 'S'; KeeperTag = 't'; KeeperSha256 = ('b' * 64); PriorStartMode = 'Auto'; PriorDelayedAutoStart = $false; PriorRunning = $true; ActivePath = 'C:\x'; OriginalSha256 = ('c' * 64); CandidateSha256 = ('d' * 64); Phase = 'holding'; Written = 'now' } } -Key 'plugin.holdIntentInvalid' -Label 'a linked hold intent was overwritten'
+        Expect-HoldRefusal -Action { Read-CoworkerPluginHoldIntentText } -Key 'plugin.holdIntentInvalid' -Label 'a linked hold record was read'
+        Expect (Test-CoworkerPluginHoldRecord) 'a linked record is not offered for close-out'
         Remove-Item -LiteralPath $intentPath -Force
         New-Item -ItemType Directory -Path $intentPath | Out-Null
         Expect-HoldRefusal -Action { Read-CoworkerPluginHoldIntentText } -Key 'plugin.holdIntentInvalid' -Label 'a directory at the hold path was read'
@@ -735,22 +741,111 @@ Check 'an interrupted attempt that matches neither the candidate nor the origina
     Expect ($script:m.Prompts.Count -eq 0) 'prompted to resolve an unknown state'
 }
 
-# --- Downtime window: failures keep Coworker held ----------------------------
+# --- The keeper plays no part in plugin maintenance ---------------------------
 
-Check 'a failed hold refuses the swap and leaves the DLL unchanged' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    $liveBefore = Get-Sha256 -Path $f.Live
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.HoldOutcome = 'hold-failed'
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'DLL changed after a failed hold'
-    Expect (-not (Test-Event 'pricing') -and -not (Test-Event 'start:CPAUsageKeeperCoworker')) 'continued after a failed hold'
+# Each is a keeper that older releases refused or held. An absent one has no service at all.
+$script:keeperShapes = [ordered]@{
+    matching = { }
+    older    = { $script:m.Identity.KeeperSha256 = ('1' * 64) }
+    unknown  = { $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"'; $script:m.Identity.KeeperSha256 = ''; $script:m.Identity.WinSwSha256 = '' }
+    stopped  = { $script:m.ServiceState = 'Stopped'; $script:m.StartMode = 'Manual' }
+    absent   = { $script:m.Identity.ServiceFound = $false; $script:m.ServiceState = 'Unknown' }
+}
+# What older releases also refused on. The record text comes back so a test can prove it is untouched.
+$script:keeperBlockers = [ordered]@{
+    nothing         = { '' }
+    'hold record'   = { param($Fixture) Set-HoldRecord -Fixture $Fixture }
+    'open journal'  = { $script:m.Journal = [pscustomobject]@{ Operation = 'upgrade'; Status = 'in-progress' }; '' }
 }
 
-Check 'a replace failure after the hold leaves Coworker held and the attempt visible for resolution' {
+# Puts one operation in front of the fixture and returns the expected live DLL hash and the answers.
+function Initialize-PluginOperation {
+    param([Parameter(Mandatory)] [string] $Operation, [Parameter(Mandatory)] $Fixture)
+    if ($Operation -ceq 'restore') {
+        $backupDir = Join-Path $Fixture.Target '.backup'
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+        $name = 'credit-manager-20260101-000000.dll'
+        $backup = Join-Path $backupDir $name
+        [IO.File]::WriteAllBytes($backup, (New-SyntheticPe -Seed 'older-copy'))
+        Add-CmBackupLedgerEntry -RecordDir $Fixture.Target -BackupName $name -Sha256 (Get-Sha256 -Path $backup)
+        return [pscustomobject]@{ Action = 'restore'; Sha256 = (Get-Sha256 -Path $backup); Answers = @($name, 'low', 'RESTORE', 'STOPPED') }
+    }
+    $sha = Set-SyntheticRelease -Root $Fixture.Root -DllSeed 'release-v1.1.0'
+    $answers = @('v1.1.0', 'low', 'UPDATE', 'STOPPED')
+    if ($Operation -ceq 'create') { $answers = @((Join-Path $Fixture.Target 'credit-manager.dll')) + $answers }
+    return [pscustomobject]@{ Action = 'update'; Sha256 = $sha; Answers = $answers }
+}
+
+foreach ($operation in @('update', 'create', 'restore')) {
+    Check "${operation}: succeeds and never touches the keeper, whatever its state, with or without an open record or journal" {
+        foreach ($shape in $script:keeperShapes.Keys) {
+            foreach ($blocker in $script:keeperBlockers.Keys) {
+                $label = "$shape keeper, ${blocker}: "
+                $f = New-PluginFixture -NoLiveDll:($operation -ceq 'create')
+                & $script:keeperShapes[$shape]
+                $recordText = & $script:keeperBlockers[$blocker] $f
+                $run = Initialize-PluginOperation -Operation $operation -Fixture $f
+                Set-PluginAnswers ($run.Answers + 'STARTED')
+
+                $code = Invoke-PluginAction -Id $run.Action -Fixture $f
+                Expect ($code -eq 0) "${label}exit code $code"
+                $live = Join-Path $f.Target 'credit-manager.dll'
+                Expect ((Get-Sha256 -Path $live) -ceq $run.Sha256) "${label}the DLL was not changed"
+                Expect ($script:m.Answers.Count -eq 0 -and (Test-Event 'pricing')) "${label}the flow did not end at the pricing check"
+                Expect-NoKeeperCalls -Label $label
+                if ($recordText) { Expect ([IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) -ceq $recordText) "${label}the hold record changed" }
+                else { Expect (-not (Test-HoldRecord)) "${label}a hold record was written" }
+            }
+        }
+    }
+
+    Check "${operation}: a failed, canceled or unreachable pricing check exits 3, says how to go back and never touches the keeper" {
+        foreach ($case in @('failed', 'canceled', 'unreachable')) {
+            $f = New-PluginFixture -NoLiveDll:($operation -ceq 'create')
+            $run = Initialize-PluginOperation -Operation $operation -Fixture $f
+            $last = 'STARTED'
+            if ($case -ceq 'failed') { $script:m.PricingResponse = New-PricingResponse -Empty }
+            if ($case -ceq 'canceled') { $last = 'c' }
+            Set-PluginAnswers ($run.Answers + $last)
+
+            $seams = @{}
+            if ($case -ceq 'unreachable') { $seams['Invoke-CreditManagerPricingRequest'] = { throw 'connection refused (synthetic)' } }
+            $script:actionCode = $null
+            $output = @(Invoke-WithSeams -Seams $seams -Body { $script:actionCode = Invoke-PluginAction -Id $run.Action -Fixture $f } *>&1) | Out-String
+            Expect ($script:actionCode -eq 3) "${case}: exit code $script:actionCode"
+            $live = Join-Path $f.Target 'credit-manager.dll'
+            Expect ((Get-Sha256 -Path $live) -ceq $run.Sha256) "${case}: the DLL change did not stand"
+            Expect ($output.Contains('The plugin DLL was changed; Coworker was not touched.')) "${case}: the outcome was not stated"
+            switch ($operation) {
+                'update' {
+                    $backup = @(Get-ChildItem -LiteralPath (Join-Path $f.Target '.backup') -Filter 'credit-manager-*.dll')
+                    Expect ($output.Contains("pick $($backup[0].Name).")) "${case}: the backup to restore was not named"
+                }
+                'create' { Expect ($output.Contains('delete ') -and $output.Contains($live)) "${case}: the new file to delete was not named" }
+                'restore' { Expect ($output.Contains('kept no copy of the DLL it replaced')) "${case}: a backup was promised that does not exist" }
+            }
+            Expect-NoKeeperCalls -Label "${case}: "
+        }
+    }
+}
+
+Check 'resolve: an attempt is resolved with an open hold record and journal, and the keeper is not touched' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    $recordText = Set-HoldRecord -Fixture $f -Fields @{ ActivePath = 'C:\gone\credit-manager.dll' }
+    $script:m.Journal = [pscustomobject]@{ Operation = 'upgrade'; Status = 'in-progress' }
+    $recordPath = Join-Path $f.Target 'credit-manager.swap-record.txt'
+    Write-CmSwapRecord -Path (Get-CmAttemptRecordPath -RecordPath $recordPath) -Operation 'swap' -ActivePath $f.Live `
+        -OriginalSha256 (Get-Sha256 -Path $f.Live) -CandidateSha256 ('c' * 64) -BackupPath '(none)' | Out-Null
+    Set-PluginAnswers @('RESOLVE')
+
+    $code = Invoke-PluginAction -Id 'resolve' -Fixture $f
+    Expect ($code -eq 0) "exit code $code"
+    Expect (-not (Test-Path -LiteralPath (Get-CmAttemptRecordPath -RecordPath $recordPath))) 'attempt file was not cleared'
+    Expect ([IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) -ceq $recordText) 'the hold record changed'
+    Expect-NoKeeperCalls
+}
+
+Check 'a replace failure leaves the attempt visible for resolution and never touches the keeper' {
     $f = New-PluginFixture -LiveSeed 'live-original'
     $liveBefore = Get-Sha256 -Path $f.Live
     [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
@@ -760,347 +855,21 @@ Check 'a replace failure after the hold leaves Coworker held and the attempt vis
     $code = Invoke-PluginAction -Id 'update' -Fixture $f
     Expect ($code -eq 2) "exit code $code"
     Expect ((Get-Sha256 -Path $f.Live) -ceq $liveBefore) 'DLL changed despite a failed replace'
-    Expect ((Test-Event 'hold') -and -not (Test-Event 'start:CPAUsageKeeperCoworker')) 'Coworker was resumed after a failed swap'
+    Expect (-not (Test-Prompted 'STARTED')) 'asked to start CPA after a failed swap'
     Expect (Test-Path -LiteralPath (Get-CmAttemptRecordPath -RecordPath (Join-Path $f.Target 'credit-manager.swap-record.txt')) -PathType Leaf) 'interrupted attempt not left for resolution'
-}
-
-Check 'failing pricing after the swap leaves Coworker held and does not start it' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
-    $script:m.PricingResponse = New-PricingResponse -Empty
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ((Get-Sha256 -Path $f.Live) -ceq $newSha) 'the verified DLL was not installed before the pricing check'
-    Expect ((Test-Event 'pricing') -and -not (Test-Event 'start:CPAUsageKeeperCoworker') -and -not (Test-Event 'verify')) 'Coworker started after a failed pricing check'
-}
-
-Check 'canceling at the start step after the swap leaves Coworker held' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'c')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'Coworker started without a verified CPA'
-}
-
-Check 'a Coworker the operator stopped is neither held nor started' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.ServiceState = 'Stopped'
-    $script:m.StartMode = 'Manual'
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 0) "exit code $code"
-    Expect (-not (Test-Event 'hold') -and -not (Test-Event 'start:CPAUsageKeeperCoworker')) 'an operator-stopped Coworker was changed'
+    Expect-NoKeeperCalls
 }
 
 Check 'the plugin menu exits cleanly on back and refuses invalid choices without any operation' {
     $f = New-PluginFixture -LiveSeed 'live-original'
     Set-PluginAnswers @('3')
-    $code = Invoke-CoworkerCreditMaintenanceMenu -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
+    $code = Invoke-CoworkerCreditMaintenanceMenu -Generation $f.Generation -Layout $f.Layout
     Expect ($code -eq 0) "back exit code $code"
 
     Set-PluginAnswers @('9', '9', '9')
-    $code = Invoke-CoworkerCreditMaintenanceMenu -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
+    $code = Invoke-CoworkerCreditMaintenanceMenu -Generation $f.Generation -Layout $f.Layout
     Expect ($code -eq 0) "invalid-choice exit code $code"
     Expect (-not (Test-Prompted 'UPDATE') -and $script:m.LockEnters -eq 0) 'an invalid menu choice ran an operation'
-}
-
-# --- Resume failures: a held Coworker is re-held and verified stopped --------
-
-function Get-HoldCount {
-    return @($script:m.Events | Where-Object { $_ -ceq 'hold' }).Count
-}
-
-Check 'resume start failure re-holds Coworker, verifies it stopped and returns a failure' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.StartFails = $true
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect ((Get-HoldCount) -eq 2) "hold calls: $(Get-HoldCount)"
-    Expect ($script:m.ServiceState -ceq 'Stopped') "service left $($script:m.ServiceState) after a failed start"
-    Expect (-not (Test-Event 'verify')) 'post-resume verification ran after a failed start'
-}
-
-Check 'failed post-resume verification re-holds Coworker and returns verification-pending' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.VerificationPassed = $false
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ((Get-HoldCount) -eq 2) "hold calls: $(Get-HoldCount)"
-    Expect ($script:m.ServiceState -ceq 'Stopped') "service left $($script:m.ServiceState) after a failed verification"
-}
-
-Check 'a throwing post-resume verification re-holds Coworker and returns a failure' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.VerifyThrows = $true
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect ((Get-HoldCount) -eq 2) "hold calls: $(Get-HoldCount)"
-    Expect ($script:m.ServiceState -ceq 'Stopped') "service left $($script:m.ServiceState) after a throwing verification"
-}
-
-Check 'a failed re-hold is reported as failed and the running service is not claimed held' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.StartFails = $true
-    $script:m.ReholdOutcome = 'hold-failed'
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect ((Get-HoldCount) -eq 2) "hold calls: $(Get-HoldCount)"
-    Expect ($script:m.ServiceState -ceq 'Running') 'the mock did not model the unverified running service'
-    Expect (-not (Test-Event 'verify')) 'verification ran after a failed start'
-}
-
-Check 'a journal that appears during the operator pause stops resume under the reacquired lock' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { $script:m.Journal = [pscustomobject]@{ Operation = 'upgrade' } }
-    }
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'Coworker started despite a journal written during the pause'
-    Expect ((Get-HoldCount) -eq 1 -and $script:m.ServiceState -ceq 'Stopped') 'a journal refusal touched the held service'
-    Expect (Test-Path -LiteralPath (Get-CoworkerPluginHoldIntentPath) -PathType Leaf) 'the hold record was closed despite the refusal'
-}
-
-Check 'a Coworker identity that changes during the operator pause is not started' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"' }
-    }
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'an identity that changed during the pause was started'
-    Expect ((Get-HoldCount) -eq 1 -and $script:m.ServiceState -ceq 'Stopped') 'an untrusted service was touched by the refusal'
-    Expect (Test-Path -LiteralPath (Get-CoworkerPluginHoldIntentPath) -PathType Leaf) 'the hold record was closed despite the refusal'
-}
-
-# --- Hold record: interruption, recovery, tamper, conflicts ------------------
-
-function Set-IntentRecordText {
-    param([string] $Text)
-    [IO.File]::WriteAllText((Get-CoworkerPluginHoldIntentPath), $Text)
-}
-
-function Set-IntentField {
-    param([string] $Name, [string] $Value)
-    $record = [IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) | ConvertFrom-Json
-    $record.$Name = $Value
-    Set-IntentRecordText -Text (ConvertTo-Json -InputObject $record -Depth 4)
-}
-
-function Test-IntentPresent {
-    return (Test-Path -LiteralPath (Get-CoworkerPluginHoldIntentPath) -PathType Leaf)
-}
-
-# An update that holds a running Coworker and stops at the STARTED step, as an operator cancel or a
-# process interruption would. Leaves the hold record open and Coworker held.
-function New-InterruptedHold {
-    param([Parameter(Mandatory)] $Fixture)
-    [void](Set-SyntheticRelease -Root $Fixture.Root -DllSeed 'release-v1.1.0')
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'c')
-    return (Invoke-PluginAction -Id 'update' -Fixture $Fixture)
-}
-
-Check 'the hold record is open during the operator pause and closed after a verified resume' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:intentDuringPause = $false
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { $script:intentDuringPause = Test-IntentPresent }
-    }
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 0) "exit code $code"
-    Expect $script:intentDuringPause 'no hold record was open during the operator pause'
-    Expect (-not (Test-IntentPresent)) 'the hold record survived a verified resume'
-}
-
-Check 'an interrupted hold stays recorded and a later recovery resumes Coworker after fresh consent' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    $code = New-InterruptedHold -Fixture $f
-    Expect ($code -eq 3) "interrupted update exit code $code"
-    Expect (Test-IntentPresent) 'no hold record survived the interruption'
-    Expect ($script:m.ServiceState -ceq 'Stopped') 'Coworker was not held before the interruption'
-
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "recovery exit code $code"
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'recovery did not start Coworker after a passing check'
-    Expect (-not (Test-IntentPresent)) 'the hold record survived a verified recovery'
-}
-
-Check 'a recovery refuses while Coworker runs, prompts nothing and neither starts nor touches it' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.ServiceState = 'Running'
-    $script:m.StartMode = 'Auto'
-    $promptsBefore = $script:m.Prompts.Count
-    Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:m.Prompts.Count -eq $promptsBefore) 'a prompt ran for a refused recovery'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'a running Coworker was restarted by recovery'
-    Expect (Test-IntentPresent) 'the hold record was closed by a refused recovery'
-}
-
-Check 'a tampered, stale or wrong-tag hold record is refused and never starts Coworker' {
-    foreach ($case in @('garbage', 'path', 'tag', 'schema', 'phase')) {
-        $f = New-PluginFixture -LiveSeed 'live-original'
-        [void](New-InterruptedHold -Fixture $f)
-        switch ($case) {
-            'garbage' { Set-IntentRecordText -Text '{ not json' }
-            'path'    { Set-IntentField -Name 'ActivePath' -Value (Join-Path $f.Root 'elsewhere.dll') }
-            'tag'     { Set-IntentField -Name 'KeeperTag' -Value 'v9.9.9' }
-            'schema'  { Set-IntentField -Name 'Schema' -Value '1' }
-            'phase'   { Set-IntentField -Name 'Phase' -Value 'finished' }
-        }
-        Set-PluginAnswers @()
-        $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-        Expect ($code -eq 1) "${case}: exit code $code"
-        Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) "${case}: Coworker started from a refused record"
-        Expect (Test-IntentPresent) "${case}: the refused record was removed"
-    }
-}
-
-Check 'an interrupted swap attempt blocks hold recovery before any prompt' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $attemptPath = (Get-CoworkerCreditPaths -ActivePath $f.Live).AttemptPath
-    [IO.File]::WriteAllText($attemptPath, 'synthetic attempt')
-    $promptsBefore = $script:m.Prompts.Count
-    Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:m.Prompts.Count -eq $promptsBefore) 'a prompt ran while a swap attempt was open'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'recovery started Coworker or closed the record'
-}
-
-Check 'a recovery whose resume fails keeps the record and leaves Coworker held' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.StartFails = $true
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect (Test-IntentPresent) 'the record was closed after a failed resume'
-    Expect ($script:m.ServiceState -ceq 'Stopped' -and $script:m.StartMode -ceq 'Disabled') 'Coworker was not re-held after a failed recovery resume'
-}
-
-Check 'a failed re-hold after a failed recovery resume keeps the record for manual recovery' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.StartFails = $true
-    $script:m.ReholdOutcome = 'hold-failed'
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect (Test-IntentPresent) 'the record was closed although the re-hold was not verified'
-}
-
-Check 'a pricing failure during recovery keeps the record and starts nothing' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.PricingResponse = New-PricingResponse -Empty
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'Coworker started after a failed pricing check'
-    Expect (Test-IntentPresent) 'the record was closed after a failed pricing check'
-}
-
-Check 'an open hold record blocks conflicting operations before any prompt or removal' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $promptsBefore = $script:m.Prompts.Count
-    Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 1) "update exit code $code"
-    Expect ($script:m.Prompts.Count -eq $promptsBefore) 'a conflicting update prompted before the refusal'
-    foreach ($id in @('remove', 'upgrade', 'recover', 'install')) {
-        $code = Invoke-CoworkerMenuAction -Id $id -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
-        Expect ($code -eq 1) "$id exit code $code"
-    }
-    Expect (Test-IntentPresent) 'a conflicting operation closed the record'
-}
-
-Check 'an originally stopped Coworker writes no hold record and recovery has nothing to start' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.ServiceState = 'Stopped'
-    $script:m.StartMode = 'Manual'
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED', 'STARTED')
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 0) "update exit code $code"
-    Expect (-not (Test-IntentPresent)) 'a hold record was written for a stopped Coworker'
-
-    Set-PluginAnswers @()
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "recovery exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and $script:m.ServiceState -ceq 'Stopped') 'an originally stopped Coworker was started'
-}
-
-Check 'an interrupted hold before the first SCM change is completed on typed HOLD and then resumed' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.HoldOutcome = 'hold-failed'
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED')
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "failed hold exit code $code"
-    $record = [IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) | ConvertFrom-Json
-    Expect ($record.Phase -ceq 'holding') "record phase after a failed hold is $($record.Phase)"
-
-    $script:m.HoldOutcome = 'held'
-    Set-PluginAnswers @('HOLD', 'RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "recovery exit code $code"
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'recovery did not resume after completing the hold'
-    Expect (-not (Test-IntentPresent)) 'the record survived a verified resume'
-}
-
-Check 'a live DLL that drifted after the interruption refuses recovery before any prompt or start' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    [IO.File]::WriteAllBytes($f.Live, (New-SyntheticPe -Seed 'drifted-by-hand'))
-    $promptsBefore = $script:m.Prompts.Count
-    Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:m.Prompts.Count -eq $promptsBefore) 'a prompt ran for a drifted DLL'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'drift started Coworker or closed the record'
 }
 
 Check 'an open attempt file refuses update and restore before the tag is asked' {
@@ -1113,330 +882,211 @@ Check 'an open attempt file refuses update and restore before the tag is asked' 
     Expect (-not (Test-Prompted 'release tag')) 'the tag was asked'
 }
 
-Check 'an untrusted Coworker at recovery is refused before consent and is never started' {
+# --- Close-out of a hold record left by an older release ----------------------
+
+Check 'an open hold record blocks Keeper operations before any prompt and points to its close-out' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"'
-    $promptsBefore = $script:m.Prompts.Count
+    $recordText = Set-HoldRecord -Fixture $f
     Set-PluginAnswers @()
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 1) "exit code $code"
-    Expect ($script:m.Prompts.Count -eq $promptsBefore) 'a prompt ran for an untrusted Coworker'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'an untrusted Coworker was started'
+    foreach ($id in @('install', 'remove', 'upgrade', 'recover', 'adopt')) {
+        $script:actionCode = $null
+        $output = @(& { $script:actionCode = Invoke-CoworkerMenuAction -Id $id -Package ([pscustomobject]@{}) -Generation $f.Generation -Layout $f.Layout } *>&1) | Out-String
+        Expect ($script:actionCode -eq 1) "$id exit code $script:actionCode"
+        Expect ($output.Contains('Close out a Coworker hold left by an older release')) "$id did not point to the close-out: $output"
+    }
+    Expect ($script:m.Prompts.Count -eq 0) 'a blocked operation prompted'
+    Expect ([IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) -ceq $recordText) 'a blocked operation changed the record'
 }
 
-Check 'a held record whose service was started by hand asks for typed HOLD and a cancel leaves it untouched' {
+# Each case is a state an older release can leave behind, with what the close-out has to do to it.
+$script:closeOutCases = [ordered]@{
+    'schema 3, running and Disabled'                  = @{ Schema = 3; State = 'Running'; Mode = 'Disabled'; Fields = @{}; Expect = @('keeper:startmode:auto') }
+    'schema 2, stopped and Disabled, delayed start'   = @{ Schema = 2; State = 'Stopped'; Mode = 'Disabled'; Fields = @{ PriorDelayedAutoStart = $true }; Expect = @('keeper:startmode:delayed-auto', 'keeper:start:CPAUsageKeeperCoworker') }
+    'manual start type, stopped and Disabled'         = @{ Schema = 3; State = 'Stopped'; Mode = 'Disabled'; Fields = @{ PriorStartMode = 'Manual' }; Expect = @('keeper:startmode:demand', 'keeper:start:CPAUsageKeeperCoworker') }
+    'start type already set by hand, still stopped'   = @{ Schema = 3; State = 'Stopped'; Mode = 'Manual'; Fields = @{}; Expect = @('keeper:start:CPAUsageKeeperCoworker') }
+    'already running again'                           = @{ Schema = 3; State = 'Running'; Mode = 'Auto'; Fields = @{ Phase = 'resuming' }; Expect = @() }
+    'DLL changed or gone since'                       = @{ Schema = 3; State = 'Running'; Mode = 'Disabled'; Fields = @{ ActivePath = 'C:\gone\credit-manager.dll' }; Expect = @('keeper:startmode:auto') }
+    'record several releases old'                     = @{ Schema = 2; State = 'Stopped'; Mode = 'Disabled'; Fields = @{ KeeperTag = 'v0.0.1' }; Package = ('9' * 64); Expect = @('keeper:startmode:auto', 'keeper:start:CPAUsageKeeperCoworker') }
+    'keeper replaced by this package since'           = @{ Schema = 3; State = 'Running'; Mode = 'Disabled'; Fields = @{ KeeperSha256 = ('1' * 64) }; Expect = @('keeper:startmode:auto') }
+}
+
+foreach ($caseName in $script:closeOutCases.Keys) {
+    Check "close-out: $caseName" {
+        $case = $script:closeOutCases[$caseName]
+        $f = New-PluginFixture -LiveSeed 'live-original'
+        [void](Set-HoldRecord -Fixture $f -Schema $case.Schema -Fields $case.Fields)
+        if ($case.ContainsKey('Package')) { $f.Generation.KeeperSha256 = $case.Package }
+        $script:m.ServiceState = $case.State
+        $script:m.StartMode = $case.Mode
+        $script:m.CpaRunning = $true
+        Set-PluginAnswers @('RESUME')
+
+        $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
+        Expect ($code -eq 0) "exit code $code"
+        $writes = @(Get-KeeperCalls | Where-Object { $_ -like 'keeper:start*' -and $_ -cne 'keeper:startfacts' })
+        Expect (($writes -join ',') -ceq ($case.Expect -join ',')) "service writes: $($writes -join ', ')"
+        Expect ($script:m.ServiceState -ceq 'Running' -and $script:m.StartMode -cne 'Disabled') "service left $($script:m.ServiceState), $($script:m.StartMode)"
+        Expect (-not (Test-HoldRecord)) 'the record was not deleted'
+        Expect (-not (Test-Event 'secret') -and -not (Test-Event 'pricing') -and -not (Test-Event 'cpa-list')) "CPA was consulted: $($script:m.Events -join ', ')"
+    }
+}
+
+$script:refusedCases = [ordered]@{
+    'a foreign service path'       = { $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"' }
+    'a foreign service account'    = { $script:m.Identity.StartName = 'LocalSystem' }
+    'another WinSW'                = { $script:m.Identity.WinSwSha256 = ('2' * 64) }
+    'an unknown keeper hash'       = { $script:m.Identity.KeeperSha256 = ('3' * 64) }
+    'a missing keeper program'     = { $script:m.Identity.KeeperSha256 = '' }
+    'no service'                   = { $script:m.Identity.ServiceFound = $false }
+    'a record for another service' = { param($Fixture) [void](Set-HoldRecord -Fixture $Fixture -Fields @{ ServiceName = 'SomeOtherService' }) }
+    'a damaged record'             = { [IO.File]::WriteAllText((Get-CoworkerPluginHoldIntentPath), '{ not json') }
+    'an unknown schema'            = { param($Fixture) [void](Set-HoldRecord -Fixture $Fixture -Schema 4) }
+    'a record another tool owns'   = { param($Fixture) [void](Set-HoldRecord -Fixture $Fixture -Fields @{ Owner = 'someone' }) }
+    'a Disabled prior start type'  = { param($Fixture) [void](Set-HoldRecord -Fixture $Fixture -Fields @{ PriorStartMode = 'Disabled' }) }
+    'a malformed keeper hash'      = { param($Fixture) [void](Set-HoldRecord -Fixture $Fixture -Fields @{ KeeperSha256 = 'abc' }) }
+    'no delayed-start flag'        = { param($Fixture) [void](Set-HoldRecord -Fixture $Fixture -Fields @{ PriorDelayedAutoStart = $null }) }
+    'an open Keeper journal'       = { $script:m.Journal = [pscustomobject]@{ Operation = 'upgrade'; Status = 'in-progress' } }
+    'an unreadable Keeper journal' = { $script:m.Journal = 'Journal is empty or malformed. (synthetic)' }
+}
+
+Check 'close-out refuses a foreign service, keeper, record or interrupted operation and prints the manual steps' {
+    foreach ($case in $script:refusedCases.Keys) {
+        $f = New-PluginFixture -LiveSeed 'live-original'
+        [void](Set-HoldRecord -Fixture $f)
+        & $script:refusedCases[$case] $f
+        $before = [IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath))
+        $script:m.ServiceState = 'Stopped'
+        $script:m.StartMode = 'Disabled'
+        Set-PluginAnswers @()
+
+        $script:actionCode = $null
+        $output = @(& { $script:actionCode = Invoke-PluginAction -Id 'recover-hold' -Fixture $f } *>&1) | Out-String
+        Expect ($script:actionCode -eq 1) "${case}: exit code $script:actionCode"
+        Expect ($script:m.Prompts.Count -eq 0) "${case}: prompted"
+        Expect ($output.Contains('By hand:') -and $output.Contains((Get-CoworkerPluginHoldIntentPath))) "${case}: no manual steps: $output"
+        if ($case -like '*journal') {
+            Expect ($output.Contains('do not start the service yourself') -and $output.Contains((Get-CoworkerText -Key 'menu.recover'))) "${case}: the steps do not lead to journal recovery"
+        }
+        Expect ($script:m.StartMode -ceq 'Disabled' -and $script:m.ServiceState -ceq 'Stopped') "${case}: the service was changed"
+        Expect ([IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) -ceq $before) "${case}: the record changed"
+    }
+}
+
+Check 'close-out manual steps name the service and the recorded start type' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.ServiceState = 'Running'
+    [void](Set-HoldRecord -Fixture $f -Fields @{ PriorDelayedAutoStart = $true })
+    $script:m.Identity.KeeperSha256 = ('3' * 64)
+    $output = @(Invoke-PluginAction -Id 'recover-hold' -Fixture $f *>&1) | Out-String
+    Expect ($output.Contains('set CPAUsageKeeperCoworker in services.msc to start type Automatic (Delayed Start)')) "steps: $output"
+}
+
+Check 'close-out: a canceled RESUME changes nothing' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    $recordText = Set-HoldRecord -Fixture $f
     $script:m.StartMode = 'Disabled'
-    $holdsBefore = $script:m.HoldCalls
     Set-PluginAnswers @('c')
 
     $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "canceled exit code $code"
-    Expect (Test-Prompted 'HOLD') 'a re-established hold was not confirmed by typed HOLD'
-    Expect ($script:m.HoldCalls -eq $holdsBefore -and $script:m.ServiceState -ceq 'Running') 'the service was changed before the typed HOLD'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'a canceled recovery started Coworker or closed the record'
-}
-
-Check 'a resuming record whose Coworker already runs with its prior mode is verified in place, never started twice' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.StartFails = $true
-    $script:m.ReholdOutcome = 'hold-failed'
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "failed resume exit code $code"
-    $record = [IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) | ConvertFrom-Json
-    Expect ($record.Phase -ceq 'resuming') "record phase after a failed re-hold is $($record.Phase)"
-
-    $script:m.StartFails = $false
-    $script:m.ReholdOutcome = $null
-    $startsBefore = @($script:m.Events | Where-Object { $_ -like 'start:*' }).Count
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "verified-in-place exit code $code"
-    Expect (@($script:m.Events | Where-Object { $_ -like 'start:*' }).Count -eq $startsBefore) 'a running Coworker was started again'
-    Expect (-not (Test-IntentPresent)) 'the record survived a verified in-place resume'
-}
-
-Check 'a resuming record with a stopped Coworker at its prior mode starts it without changing the mode' {
-    $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.StartFails = $true
-    $script:m.ReholdOutcome = 'hold-failed'
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    [void](Invoke-PluginAction -Id 'recover-hold' -Fixture $f)
-
-    $script:m.StartFails = $false
-    $script:m.ReholdOutcome = $null
-    $script:m.ServiceState = 'Stopped'
-    $script:m.StartMode = 'Auto'
-    $modeEventsBefore = @($script:m.Events | Where-Object { $_ -like 'startmode:*' }).Count
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
     Expect ($code -eq 0) "exit code $code"
-    Expect (@($script:m.Events | Where-Object { $_ -like 'startmode:*' }).Count -eq $modeEventsBefore) 'the start type was changed on a prior-mode resume'
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the stopped prior-mode Coworker was not started'
+    Expect ($script:m.StartMode -ceq 'Disabled' -and $script:m.LockEnters -eq 0) 'the service or lock was touched without approval'
+    Expect ([IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) -ceq $recordText) 'the record changed'
 }
 
-Check 'a creation interrupted before the passing check is recovered without any declaration step' {
-    $f = New-PluginFixture -NoLiveDll
-    $target = Join-Path $f.Target 'credit-manager.dll'
-    $newSha = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
-    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'UPDATE', 'STOPPED', 'c')
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 3) "interrupted create exit code $code"
+Check 'close-out: a record, journal or service that changes during the approval is refused under the lock' {
+    foreach ($case in @('record', 'journal', 'service')) {
+        $f = New-PluginFixture -LiveSeed 'live-original'
+        [void](Set-HoldRecord -Fixture $f)
+        $script:m.StartMode = 'Disabled'
+        $script:m.OnLock = {
+            switch ($case) {
+                'record'  { [void](Set-HoldRecord -Fixture $f -Fields @{ PriorStartMode = 'Manual' }) }
+                'journal' { $script:m.Journal = [pscustomobject]@{ Operation = 'upgrade' } }
+                'service' { $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"' }
+            }
+        }
+        Set-PluginAnswers @('RESUME')
 
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "recovery exit code $code"
-    Expect (-not (Test-Prompted 'DECLARE') -and -not (Test-Path -LiteralPath (Join-Path $script:CoworkerAppRoot 'credit-manager-active-path.txt'))) 'recovery asked for or wrote a declaration'
-    Expect ((Get-Sha256 -Path $target) -ceq $newSha) 'the created DLL changed during recovery'
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the creation recovery did not resume Coworker'
+        $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
+        Expect ($code -eq 1) "${case}: exit code $code"
+        Expect ($script:m.StartMode -ceq 'Disabled' -and (Test-HoldRecord)) "${case}: the service was changed or the record deleted"
+        Expect ($script:m.LockDepth -eq 0) "${case}: the lock was left held"
+    }
 }
 
-Check 'a schema-2 hold record from an earlier beta is still recoverable and is rewritten as schema 3' {
-    $f = New-PluginFixture -NoLiveDll
-    $target = Join-Path $f.Target 'credit-manager.dll'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    Set-PluginAnswers @($target, 'v1.1.0', 'low', 'UPDATE', 'STOPPED', 'c')
-    [void](Invoke-PluginAction -Id 'update' -Fixture $f)
+Check 'close-out: a step that fails or does not read back keeps the record and prints the manual steps' {
+    foreach ($case in @('StartFails', 'StartIgnored', 'StartModeIgnored')) {
+        $f = New-PluginFixture -LiveSeed 'live-original'
+        [void](Set-HoldRecord -Fixture $f)
+        $script:m.ServiceState = 'Stopped'
+        $script:m.StartMode = 'Disabled'
+        $script:m[$case] = $true
+        Set-PluginAnswers @('RESUME')
 
-    $intentPath = Get-CoworkerPluginHoldIntentPath
-    $record = Get-Content -LiteralPath $intentPath -Raw | ConvertFrom-Json
-    $legacy = [ordered]@{}
-    foreach ($property in $record.PSObject.Properties) { $legacy[$property.Name] = $property.Value }
-    $legacy['Schema'] = 2
-    $legacy['Binding'] = 'none'
-    $legacy['DeclarationHash'] = 'none'
-    $legacyText = ConvertTo-Json -InputObject $legacy -Depth 4
-    [IO.File]::WriteAllText($intentPath, $legacyText, [Text.UTF8Encoding]::new($false))
-    Expect ((ConvertFrom-CoworkerPluginHoldIntent -Text $legacyText).Operation -ceq 'create') 'a valid schema-2 record was refused'
-    $rewritten = Get-Content -LiteralPath $intentPath -Raw
-    [void](Set-CoworkerPluginHoldPhase -ExpectedText $legacyText -Phase 'resuming')
-    $saved = Get-Content -LiteralPath $intentPath -Raw | ConvertFrom-Json
-    Expect ($saved.Schema -eq 3 -and $null -eq $saved.Binding -and $null -eq $saved.DeclarationHash) 'the next phase write did not save schema 3 without the legacy fields'
-    [IO.File]::WriteAllText($intentPath, $legacyText, [Text.UTF8Encoding]::new($false))
-
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "recovery exit code $code"
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the legacy record did not resume Coworker'
-    Expect (-not (Test-IntentPresent)) 'the legacy record was not closed'
+        $script:actionCode = $null
+        $output = @(& { $script:actionCode = Invoke-PluginAction -Id 'recover-hold' -Fixture $f } *>&1) | Out-String
+        Expect ($script:actionCode -eq 2) "${case}: exit code $script:actionCode"
+        Expect (Test-HoldRecord) "${case}: the record was deleted"
+        Expect ($output.Contains('By hand:')) "${case}: no manual steps"
+    }
 }
 
-# A resuming record whose Coworker already runs with its prior start type, as a failed resume that could
-# not re-hold leaves it. The first recovery attempt fails at the start, and the re-hold is not verified.
-function New-ResumingRunningHold {
+Check 'close-out: offered first in the plugin menu only while a record exists, and nothing to do without one' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](New-InterruptedHold -Fixture $f)
-    $script:m.StartFails = $true
-    $script:m.ReholdOutcome = 'hold-failed'
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "setup exit code $code"
-    $script:m.StartFails = $false
-    $script:m.ReholdOutcome = $null
-    $script:m.Events.Clear()
-    return $f
-}
+    Expect (-not (@(Get-CoworkerCreditMenuActions | ForEach-Object Id) -contains 'recover-hold')) 'offered without a record'
+    Set-PluginAnswers @()
+    Expect ((Invoke-PluginAction -Id 'recover-hold' -Fixture $f) -eq 0) 'no record did not end cleanly'
+    Expect-NoKeeperCalls
 
-function Get-RecordPhase {
-    return ([IO.File]::ReadAllText((Get-CoworkerPluginHoldIntentPath)) | ConvertFrom-Json).Phase
-}
-
-Check 'a resuming record with a partial re-hold (disabled, still running) completes on typed HOLD before resume' {
-    $f = New-ResumingRunningHold
+    [void](Set-HoldRecord -Fixture $f)
     $script:m.StartMode = 'Disabled'
-    Set-PluginAnswers @('HOLD', 'RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "exit code $code"
-    Expect (Test-Prompted 'HOLD') 'the partial re-hold was not confirmed by typed HOLD'
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'Coworker was not resumed after the hold was completed and verified'
-    Expect (-not (Test-IntentPresent)) 'the record survived a verified resume'
+    Set-PluginAnswers @('0', 'RESUME')
+    $code = Invoke-CoworkerCreditMaintenanceMenu -Generation $f.Generation -Layout $f.Layout
+    Expect ($code -eq 0 -and -not (Test-HoldRecord)) "the menu did not close the record (exit code $code)"
 }
 
-Check 'declining the typed HOLD leaves a partial re-hold untouched and starts nothing' {
-    $f = New-ResumingRunningHold
-    $script:m.StartMode = 'Disabled'
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('c')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "canceled exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore -and $script:m.ServiceState -ceq 'Running') 'the service was changed without typed HOLD'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent) -and (Get-RecordPhase) -ceq 'resuming') 'a declined HOLD started Coworker or changed the record'
-}
-
-Check 'a running Coworker whose start check is canceled after RESUME is re-held and reported as held' {
-    $f = New-ResumingRunningHold
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('RESUME', 'low', 'c')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:m.HoldCalls -eq ($holdsBefore + 1)) "re-hold calls: $($script:m.HoldCalls - $holdsBefore)"
-    Expect ($script:m.ServiceState -ceq 'Stopped' -and $script:m.StartMode -ceq 'Disabled') 'a canceled approved recovery left Coworker running'
-    Expect ((Get-RecordPhase) -ceq 'held' -and (Test-IntentPresent)) 'the record did not move to held as evidence'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker')) 'a canceled recovery started Coworker'
-}
-
-Check 'a running Coworker whose pricing fails after RESUME is re-held and the record moves to held' {
-    $f = New-ResumingRunningHold
-    $script:m.PricingResponse = New-PricingResponse -Empty
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:m.ServiceState -ceq 'Stopped' -and $script:m.StartMode -ceq 'Disabled') 'a failed pricing check left Coworker running'
-    Expect ((Get-RecordPhase) -ceq 'held') 'the record did not move to held after the re-hold'
-}
-
-Check 'a running Coworker whose verification fails after RESUME is re-held and the record moves to held' {
-    $f = New-ResumingRunningHold
-    $script:m.VerificationPassed = $false
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect (Test-Event 'verify') 'verification did not run'
-    Expect ($script:m.ServiceState -ceq 'Stopped' -and $script:m.StartMode -ceq 'Disabled') 'a failed verification left Coworker running'
-    Expect ((Get-RecordPhase) -ceq 'held') 'the record did not move to held after the re-hold'
-}
-
-Check 'a running Coworker whose verification throws after RESUME is re-held and reported as a failure' {
-    $f = New-ResumingRunningHold
-    $script:m.VerifyThrows = $true
-    Set-PluginAnswers @('RESUME', 'low', 'STARTED')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect ($script:m.ServiceState -ceq 'Stopped' -and $script:m.StartMode -ceq 'Disabled') 'a throwing verification left Coworker running'
-    Expect ((Get-RecordPhase) -ceq 'held') 'the record did not move to held after the re-hold'
-}
-
-Check 'a DLL that drifted during the operator pause is not re-held and the evidence is kept' {
-    $f = New-ResumingRunningHold
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { [IO.File]::WriteAllBytes($f.Live, (New-SyntheticPe -Seed 'drifted-in-pause')) }
-    }
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('RESUME', 'low', 'c')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore) 'the re-hold mutated the service after drift'
-    Expect ($script:m.ServiceState -ceq 'Running' -and (Get-RecordPhase) -ceq 'resuming' -and (Test-IntentPresent)) 'drift changed the service or dropped the evidence'
-}
-
-Check 'a Coworker whose identity became foreign during the pause is not re-held and the evidence is kept' {
-    $f = New-ResumingRunningHold
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { $script:m.Identity.PathName = '"C:\elsewhere\winsw.exe"' }
-    }
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('RESUME', 'low', 'c')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore) 'a foreign service was mutated by the re-hold'
-    Expect ($script:m.ServiceState -ceq 'Running' -and (Test-IntentPresent)) 'a foreign identity dropped the evidence'
-}
-
-Check 'a cancel at the RESUME approval itself changes nothing for a running Coworker' {
-    $f = New-ResumingRunningHold
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('c')
-
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "canceled exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore -and $script:m.ServiceState -ceq 'Running') 'a declined approval changed the service'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Get-RecordPhase) -ceq 'resuming') 'a declined approval started Coworker or changed the record'
-}
-
-# A held record from an update whose hold failed before the swap: the live DLL is still the original.
-function New-OriginalHoldRecord {
+# The service adapters themselves, with only the Windows commands under them replaced.
+Check 'close-out: the real service adapters read, restore and verify the service' {
     $f = New-PluginFixture -LiveSeed 'live-original'
-    [void](Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0')
-    $script:m.HoldOutcome = 'hold-failed'
-    Set-PluginAnswers @('v1.1.0', 'low', 'UPDATE', 'STOPPED')
-    $code = Invoke-PluginAction -Id 'update' -Fixture $f
-    Expect ($code -eq 2) "setup exit code $code"
-    $script:m.HoldOutcome = 'held'
-    $script:m.Events.Clear()
-    return $f
-}
+    $savedName = $script:CoworkerServiceName
+    $script:CoworkerServiceName = 'CpaCoworkerAbsent-' + [guid]::NewGuid().ToString('N')
+    try {
+        $f.Layout.ServiceName = $script:CoworkerServiceName
+        $winsw = Join-Path $f.Layout.AppRoot $script:ManagerInstalledWinSwName
+        [IO.File]::WriteAllText($winsw, 'synthetic WinSW binary')
+        $keeper = Join-Path $f.Layout.AppRoot $script:ManagerKeeperBinaryName
+        [IO.File]::WriteAllText($keeper, 'synthetic keeper')
+        $f.Generation.KeeperSha256 = Get-Sha256 -Path $keeper
+        [void](Set-HoldRecord -Fixture $f -Fields @{ PriorDelayedAutoStart = $true })
 
-Check 'positive: the reviewed original DLL and the held shape are unchanged through HOLD, RESUME and the resume window' {
-    $f = New-OriginalHoldRecord
-    Set-PluginAnswers @('HOLD', 'RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 0) "exit code $code"
-    Expect (Test-Event 'start:CPAUsageKeeperCoworker') 'the unchanged reviewed state did not resume Coworker'
-    Expect (-not (Test-IntentPresent)) 'the record survived a verified resume'
-}
+        $script:fake = @{ StartMode = 'Disabled'; Delayed = $false; State = 'Stopped' }
+        $seams = @{
+            'sc.exe'          = {
+                $script:m.Events.Add('keeper:sc ' + ($args -join ' '))
+                if ($args -contains 'delayed-auto') { $script:fake.StartMode = 'Auto'; $script:fake.Delayed = $true }
+                $global:LASTEXITCODE = 0
+            }
+            'Get-CimInstance' = {
+                param([string] $ClassName, [string] $Filter)
+                if ($Filter -cne "Name='$($script:CoworkerServiceName)'") { throw "unexpected query $Filter" }
+                [pscustomobject]@{
+                    PathName = ('"' + (Join-Path $script:CoworkerAppRoot $script:ManagerInstalledWinSwName) + '"')
+                    StartName = $script:CoworkerServiceIdentity; StartMode = $script:fake.StartMode; DelayedAutoStart = $script:fake.Delayed
+                }
+            }
+            'Get-Service'     = { param([string] $Name) [pscustomobject]@{ Status = $script:fake.State } }
+            'Start-Service'   = { [CmdletBinding()] param([string] $Name) $script:fake.State = 'Running'; $script:m.Events.Add("keeper:start:$Name") }
+        }
+        foreach ($name in $script:realAdapters.Keys) { $seams[$name] = $script:realAdapters[$name] }
+        Set-PluginAnswers @('RESUME')
 
-Check 'regression: the original DLL that becomes the candidate during the STARTED prompt is refused by the resume window with no SCM change' {
-    $f = New-OriginalHoldRecord
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { [IO.File]::WriteAllBytes($f.Live, (New-SyntheticPe -Seed 'release-v1.1.0')) }
+        $script:actionCode = $null
+        Invoke-WithSeams -Seams $seams -Body { $script:actionCode = Invoke-PluginAction -Id 'recover-hold' -Fixture $f }
+        Expect ($script:actionCode -eq 0) "exit code $script:actionCode"
+        $calls = (Get-KeeperCalls) -join ';'
+        Expect ($calls -ceq "keeper:sc config $($script:CoworkerServiceName) start= delayed-auto;keeper:start:$($script:CoworkerServiceName)") "calls: $calls"
+        Expect (-not (Test-HoldRecord)) 'the record was not deleted'
     }
-    Set-PluginAnswers @('HOLD', 'RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and -not (Test-Event 'verify')) 'Coworker was started or verified after the DLL changed'
-    Expect (-not (Test-Event 'startmode:auto')) 'the start type was changed after the DLL changed'
-    Expect ($script:m.ServiceState -ceq 'Stopped' -and $script:m.StartMode -ceq 'Disabled') 'the service was changed after the DLL changed'
-    Expect ((Get-RecordPhase) -ceq 'held' -and (Test-IntentPresent)) 'the evidence was lost'
-}
-
-Check 'regression: the original DLL that becomes the candidate during the HOLD prompt is refused before any hold' {
-    $f = New-OriginalHoldRecord
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*HOLD*') { [IO.File]::WriteAllBytes($f.Live, (New-SyntheticPe -Seed 'release-v1.1.0')) }
-    }
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('HOLD', 'RESUME', 'low', 'STARTED')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 2) "exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore) 'the hold changed the service after the reviewed DLL changed'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Get-RecordPhase) -ceq 'holding') 'the record or service moved after drift'
-}
-
-Check 'regression: the candidate that becomes the original during the STARTED prompt is not re-held on cancel' {
-    $f = New-ResumingRunningHold
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { [IO.File]::WriteAllBytes($f.Live, (New-SyntheticPe -Seed 'live-original')) }
-    }
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('RESUME', 'low', 'c')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore) 'the abort re-held a service after the reviewed DLL changed'
-    Expect ($script:m.ServiceState -ceq 'Running' -and (Get-RecordPhase) -ceq 'resuming' -and (Test-IntentPresent)) 'the unproven state was changed or the evidence lost'
-}
-
-Check 'regression: a running shape changed by hand during the STARTED prompt is not re-held on cancel' {
-    $f = New-ResumingRunningHold
-    $script:m.OnAnswer = {
-        param([string] $Prompt)
-        if ($Prompt -clike '*STARTED*') { $script:m.ServiceState = 'Stopped' }
-    }
-    $holdsBefore = $script:m.HoldCalls
-    Set-PluginAnswers @('RESUME', 'low', 'c')
-    $code = Invoke-PluginAction -Id 'recover-hold' -Fixture $f
-    Expect ($code -eq 3) "exit code $code"
-    Expect ($script:m.HoldCalls -eq $holdsBefore -and $script:m.ServiceState -ceq 'Stopped') 'the re-hold changed a shape it did not review'
-    Expect (-not (Test-Event 'start:CPAUsageKeeperCoworker') -and (Test-IntentPresent)) 'the unreviewed shape was started or the evidence lost'
+    finally { $script:CoworkerServiceName = $savedName }
 }
 
 foreach ($root in $script:tempRoots) {
@@ -1445,7 +1095,7 @@ foreach ($root in $script:tempRoots) {
 Check 'a Persian digit or an overflowing number in the plugin menu is refused and re-asked, never a crash' {
     $f = New-PluginFixture -LiveSeed 'live-original'
     Set-PluginAnswers @('99999999999', [string][char]0x06F1, '3')
-    $code = Invoke-CoworkerCreditMaintenanceMenu -Package $script:m.Package -Generation $f.Generation -Layout $f.Layout
+    $code = Invoke-CoworkerCreditMaintenanceMenu -Generation $f.Generation -Layout $f.Layout
     Expect ($code -eq 0) "exit code $code"
     Expect ($script:m.Answers.Count -eq 0 -and $script:m.LockEnters -eq 0) 'the invalid numbers were not re-asked cleanly'
 }

@@ -374,13 +374,14 @@ function Complete-CoworkerJournal {
 # the journal is never rewritten beyond a hold record. Every failure is reported as
 # hold-failed; nothing is swallowed.
 function New-CoworkerHoldOps {
-    $serviceName = $script:CoworkerServiceName
+    # These blocks run after this function has returned, so they read script scope, never a local here.
+    # GetNewClosure is no answer: a closure sees neither the script's functions nor its $script: values.
     return @{
         SetStartMode    = { Set-CoworkerServiceStartMode -ScStartMode 'disabled' }
-        StopService     = { Stop-Service -Name $serviceName -Force -ErrorAction Stop }
+        StopService     = { Stop-Service -Name $script:CoworkerServiceName -Force -ErrorAction Stop }
         GetServiceState = {
-            $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
-            if (-not $svc) { throw "Service $serviceName configuration is unreadable." }
+            $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($script:CoworkerServiceName)'" -ErrorAction Stop
+            if (-not $svc) { throw "Service $($script:CoworkerServiceName) configuration is unreadable." }
             [pscustomobject]@{ StartMode = [string]$svc.StartMode; State = [string]$svc.State }
         }
     }

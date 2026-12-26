@@ -356,8 +356,6 @@ $script:CoworkerTextCatalog = @{
     'maint.inventoryMismatch' = @{ fa = 'فایل‌های نصب‌شده با بستهٔ تأییدشده برابر نیستند: {0}'; en = 'Installed files do not match the verified package: {0}' }
     'maint.recoveryNoProvenance' = @{ fa = 'نقطهٔ بازیابی پوشهٔ scripts-backup ندارد؛ بازگردانی رد شد.'; en = 'The recovery point has no scripts-backup folder; restore is refused.' }
     'maint.recoveryTampered' = @{ fa = 'فایل‌های نقطهٔ بازیابی با ZIP منبع برابر نیستند: {0}'; en = 'Recovery point files do not match the source ZIP: {0}' }
-    'maint.held'       = @{ fa = 'سرویس متوقف و غیرفعال نگه داشته شد و شروع نشد.'; en = 'The service is held stopped and disabled; it was not started.' }
-    'maint.holdFailed' = @{ fa = 'نگه‌داشتن سرویس تأیید نشد: {0}. سرویس را دستی متوقف و غیرفعال کنید.'; en = 'Holding the service could not be verified: {0}. Stop and disable the service by hand.' }
     'maint.upgradeQ'   = @{ fa = 'برای ارتقا «UPGRADE» را تایپ کنید، یا «c» برای لغو'; en = "Type 'UPGRADE' to upgrade, or 'c' to cancel" }
     'maint.upgradeDone' = @{ fa = 'ارتقا انجام شد و بررسی‌های خودکار گذشتند. تأییدهای خارجی هنوز در انتظار هستند.'; en = 'Upgrade completed and automated checks passed. External acceptance checks remain pending.' }
     'maint.upgradeWarnings' = @{ fa = 'هشدارهای ارتقا:'; en = 'Warnings from the upgrade:' }
@@ -424,8 +422,8 @@ $script:CoworkerTextCatalog = @{
     'plugin.label.stay'    = @{ fa = 'چه تغییر نمی‌کند'; en = 'What does not change' }
     'plugin.label.check'   = @{ fa = 'موفقیت چگونه بررسی می‌شود'; en = 'How success is checked' }
     'plugin.label.recover' = @{ fa = 'بازیابی'; en = 'Recovery' }
-    'plugin.downtime.stay'  = @{ fa = 'تنظیمات CPA، کلید مدیریت، داده‌های Coworker و افزونه‌های دیگر دست‌نخورده می‌مانند؛ فقط همین فایل DLL عوض می‌شود.'; en = 'CPA settings, the management key, Coworker data and other plugins stay untouched; only this DLL file changes.' }
-    'plugin.downtime.check' = @{ fa = 'پس از شروع دستی CPA، سلامت و pricing/effective بررسی می‌شود. Coworker فقط در صورت گذشتن بررسی‌ها و اگر نگه داشته شده بود، دوباره شروع می‌شود.'; en = 'After CPA is started by hand, health and pricing/effective are checked. Coworker resumes only if the checks pass and it was held.' }
+    'plugin.downtime.stay'     = @{ fa = 'تنظیمات CPA، کلید مدیریت، Keeper اشتراکی و داده‌هایش و افزونه‌های دیگر دست‌نخورده می‌مانند؛ فقط همین فایل DLL تغییر می‌کند.'; en = 'CPA settings, the management key, the Coworker keeper and its data, and other plugins stay untouched; only this DLL file changes.' }
+    'plugin.downtime.check'    = @{ fa = 'پس از اجرای دستی CPA، مسیر pricing/effective بررسی می‌شود. Coworker متوقف یا شروع نمی‌شود.'; en = 'After CPA is started by hand, pricing/effective is checked. Coworker is not stopped or started.' }
     'plugin.update.why'     = @{ fa = 'CPA باید برچسب درخواستی Credit Manager را بارگذاری کند.'; en = 'CPA must load the requested Credit Manager release.' }
     'plugin.update.what'    = @{ fa = 'DLL فعال با فایل تأییدشدهٔ آن برچسب جایگزین می‌شود؛ نسخهٔ قبلی در پوشهٔ .backup می‌ماند و در دفتر ثبت می‌شود.'; en = 'The live DLL is replaced by the verified file of that tag; the previous DLL stays in .backup and is recorded in the ledger.' }
     'plugin.update.recover' = @{ fa = 'نسخهٔ قبلی را می‌توان با گزینهٔ بازگردانی از دفتر برگرداند؛ فقط نسخه‌های ثبت‌شده در دفتر پذیرفته می‌شوند.'; en = 'The previous copy can be restored with the ledger restore option; only backups recorded in the ledger are accepted.' }
@@ -456,10 +454,9 @@ $script:CoworkerTextCatalog = @{
     'plugin.tagInvalid'         = @{ fa = 'برچسب نسخه نامعتبر است: {0}'; en = 'Invalid release tag: {0}' }
     'plugin.legacyDeclarationRemoved' = @{ fa = 'فایل قدیمی اعلام مسیر DLL پاک شد؛ مسیر اکنون در هر اجرا یافته می‌شود.'; en = 'The old saved-DLL-path file was removed; the path is now resolved on every run.' }
     'plugin.tagPrompt'      = @{ fa = 'برچسب نسخهٔ Credit Manager (مثلاً v1.10.2)'; en = 'Credit Manager release tag (for example v1.10.2)' }
-    'plugin.coworkerUntrusted' = @{ fa = 'Coworker نصب‌شده با بستهٔ تأییدشده برابر نیست و نمی‌توان آن را امن نگه داشت. هیچ تغییری داده نشد.'; en = 'The installed Coworker does not match the verified package, so it cannot be held safely. Nothing was changed.' }
     'plugin.candidateLine'  = @{ fa = '  نسخهٔ آماده‌شده (sha256): {0}'; en = '  Staged candidate (sha256): {0}' }
     'plugin.liveLine'       = @{ fa = '  DLL فعال (sha256): {0}'; en = '  Live DLL (sha256): {0}' }
-    'plugin.noChange'       = @{ fa = 'DLL فعال از نظر بایت‌ها با نسخهٔ درخواستی برابر است. هیچ پشتیبانی گرفته، متوقف، نگه‌داشته یا نوشته نشد.'; en = 'The live DLL is byte-identical to the requested build. Nothing was backed up, stopped, held or written.' }
+    'plugin.noChange'          = @{ fa = 'DLL فعال دقیقاً همان نسخهٔ درخواستی است. چیزی پشتیبان‌گیری، متوقف یا نوشته نشد.'; en = 'The live DLL is byte-identical to the requested build. Nothing was backed up, stopped or written.' }
     'plugin.updateQ'        = @{ fa = 'برای ادامه «UPDATE» را تایپ کنید، یا «c» برای لغو'; en = "Type 'UPDATE' to continue, or 'c' to cancel" }
     'plugin.restoreQ'       = @{ fa = 'برای بازگردانی «RESTORE» را تایپ کنید، یا «c» برای لغو'; en = "Type 'RESTORE' to restore, or 'c' to cancel" }
     'plugin.resolveQ'       = @{ fa = 'برای رفع تلاش «RESOLVE» را تایپ کنید، یا «c» برای لغو'; en = "Type 'RESOLVE' to resolve, or 'c' to cancel" }
@@ -468,42 +465,34 @@ $script:CoworkerTextCatalog = @{
     'plugin.restorePrompt'  = @{ fa = 'نام دقیق نسخهٔ پشتیبان را از فهرست وارد کنید'; en = 'Enter the exact backup name from the list' }
     'plugin.backupTampered' = @{ fa = 'فایل نسخهٔ پشتیبان با هش ثبت‌شده در دفتر برابر نیست؛ بازگردانی انجام نمی‌شود.'; en = 'The backup file does not match its hash recorded in the ledger; nothing is restored.' }
     'plugin.restoreNotLedger' = @{ fa = 'این نام در دفتر ثبت نشده است؛ بازگردانی انجام نمی‌شود.'; en = 'This name is not recorded in the ledger; nothing is restored.' }
-    'plugin.holdNote'       = @{ fa = 'Coworker تأییدشده و در حال اجراست؛ برای مدت تغییر متوقف و شروع خودکارش غیرفعال می‌شود و فقط پس از بررسی موفق دوباره شروع می‌شود.'; en = 'The verified running Coworker is stopped and its start type disabled for this change. It starts again only after a passing check.' }
-    'plugin.holdNone'       = @{ fa = 'Coworker در حال اجرا نیست یا نصب نشده است؛ نیازی به نگه‌داشتن نیست.'; en = 'Coworker is not running or not installed; no hold is needed.' }
     'plugin.stopPrompt'     = @{ fa = 'CPA را کامل و دستی متوقف کنید. این ابزار CPA را هرگز متوقف یا شروع نمی‌کند.'; en = 'Stop CPA completely by hand. This tool never stops or starts CPA.' }
     'plugin.stoppedQ'       = @{ fa = 'پس از توقف کامل CPA «STOPPED» را تایپ کنید، یا «c» برای لغو'; en = "Type 'STOPPED' after CPA is fully stopped, or 'c' to cancel" }
     'plugin.startPrompt'    = @{ fa = 'CPA را دستی شروع کنید.'; en = 'Start CPA by hand.' }
-    'plugin.startedQ'       = @{ fa = 'پس از اجرای CPA «STARTED» را تایپ کنید؛ «c» یعنی بررسی انجام نمی‌شود و Coworker نگه داشته می‌ماند'; en = "Type 'STARTED' once CPA is running; 'c' skips the check and leaves Coworker held" }
-    'plugin.holdFailed'     = @{ fa = 'نگه‌داشتن Coworker تأیید نشد. DLL تغییر نکرد. وضعیت سرویس Coworker را بررسی کنید.'; en = 'Holding Coworker could not be verified. The DLL was not changed. Check the Coworker service state.' }
+    'plugin.startedQ'          = @{ fa = 'پس از اجرای CPA «STARTED» را تایپ کنید؛ «c» یعنی بررسی انجام نمی‌شود'; en = "Type 'STARTED' once CPA is running; 'c' skips the check" }
     'plugin.done'           = @{ fa = 'تغییر انجام شد. پشتیبان: {0}'; en = 'Change applied. Backup: {0}' }
-    'plugin.failedAfter'    = @{ fa = 'بعد از شروع تغییر متوقف شد: {0}. وضعیت و رکورد جایگزینی را بررسی کنید؛ اگر Coworker نگه داشته شده، همچنان متوقف است.'; en = 'Stopped after the change started: {0}. Check status and the swap record; if Coworker was held it stays held.' }
-    'plugin.heldUnverified' = @{ fa = 'تغییر انجام شده اما بررسی پس از شروع CPA انجام نشد؛ اگر Coworker نگه داشته شده، همچنان نگه داشته است.'; en = 'The change is in place but CPA was not verified after start; Coworker stays held if it was held.' }
-    'plugin.heldPricing'    = @{ fa = 'بررسی pricing/effective ناموفق بود؛ Coworker شروع نمی‌شود. CPA را اصلاح و بررسی را دوباره اجرا کنید.'; en = 'The pricing/effective check failed; Coworker is not started. Fix CPA and run the check again.' }
-    'plugin.reheld'         = @{ fa = 'Coworker دوباره متوقف و نوع شروعش غیرفعال و تأیید شد؛ هیچ شروعی انجام نمی‌شود.'; en = 'Coworker was re-held: stopped and start type disabled, verified. It is not started.' }
-    'plugin.reholdFailed'   = @{ fa = 'نگه‌داشتن دوبارهٔ Coworker تأیید نشد. سرویس را دستی متوقف و غیرفعال کنید. نوع شروع پیش از تغییر: {0}'; en = 'Re-holding Coworker could not be verified. Stop and disable the service by hand. Start type before the change: {0}' }
-    'plugin.resumed'        = @{ fa = 'Coworker پس از گذشتن بررسی‌ها دوباره شروع شد.'; en = 'Coworker started again after the checks passed.' }
-    'plugin.resumeFailed'   = @{ fa = 'شروع دوبارهٔ Coworker پس از بررسی موفق ناتمام ماند: {0}'; en = 'Starting Coworker again after the passing check did not complete: {0}' }
-    'plugin.sub.recover-hold'   = @{ fa = 'ادامهٔ Coworker نگه‌داشته‌شده پس از وقفه (بازیابی نگه‌داشت)'; en = 'Resume a held Coworker after an interruption (hold recovery)' }
-    'plugin.recover-hold.why'   = @{ fa = 'Coworker هنوز نگه داشته شده و یک عملیات افزونه آن را باز گذاشته است.'; en = 'Coworker is still held by an open plugin operation.' }
-    'plugin.recover-hold.what'  = @{ fa = 'پیش از هر تغییر، بسته، سرویس، مسیر و فایل DLL زنده دوباره بررسی می‌شوند. اگر نگه‌داشت کامل نشده، با تایپ HOLD کامل می‌شود. سپس CPA دستی شروع می‌شود، قیمت‌گذاری باید بگذرد و Coworker با نوع شروع ثبت‌شده اجرا می‌شود؛ اگر Coworker از پیش در حال اجرا باشد، فقط تأیید می‌شود.'; en = 'Before any change, package, service, path and live DLL are proven again. An incomplete hold is completed after typed HOLD. Then CPA is started by hand, pricing must pass, and Coworker starts with its recorded start type; a Coworker already running is verified in place.' }
-    'plugin.recover-hold.recover' = @{ fa = 'اگر یکی از بررسی‌ها نگذرد، Coworker دوباره نگه داشته می‌شود و ثبت باز می‌ماند تا تلاش بعدی. هیچ‌گاه سرویسی که پیش از عملیات متوقف بوده شروع نمی‌شود.'; en = 'If a check fails, Coworker is held again and the record stays open for another attempt. A Coworker that was stopped before the operation is never started.' }
-    'plugin.completeHoldQ'      = @{ fa = 'برای کامل‌کردن و تأیید نگه‌داشت «HOLD» را تایپ کنید، یا «c» برای لغو'; en = "Type 'HOLD' to complete and verify the hold, or 'c' to cancel" }
-    'plugin.holdLiveDrift'      = @{ fa = 'DLL زنده نه با نسخهٔ اصلی و نه با نسخهٔ کاندید ثبت‌شده برابر است؛ هیچ شروعی انجام نشد.'; en = 'The live DLL is neither the original nor the candidate the record names; nothing was started.' }
-    'plugin.recoverOriginal'    = @{ fa = 'DLL زنده هنوز نسخهٔ اصلی است و تغییر اعمال نشده است؛ Coworker با همین DLL ادامه می‌یابد.'; en = 'The live DLL is still the original; the change was not applied, and Coworker resumes with this DLL.' }
-    'plugin.resumeWarnRunning'  = @{ fa = 'هشدار: Coworker هم‌اکنون در حال اجراست. اگر این عملیات پیش از تأیید شدن لغو یا ناموفق شود، Coworker دوباره متوقف و غیرفعال نگه داشته می‌شود.'; en = 'Warning: Coworker is running now. If this operation is canceled or fails before it is verified, Coworker will be stopped and disabled again.' }
-    'plugin.notProvenHeld'      = @{ fa = 'نگه‌داشتن Coworker تأیید نشده است. سرویس را دستی بررسی کنید، آن را متوقف و غیرفعال کنید. ثبت باز می‌ماند.'; en = 'Holding Coworker is not proven. Check the service by hand, stop it and disable it; the record stays open.' }
+    'plugin.failedAfter'       = @{ fa = 'پس از شروع تغییر متوقف شد: {0}. وضعیت و رکورد تعویض را بررسی کنید. Coworker دست‌نخورده است.'; en = 'Stopped after the change started: {0}. Check status and the swap record. Coworker was not touched.' }
+    'plugin.pricingFailed'     = @{ fa = 'بررسی pricing/effective نگذشت. DLL افزونه تغییر کرده است؛ Coworker دست‌نخورده است.'; en = 'The pricing/effective check did not pass. The plugin DLL was changed; Coworker was not touched.' }
+    'plugin.goBack.update'     = @{ fa = 'برای برگشت: CPA را متوقف کنید، «بازگرداندن پشتیبان» را در نگه‌داری افزونه انتخاب کنید و {0} را بردارید.'; en = 'To go back: stop CPA, choose the ledger restore in plugin maintenance and pick {0}.' }
+    'plugin.goBack.create'     = @{ fa = 'DLL قبلی وجود نداشت تا بازگردانده شود. برای برگشت، CPA را متوقف کنید و {0} را حذف کنید.'; en = 'There was no earlier DLL to restore. To go back, stop CPA and delete {0}.' }
+    'plugin.goBack.restore'    = @{ fa = 'این بازگردانی از DLL جایگزین‌شده نسخه‌ای نگه نداشت. CPA را درست کنید و بررسی قیمت‌گذاری را از منوی اصلی اجرا کنید، یا پشتیبان یا نسخهٔ دیگری نصب کنید.'; en = 'This restore kept no copy of the DLL it replaced. Fix CPA and run the pricing check from the main menu, or put another backup or release in place.' }
+    'plugin.sub.recover-hold'  = @{ fa = 'بستن نگه‌داشت Coworker که نسخهٔ قدیمی‌تر جا گذاشته'; en = 'Close out a Coworker hold left by an older release' }
+    'plugin.recover-hold.why'  = @{ fa = 'یک عملیات افزونه در نسخه‌ای قدیمی‌تر رکورد نگه‌داشت Coworker جا گذاشته است. اکنون نگه‌داری افزونه Coworker را متوقف نمی‌کند.'; en = "An older release's plugin operation left a Coworker hold record. Plugin maintenance no longer stops Coworker." }
+    'plugin.recover-hold.what' = @{ fa = 'پس از تایپ RESUME، اگر سرویس Disabled باشد نوع شروع ثبت‌شده برمی‌گردد، اگر متوقف باشد شروع می‌شود، هر دو دوباره خوانده می‌شوند و رکورد حذف می‌شود. CPA و افزونه بررسی نمی‌شوند.'; en = 'After typed RESUME the recorded start type is restored if the service is Disabled, the service is started if stopped, both are read back and the record is deleted. CPA and the plugin are not checked.' }
+    'plugin.recover-hold.recover' = @{ fa = 'اگر یک بررسی یا گام نگذرد، رکورد می‌ماند و گام‌های دستی نشان داده می‌شوند.'; en = 'If a check or a step fails, the record stays and the manual steps are shown.' }
     'plugin.recoverQ'           = @{ fa = 'برای ادامه «RESUME» را تایپ کنید، یا «c» برای لغو'; en = "Type 'RESUME' to continue, or 'c' to cancel" }
-    'plugin.noHoldIntent'       = @{ fa = 'هیچ نگه‌داشت بازنشده‌ای ثبت نشده است.'; en = 'No unresolved hold is recorded.' }
-    'plugin.holdIntentInvalid'  = @{ fa = 'ثبت نگه‌داشت Coworker خراب یا ناسازگار است؛ Coworker شروع نشد. ثبت را فقط پس از بررسی دستی حذف کنید.'; en = 'The Coworker hold record is damaged or incompatible; Coworker was not started. Remove the record only after a manual check.' }
-    'plugin.holdIntentExists'   = @{ fa = 'یک ثبت نگه‌داشت باز از قبل وجود دارد؛ ابتدا آن را بازیابی کنید.'; en = 'An open hold record already exists; recover it first.' }
-    'plugin.holdIntentChanged'  = @{ fa = 'ثبت نگه‌داشت بین بازبینی و قفل تغییر کرد؛ Coworker شروع نشد.'; en = 'The hold record changed after review; Coworker was not started.' }
-    'plugin.holdIntentNotCleared' = @{ fa = 'ثبت نگه‌داشت پس از بررسی موفق پاک نشد؛ Coworker دوباره نگه داشته شد.'; en = 'The hold record could not be cleared after a passing check; Coworker was held again.' }
-    'plugin.holdIntentKept'     = @{ fa = 'ثبت نگه‌داشت باز می‌ماند تا از منوی افزونه بازیابی شود.'; en = 'The hold record stays open; recover it from the plugin menu.' }
-    'plugin.holdStale'          = @{ fa = 'ثبت نگه‌داشت با برچسب Keeper یا سرویس نمی‌خواند؛ Coworker شروع نشد.'; en = 'The hold record does not match the Keeper tag or service; Coworker was not started.' }
-    'plugin.holdStateChanged'   = @{ fa = 'Coworker مطابق ثبت، متوقف و غیرفعال نیست؛ هیچ شروعی انجام نشد.'; en = 'Coworker is not stopped and disabled as recorded; nothing was started.' }
-    'plugin.holdUnresolved'     = @{ fa = 'یک نگه‌داشت افزونه باز است. ابتدا آن را از منوی افزونه بازیابی کنید.'; en = 'A plugin hold is still open. Recover it from the plugin menu first.' }
+    'plugin.noHoldIntent'      = @{ fa = 'هیچ رکورد نگه‌داشتی وجود ندارد.'; en = 'No hold record exists.' }
+    'plugin.holdIntentInvalid' = @{ fa = 'رکورد نگه‌داشت Coworker خراب است یا این ابزار آن را ننوشته است.'; en = 'The Coworker hold record is damaged or was not written by this tool.' }
+    'plugin.holdIntentChanged' = @{ fa = 'رکورد نگه‌داشت پس از بررسی تغییر کرد.'; en = 'The hold record changed after review.' }
+    'plugin.holdIntentNotCleared' = @{ fa = 'رکورد نگه‌داشت حذف نشد.'; en = 'The hold record could not be deleted.' }
+    'plugin.holdUnresolved'    = @{ fa = 'رکورد نگه‌داشت افزونه از نسخه‌ای قدیمی‌تر باز است. ابتدا «{0}» و سپس «{1}» را انتخاب کنید.'; en = "A plugin hold record from an older release is still open. First choose '{0}', then '{1}'." }
+    'plugin.closeJournal'      = @{ fa = 'یک عملیات Keeper ناتمام است.'; en = 'A Keeper operation is interrupted.' }
+    'plugin.closeUntrusted'    = @{ fa = 'سرویس Coworker آن سرویسی نیست که انتظار می‌رود ({0}).'; en = 'The Coworker service is not the expected one ({0}).' }
+    'plugin.closeFailed'       = @{ fa = 'بستن رکورد کامل نشد: {0}. رکورد می‌ماند.'; en = 'Closing the record did not complete: {0}. The record stays.' }
+    'plugin.closed'            = @{ fa = 'رکورد بسته شد. Coworker در حال اجراست.'; en = 'The record is closed. Coworker is running.' }
+    'plugin.manual'            = @{ fa = 'دستی: پس از اطمینان از اینکه سرویس و فایل‌هایش همان‌هایی هستند که انتظار دارید، در services.msc نوع شروع سرویس {0} را روی {1} بگذارید، آن را شروع کنید و سپس فایل {2} را حذف کنید. اگر سرویس دیگر وجود ندارد، فقط همان فایل را حذف کنید.'; en = 'By hand: after checking that the service and its files are the ones you expect, set {0} in services.msc to start type {1}, start it, then delete {2}. If the service no longer exists, only delete that file.' }
+    'plugin.manualJournal'     = @{ fa = 'دستی: سرویس را خودتان شروع نکنید. فایل {0} را حذف کنید و سپس «{1}» را از منوی اصلی انتخاب کنید.'; en = "By hand: do not start the service yourself. Delete {0}, then choose '{1}' in the main menu." }
+    'plugin.startTypeUnknown'  = @{ fa = 'همان نوعی که پیش از عملیات افزونه داشت (نصب‌کننده Automatic می‌گذارد)'; en = 'it had before the plugin operation (the installer sets Automatic)' }
     'plugin.recoverAttempt'     = @{ fa = 'یک تلاش ناتمام جایگزینی DLL باز است؛ ابتدا آن را رفع کنید.'; en = 'An interrupted DLL swap attempt is open; resolve it first.' }
-    'plugin.notHeld'        = @{ fa = 'Coworker نگه‌داشته نشده بود؛ چیزی شروع نشد.'; en = 'Coworker was not held; nothing was started.' }
     'plugin.noAttempt'      = @{ fa = 'تلاش ناتمامی وجود ندارد.'; en = 'No interrupted attempt exists.' }
     'plugin.attemptPath'    = @{ fa = 'تلاش ناتمام به مسیر دیگری اشاره دارد؛ هیچ تغییری داده نشد.'; en = 'The interrupted attempt names a different path; nothing was changed.' }
     'plugin.attemptUnknown' = @{ fa = 'DLL زنده نه با نسخهٔ هدف و نه با نسخهٔ قبلی برابر است؛ تلاش نگه داشته شد و هیچ تغییری داده نشد.'; en = 'The live DLL matches neither the attempted candidate nor the original; the attempt is kept and nothing was changed.' }
@@ -526,6 +515,11 @@ function Get-CoworkerText {
     $template = if ($Language -ceq 'fa' -and $entry.ContainsKey('fa') -and $entry['fa']) { [string]$entry['fa'] } else { [string]$entry['en'] }
     if (-not $template) { throw "Message '$Key' has no English text." }
     if (@($Arguments).Count -eq 0) { return $template }
+    # The inner message may be in the other language (the Install and Upgrade scripts throw English).
+    if ($Key -cin @('install.refused', 'maint.refused', 'remove.refused') -and
+        [string]$Arguments[0] -match 'nothing was changed|no change was made|هیچ تغییری (داده|انجام) نشد') {
+        $template = $template.Substring(0, $template.IndexOf('{0}') + 3)
+    }
     return [string]::Format([Globalization.CultureInfo]::InvariantCulture, $template, [object[]]$Arguments)
 }
 
@@ -2400,30 +2394,6 @@ function Invoke-CoworkerLockedWrite {
     }
 }
 
-# Holds the service stopped and disabled, without a journal, when the running generation cannot be
-# trusted. Each step is read back; nothing is started.
-function Invoke-CoworkerServiceHold {
-    param([hashtable] $Ops = $null)
-    if ($null -eq $Ops) { $Ops = New-CoworkerHoldOps }
-    $problems = [System.Collections.Generic.List[string]]::new()
-    try { & $Ops.SetStartMode 'disabled' }
-    catch { $problems.Add("startup type not disabled ($($_.Exception.Message))") }
-    try { & $Ops.StopService }
-    catch { $problems.Add("stop failed ($($_.Exception.Message))") }
-    try {
-        $observed = & $Ops.GetServiceState
-        if ([string]$observed.State -cne 'Stopped') { $problems.Add("service reads '$($observed.State)'") }
-        if ([string]$observed.StartMode -cne 'Disabled') { $problems.Add("startup reads '$($observed.StartMode)'") }
-    }
-    catch { $problems.Add("state unreadable ($($_.Exception.Message))") }
-    if ($problems.Count -eq 0) {
-        Write-CoworkerText -Key 'maint.held' -Color 'Yellow'
-        return 'held'
-    }
-    Write-CoworkerText -Key 'maint.holdFailed' -Arguments @((Get-CoworkerSanitizedText -Text ($problems -join '; '))) -Color 'Red'
-    return 'hold-failed'
-}
-
 function Get-CoworkerUpgradeFingerprint {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Release,
@@ -3346,12 +3316,11 @@ function Invoke-CoworkerInstallExecution {
 }
 
 # ---------------------------------------------------------------------------
-# Credit Manager plugin maintenance. Independent of the Keeper release: no tested pair is
-# required. Order is fixed. The release tag and the staged candidate are proven BEFORE any
+# Credit Manager plugin maintenance. It changes one DLL and never reads, checks, stops or starts
+# the Keeper. Order is fixed. The release tag and the staged candidate are proven BEFORE any
 # downtime. The operator stops CPA by hand. Under the operation lock the reviewed fingerprint
-# is rechecked, CPA and the DLL are proven stopped and unlocked, and a verified running
-# Coworker is held for the window. The swap runs. The operator starts CPA by hand, and pricing
-# decides whether Coworker resumes. A failed check leaves Coworker held.
+# is rechecked and CPA and the DLL are proven stopped and unlocked. The swap runs. The operator
+# starts CPA by hand and the pricing check reports whether the new plugin answers.
 # ---------------------------------------------------------------------------
 
 # Paths derived from the active DLL. The swap record, attempt file, ledger and .backup folder
@@ -3433,7 +3402,7 @@ function Resolve-CoworkerCreditTarget {
         }
         catch {
             # A rejected key is known before any downtime; carrying on would only fail the pricing check
-            # after the swap and leave Coworker held.
+            # after the swap.
             if ($_.Exception.Message -match '\AHTTP 40[13]:') { throw (Get-CoworkerText -Key 'plugin.keyRejected') }
             Write-CoworkerText -Key 'plugin.cpaUnreachable' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow'
         }
@@ -3513,58 +3482,28 @@ function Get-CoworkerScStartMode {
     }
 }
 
-# Reads Coworker's verified state. Coworker is "Untrusted" when its service exists but its installed
-# files or identity fail the verified package, and such a service is never held.
-function Get-CoworkerCreditCoworkerState {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [pscustomobject] $Generation
-    )
-    $identity = Get-CoworkerInstalledKeeperIdentity -Layout $Layout
-    if (-not $identity.ServiceFound) {
-        return [pscustomobject]@{ Kind = 'Absent'; Trusted = $false; Running = $false; StartMode = ''; DelayedAutoStart = $false }
-    }
-    $trust = Test-CoworkerInstalledKeeperTrust -Identity $identity -Generation $Generation -Layout $Layout
-    $kind = 'Untrusted'
-    if ($trust.Trusted) { $kind = 'Trusted' }
-    $facts = Get-CoworkerServiceStartFacts -ServiceName $Layout.ServiceName
-    return [pscustomobject]@{
-        Kind             = $kind
-        Trusted          = [bool]$trust.Trusted
-        Running          = ((Get-CoworkerServiceRunState -ServiceName $Layout.ServiceName) -eq 'Running')
-        StartMode        = [string]$facts.StartMode
-        DelayedAutoStart = [bool]$facts.DelayedAutoStart
-    }
-}
-
 # The reviewed fingerprint covers everything the operator approved: the resolved path and its live
-# bytes, the staged candidate or restore source, the planned backup and Coworker's state. Any drift
-# before the first write refuses the change.
+# bytes, the staged candidate or restore source and the planned backup. Any drift before the first
+# write refuses the change.
 function Get-CoworkerCreditFingerprint {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Paths,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [string[]] $ChangeFacts
     )
-    $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
-    $facts = @("target=$($Paths.ActivePath)", "active=$(Get-CoworkerCreditFileHash -Path $Paths.ActivePath)") +
-        $ChangeFacts +
-        @("coworker=$($coworker.Kind)", "running=$($coworker.Running)", "start=$($coworker.StartMode)")
+    $facts = @("target=$($Paths.ActivePath)", "active=$(Get-CoworkerCreditFileHash -Path $Paths.ActivePath)") + $ChangeFacts
     return ($facts -join '|')
 }
 
-function Assert-CoworkerCreditNoJournal {
-    if ($null -ne (Get-CoworkerJournal)) { throw (Get-CoworkerText -Key 'maint.interrupted') }
-}
-
-# The hold record is the durable, phased proof that this tool holds Coworker. It is a separate file
-# from the install receipt and the journal. Phases: holding (before the first SCM change), held (after
-# verified stopped and disabled), resuming (before any start-type or start change). Only a verified
-# resume deletes it. Every use reconciles the exact record text, the bound package, service and path,
-# and the live DLL. Nothing is defaulted: an unreadable or unknown record refuses.
+# Releases before this one stopped Coworker around plugin maintenance and recorded that hold in a file
+# of its own. Nothing writes the record any more: it is only closed out, and Keeper operations wait
+# until it is.
 function Get-CoworkerPluginHoldIntentPath {
     return Join-Path $script:CoworkerAppRoot 'plugin-hold-intent.json'
+}
+
+# Anything at the record path counts, so a damaged or replaced record still blocks and is still offered.
+function Test-CoworkerPluginHoldRecord {
+    return ($null -ne (Get-Item -LiteralPath (Get-CoworkerPluginHoldIntentPath) -Force -ErrorAction SilentlyContinue))
 }
 
 # Only the hold file itself is judged: a folder or link at its path is refused. The app folder is not
@@ -3586,101 +3525,26 @@ function Read-CoworkerPluginHoldIntentText {
     return [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
 }
 
-function ConvertTo-CoworkerPluginHoldText {
-    param([Parameter(Mandatory)] [hashtable] $Fields)
-    $document = [ordered]@{ Schema = 3; Owner = 'plugin-hold' }
-    foreach ($key in @('OperationId', 'Operation', 'ServiceName', 'KeeperTag', 'KeeperSha256', 'PriorStartMode',
-            'PriorDelayedAutoStart', 'PriorRunning', 'ActivePath',
-            'OriginalSha256', 'CandidateSha256', 'Phase', 'Written')) {
-        $document[$key] = $Fields[$key]
-    }
-    return (ConvertTo-Json -InputObject $document -Depth 4)
-}
-
-# Refuses anything this tool did not write. A missing or altered field is never filled in.
+# Schema 2 and 3 are what earlier releases wrote. Only the fields the close-out uses are required,
+# and nothing is defaulted: a missing or altered one refuses.
 function ConvertFrom-CoworkerPluginHoldIntent {
     param([Parameter(Mandatory)] [string] $Text)
     $invalid = New-CoworkerReasonException -Key 'plugin.holdIntentInvalid' -Message (Get-CoworkerText -Key 'plugin.holdIntentInvalid')
     try { $record = $Text | ConvertFrom-Json -ErrorAction Stop }
     catch { throw $invalid }
-    if ($null -eq $record -or $record.Schema -notin @(2, 3) -or $record.Owner -cne 'plugin-hold') { throw $invalid }
-    foreach ($name in @('OperationId', 'Operation', 'ServiceName', 'KeeperTag', 'KeeperSha256', 'PriorStartMode',
-            'ActivePath', 'OriginalSha256', 'CandidateSha256', 'Phase', 'Written')) {
-        if ([string]::IsNullOrWhiteSpace([string]$record.$name)) { throw $invalid }
-    }
-    if ($record.OperationId -cnotmatch '\A[0-9a-f]{32}\z' -or
-        $record.Operation -cnotin @('update', 'create', 'restore') -or
-        $record.Phase -cnotin @('holding', 'held', 'resuming') -or
+    if ($null -eq $record -or $record.Schema -notin @(2, 3) -or $record.Owner -cne 'plugin-hold' -or
+        [string]::IsNullOrWhiteSpace([string]$record.ServiceName) -or
+        [string]$record.KeeperSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
         $record.PriorStartMode -cnotin @('Auto', 'Manual') -or
-        $record.PriorRunning -isnot [bool] -or $record.PriorRunning -ne $true -or
-        $record.PriorDelayedAutoStart -isnot [bool] -or
-        $record.OriginalSha256 -cnotmatch '\A(none|[0-9a-f]{64})\z' -or
-        $record.CandidateSha256 -cnotmatch '\A(none|[0-9a-f]{64})\z') {
-        throw $invalid
-    }
-    if ($record.Schema -eq 2) {
-        # Records written by earlier betas carry the retired declaration binding. They stay recoverable;
-        # the legacy fields are shape-checked and then ignored, and the next phase write saves schema 3.
-        foreach ($name in @('Binding', 'DeclarationHash')) {
-            if ([string]::IsNullOrWhiteSpace([string]$record.$name)) { throw $invalid }
-        }
-        if ($record.Binding -cnotin @('declared', 'none') -or
-            (($record.Binding -ceq 'none') -ne ($record.Operation -ceq 'create')) -or
-            ($record.Binding -ceq 'none' -and $record.DeclarationHash -cne 'none') -or
-            ($record.Binding -ceq 'declared' -and $record.DeclarationHash -cnotmatch '\A[0-9a-f]{64}\z')) {
-            throw $invalid
-        }
-    }
-    elseif (($record.OriginalSha256 -ceq 'none') -ne ($record.Operation -ceq 'create')) {
+        $record.PriorDelayedAutoStart -isnot [bool]) {
         throw $invalid
     }
     return [pscustomobject]@{
-        Text                  = $Text
-        OperationId           = [string]$record.OperationId
-        Operation             = [string]$record.Operation
         ServiceName           = [string]$record.ServiceName
-        KeeperTag             = [string]$record.KeeperTag
         KeeperSha256          = [string]$record.KeeperSha256
         PriorStartMode        = [string]$record.PriorStartMode
         PriorDelayedAutoStart = [bool]$record.PriorDelayedAutoStart
-        ActivePath            = [string]$record.ActivePath
-        OriginalSha256        = [string]$record.OriginalSha256
-        CandidateSha256       = [string]$record.CandidateSha256
-        Phase                 = [string]$record.Phase
     }
-}
-
-function Read-CoworkerPluginHoldIntent {
-    $text = Read-CoworkerPluginHoldIntentText
-    if ($null -eq $text) { return $null }
-    return (ConvertFrom-CoworkerPluginHoldIntent -Text $text)
-}
-
-function Write-CoworkerPluginHoldIntent {
-    param([Parameter(Mandatory)] [hashtable] $Fields)
-    $path = Get-CoworkerPluginHoldIntentPath
-    if (Test-CoworkerPluginHoldIntentPresent -Path $path) { throw (Get-CoworkerText -Key 'plugin.holdIntentExists') }
-    $text = ConvertTo-CoworkerPluginHoldText -Fields $Fields
-    [void](ConvertFrom-CoworkerPluginHoldIntent -Text $text)
-    Write-CoworkerProtectedText -Path $path -Text $text
-    return $text
-}
-
-# Moves the record to its next phase. The write happens only while the file still holds exactly the
-# text this operation last proved; a record changed by anything else is never overwritten.
-function Set-CoworkerPluginHoldPhase {
-    param(
-        [Parameter(Mandatory)] [string] $ExpectedText,
-        [Parameter(Mandatory)] [ValidateSet('holding', 'held', 'resuming')] [string] $Phase
-    )
-    if ((Read-CoworkerPluginHoldIntentText) -cne $ExpectedText) { throw (Get-CoworkerText -Key 'plugin.holdIntentChanged') }
-    $fields = @{}
-    foreach ($property in ($ExpectedText | ConvertFrom-Json).PSObject.Properties) { $fields[$property.Name] = $property.Value }
-    $fields['Phase'] = $Phase
-    $text = ConvertTo-CoworkerPluginHoldText -Fields $fields
-    [void](ConvertFrom-CoworkerPluginHoldIntent -Text $text)
-    Write-CoworkerProtectedText -Path (Get-CoworkerPluginHoldIntentPath) -Text $text
-    return $text
 }
 
 function Remove-CoworkerPluginHoldIntent {
@@ -3691,84 +3555,83 @@ function Remove-CoworkerPluginHoldIntent {
     if (Test-Path -LiteralPath $path) { throw (Get-CoworkerText -Key 'plugin.holdIntentNotCleared') }
 }
 
-# Installs, removals, upgrades, rollbacks, journal recovery, scope adoption and every changing Credit
-# Manager operation wait until the open hold is closed. Only the hold recovery itself may proceed.
+# Installs, removals, upgrades, journal recovery and scope adoption wait until the record is closed.
 function Assert-CoworkerNoPluginHold {
-    if ($null -ne (Read-CoworkerPluginHoldIntent)) { throw (Get-CoworkerText -Key 'plugin.holdUnresolved') }
+    if (Test-CoworkerPluginHoldRecord) {
+        throw (Get-CoworkerText -Key 'plugin.holdUnresolved' -Arguments @(
+                (Get-CoworkerText -Key 'menu.plugin'), (Get-CoworkerText -Key 'plugin.sub.recover-hold')))
+    }
 }
 
-# Binds the record to the exact package and the bound service. The DLL path is the record's own;
-# nothing else is stored or consulted.
-function Assert-CoworkerHoldBinding {
+# A record is closed only over the service it was written for: no interrupted Keeper operation, the
+# expected service path, account and WinSW, and a keeper that is the record's own or this package's.
+# The package tag, the plugin DLL, CPA and pricing play no part.
+function Assert-CoworkerHoldCloseable {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Record,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    if ($Record.KeeperTag -cne [string]$Generation.Tag -or $Record.KeeperSha256 -cne [string]$Generation.KeeperSha256 -or
-        $Record.ServiceName -cne [string]$Layout.ServiceName) {
-        throw (Get-CoworkerText -Key 'plugin.holdStale')
+    if (Test-CoworkerKeeperJournalOpen) { throw (Get-CoworkerText -Key 'plugin.closeJournal') }
+    $identity = Get-CoworkerInstalledKeeperIdentity -Layout $Layout
+    $keeper = [string]$Record.KeeperSha256
+    if ([string]$identity.KeeperSha256 -ceq [string]$Generation.KeeperSha256) { $keeper = [string]$Generation.KeeperSha256 }
+    $trust = Test-CoworkerInstalledKeeperTrust -Identity $identity -Layout $Layout `
+        -Generation ([pscustomobject]@{ KeeperSha256 = $keeper; WinSwSha256 = $script:WinSWSha256 })
+    $reasonKey = if ($Record.ServiceName -cne [string]$Layout.ServiceName) { 'trust.noService' } elseif (-not $trust.Trusted) { $trust.ReasonKey }
+    if ($reasonKey) { throw (Get-CoworkerText -Key 'plugin.closeUntrusted' -Arguments @((Get-CoworkerText -Key $reasonKey))) }
+}
+
+# An unreadable journal is still an interrupted operation.
+function Test-CoworkerKeeperJournalOpen {
+    try { return ($null -ne (Get-CoworkerJournal)) }
+    catch { return $true }
+}
+
+# What the operator does when the record cannot be closed here. A $null record is one that could not
+# be read, so its start type is not known.
+function Write-CoworkerHoldManualSteps {
+    param(
+        [AllowNull()] [pscustomobject] $Record,
+        [Parameter(Mandatory)] [pscustomobject] $Layout
+    )
+    $path = Get-CoworkerPluginHoldIntentPath
+    if (Test-CoworkerKeeperJournalOpen) {
+        Write-CoworkerText -Key 'plugin.manualJournal' -Arguments @($path, (Get-CoworkerText -Key 'menu.recover')) -Color 'Yellow'
+        return
     }
+    # The names services.msc shows.
+    $startType = if ($null -eq $Record) { Get-CoworkerText -Key 'plugin.startTypeUnknown' }
+    elseif ($Record.PriorStartMode -ceq 'Manual') { 'Manual' }
+    elseif ($Record.PriorDelayedAutoStart) { 'Automatic (Delayed Start)' }
+    else { 'Automatic' }
+    Write-CoworkerText -Key 'plugin.manual' -Arguments @($Layout.ServiceName, $startType, $path) -Color 'Yellow'
 }
 
-# The live DLL must be exactly the original or exactly the candidate the record names. Any other bytes
-# are drift; no state is guessed from them.
-function Get-CoworkerHoldLiveState {
-    param([Parameter(Mandatory)] [pscustomobject] $Record)
-    $live = Get-CoworkerCreditFileHash -Path $Record.ActivePath
-    if ($live -ceq $Record.CandidateSha256) { return 'candidate' }
-    if ($live -ceq $Record.OriginalSha256) { return 'original' }
-    throw (Get-CoworkerText -Key 'plugin.holdLiveDrift')
-}
-
-# Classifies the bound service against the record. Trust comes first: an untrusted or absent service is
-# never held, resumed or started. A shape the phase does not allow is unknown and refuses.
-function Get-CoworkerHoldShape {
+# Restores the recorded start type only while the service is Disabled, starts it only while it is not
+# running, and reads both back. A start type the operator already set by hand is left as it is.
+function Restore-CoworkerHeldService {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Record,
-        [Parameter(Mandatory)] [pscustomobject] $Coworker
+        [Parameter(Mandatory)] [pscustomobject] $Layout
     )
-    if (-not $Coworker.Trusted) { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
-    $priorMode = ($Coworker.StartMode -ceq $Record.PriorStartMode) -and ([bool]$Coworker.DelayedAutoStart -eq $Record.PriorDelayedAutoStart)
-    $disabled = ($Coworker.StartMode -ceq 'Disabled')
-    if ($Coworker.Running) {
-        if ($priorMode) { $shape = 'prior-running' }
-        elseif ($disabled) { $shape = 'disabled-running' }
-        else { $shape = 'unknown' }
+    $before = Get-CoworkerServiceStartFacts -ServiceName $Layout.ServiceName
+    if ($null -eq $before) { throw "service $($Layout.ServiceName) configuration is unreadable" }
+    $restore = ($before.StartMode -ceq 'Disabled')
+    if ($restore) {
+        Set-CoworkerServiceStartMode -ScStartMode (Get-CoworkerScStartMode -StartMode $Record.PriorStartMode -DelayedAutoStart $Record.PriorDelayedAutoStart)
     }
-    elseif ($disabled) { $shape = 'held' }
-    elseif ($priorMode) { $shape = 'prior-stopped' }
-    else { $shape = 'unknown' }
-    $allowed = switch ($Record.Phase) {
-        'holding'  { @('prior-running', 'disabled-running', 'prior-stopped', 'held') }
-        'held'     { @('held', 'disabled-running') }
-        'resuming' { @('held', 'disabled-running', 'prior-stopped', 'prior-running') }
+    if ((Get-CoworkerServiceRunState -ServiceName $Layout.ServiceName) -cne 'Running') {
+        Start-Service -Name $Layout.ServiceName -ErrorAction Stop
     }
-    if ($shape -cnotin $allowed) { throw (Get-CoworkerText -Key 'plugin.holdStateChanged') }
-    return $shape
-}
-
-# Re-proves, under the lock, that the live DLL is exactly the state the operator reviewed. Any other
-# bytes are drift, including a change between the two states the record names.
-function Assert-CoworkerHoldLiveExpected {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Record,
-        [Parameter(Mandatory)] [string] $Expected
-    )
-    if ((Get-CoworkerHoldLiveState -Record $Record) -cne $Expected) { throw (Get-CoworkerText -Key 'plugin.holdLiveDrift') }
-}
-
-# Re-proves, under the lock, that the SCM shape is exactly the reviewed one. A shape change made by hand
-# during the operator pause is refused, never resumed or held over.
-function Assert-CoworkerHoldShapeExpected {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Record,
-        [Parameter(Mandatory)] [pscustomobject] $Coworker,
-        [Parameter(Mandatory)] [string] $Expected
-    )
-    $shape = Get-CoworkerHoldShape -Record $Record -Coworker $Coworker
-    if ($shape -cne $Expected) { throw (Get-CoworkerText -Key 'plugin.holdStateChanged') }
-    return $shape
+    $after = Get-CoworkerServiceStartFacts -ServiceName $Layout.ServiceName
+    if ($null -eq $after -or $after.StartMode -ceq 'Disabled' -or
+        ($restore -and ($after.StartMode -cne $Record.PriorStartMode -or [bool]$after.DelayedAutoStart -ne $Record.PriorDelayedAutoStart))) {
+        throw "service $($Layout.ServiceName) start type reads '$($after.StartMode)', not the recorded '$($Record.PriorStartMode)'"
+    }
+    if ((Get-CoworkerServiceRunState -ServiceName $Layout.ServiceName) -cne 'Running') {
+        throw "service $($Layout.ServiceName) did not reach Running"
+    }
 }
 
 # Downloads and verifies the tagged release into a protected folder. Nothing outside that folder
@@ -3805,127 +3668,6 @@ function Write-CoworkerCreditReview {
     }
 }
 
-function Write-CoworkerCreditHoldNotice {
-    param([Parameter(Mandatory)] [pscustomobject] $Coworker)
-    if ($Coworker.Kind -ne 'Absent' -and $Coworker.Running) {
-        Write-CoworkerText -Key 'plugin.holdNote' -Color 'Yellow'
-        return
-    }
-    Write-CoworkerText -Key 'plugin.holdNone'
-}
-
-# Holds only a verified, running Coworker. The hold record is written before the first SCM change, so
-# a crash after that change still leaves a record to recover from. A stopped or absent Coworker is
-# left as it is and is never started later.
-function Invoke-CoworkerCreditHold {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Coworker,
-        [Parameter(Mandatory)] [pscustomobject] $Paths,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [string] $Operation,
-        [Parameter(Mandatory)] [string] $OriginalSha256,
-        [Parameter(Mandatory)] [string] $CandidateSha256
-    )
-    if ($Coworker.Kind -eq 'Absent' -or -not $Coworker.Running) {
-        return [pscustomobject]@{ Held = $false; Outcome = 'not-needed'; StartMode = ''; DelayedAutoStart = $false; IntentText = '' }
-    }
-    if (-not $Coworker.Trusted) { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
-    [void](Get-CoworkerScStartMode -StartMode $Coworker.StartMode -DelayedAutoStart $Coworker.DelayedAutoStart)
-    $intentText = Write-CoworkerPluginHoldIntent -Fields @{
-        OperationId           = [guid]::NewGuid().ToString('N')
-        Operation             = $Operation
-        ServiceName           = [string]$Layout.ServiceName
-        KeeperTag             = [string]$Generation.Tag
-        KeeperSha256          = [string]$Generation.KeeperSha256
-        PriorStartMode        = [string]$Coworker.StartMode
-        PriorDelayedAutoStart = [bool]$Coworker.DelayedAutoStart
-        PriorRunning          = $true
-        ActivePath            = [string]$Paths.ActivePath
-        OriginalSha256        = $OriginalSha256
-        CandidateSha256       = $CandidateSha256
-        Phase                 = 'holding'
-        Written               = [DateTime]::UtcNow.ToString('o')
-    }
-    $outcome = [string](Invoke-CoworkerServiceHold)
-    if ($outcome -ceq 'held') { $intentText = Set-CoworkerPluginHoldPhase -ExpectedText $intentText -Phase 'held' }
-    return [pscustomobject]@{
-        Held             = ($outcome -ceq 'held')
-        Outcome          = $outcome
-        StartMode        = [string]$Coworker.StartMode
-        DelayedAutoStart = [bool]$Coworker.DelayedAutoStart
-        IntentText       = $intentText
-    }
-}
-
-# Re-establishes the verified stopped and disabled hold after a failed resume or verification. The record
-# moves to held only when the hold verifies; otherwise it keeps its phase for manual recovery.
-function Invoke-CoworkerCreditRehold {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Hold,
-        [Parameter(Mandatory)] [string] $ExpectedText
-    )
-    if ((Invoke-CoworkerServiceHold) -ceq 'held') {
-        Write-CoworkerText -Key 'plugin.reheld' -Color 'Yellow'
-        return (Set-CoworkerPluginHoldPhase -ExpectedText $ExpectedText -Phase 'held')
-    }
-    Write-CoworkerText -Key 'plugin.reholdFailed' -Arguments @($Hold.StartMode) -Color 'Red'
-    Write-CoworkerText -Key 'plugin.notProvenHeld' -Color 'Red'
-    return $ExpectedText
-}
-
-# Brings a Coworker that an approved recovery left running but unproven back to the verified hold. The
-# binding, the exact record text, the live DLL and the trusted identity are proven again under the lock
-# first. Any drift, foreign identity or changed record refuses, changes nothing, and keeps the evidence.
-function Invoke-CoworkerCreditReholdAfterAbort {
-    param(
-        [Parameter(Mandatory)] [string] $ExpectedText,
-        [Parameter(Mandatory)] [pscustomobject] $Hold,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $ExpectedLiveState,
-        [Parameter(Mandatory)] [string] $ExpectedShape
-    )
-    Enter-CoworkerOperationLock
-    try {
-        try {
-            Assert-CoworkerCreditNoJournal
-            if ((Read-CoworkerPluginHoldIntentText) -cne $ExpectedText) { throw (Get-CoworkerText -Key 'plugin.holdIntentChanged') }
-            $record = ConvertFrom-CoworkerPluginHoldIntent -Text $ExpectedText
-            Assert-CoworkerHoldBinding -Record $record -Generation $Generation -Layout $Layout
-            Assert-CoworkerHoldLiveExpected -Record $record -Expected $ExpectedLiveState
-            [void](Assert-CoworkerHoldShapeExpected -Record $record -Coworker (Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation) -Expected $ExpectedShape)
-        }
-        catch {
-            Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-            Write-CoworkerText -Key 'plugin.notProvenHeld' -Color 'Red'
-            return $ExpectedText
-        }
-        return (Invoke-CoworkerCreditRehold -Hold $Hold -ExpectedText $ExpectedText)
-    }
-    finally {
-        Exit-CoworkerOperationLock
-    }
-}
-
-# Starts Coworker only from a held or stopped-with-prior-mode shape. A Coworker already running with its
-# prior start type is verified in place and never started a second time.
-function Invoke-CoworkerCreditResume {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Hold,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $Shape
-    )
-    if ($Shape -ceq 'prior-running') { return }
-    if ($Shape -ceq 'held') {
-        Set-CoworkerServiceStartMode -ScStartMode (Get-CoworkerScStartMode -StartMode $Hold.StartMode -DelayedAutoStart $Hold.DelayedAutoStart)
-    }
-    Start-Service -Name $Layout.ServiceName -ErrorAction Stop
-    if ((Get-CoworkerServiceRunState -ServiceName $Layout.ServiceName) -cne 'Running') {
-        throw "service $($Layout.ServiceName) did not reach Running"
-    }
-}
-
 # Pricing is the ground truth after restart: the probe is sent with the management key only as a
 # bearer header, and its verdict is printed through the shared validator's output.
 function Invoke-CoworkerCreditPricingGate {
@@ -3943,96 +3685,29 @@ function Invoke-CoworkerCreditPricingGate {
     return $verdict
 }
 
-# One locked resume window, shared by the downtime flow and hold recovery. Preconditions (no journal,
-# the same hold record, Coworker verified stopped and disabled) refuse without touching the service: a
-# refusal never stops a service this tool did not just verify. A failure after the first start re-holds
-# Coworker and keeps the record. The record is deleted only after a verified run.
-function Invoke-CoworkerCreditResumeWindow {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Hold,
-        [Parameter(Mandatory)] [string] $IntentText,
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $Model,
-        [Parameter(Mandatory)] [string] $ExpectedLiveState,
-        [Parameter(Mandatory)] [string] $ExpectedShape
-    )
-    Enter-CoworkerOperationLock
-    $text = $IntentText
-    try {
-        try {
-            Assert-CoworkerCreditNoJournal
-            if ((Read-CoworkerPluginHoldIntentText) -cne $text) { throw (Get-CoworkerText -Key 'plugin.holdIntentChanged') }
-            $record = ConvertFrom-CoworkerPluginHoldIntent -Text $text
-            Assert-CoworkerHoldBinding -Record $record -Generation $Generation -Layout $Layout
-            Assert-CoworkerHoldLiveExpected -Record $record -Expected $ExpectedLiveState
-            $shape = Assert-CoworkerHoldShapeExpected -Record $record -Coworker (Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation) -Expected $ExpectedShape
-            if ($record.Phase -ceq 'holding' -or $shape -ceq 'disabled-running') {
-                throw (Get-CoworkerText -Key 'plugin.holdStateChanged')
-            }
-        }
-        catch {
-            Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-            Write-CoworkerText -Key 'plugin.holdIntentKept' -Color 'Yellow'
-            return 2
-        }
-        try {
-            if ($record.Phase -cne 'resuming') { $text = Set-CoworkerPluginHoldPhase -ExpectedText $text -Phase 'resuming' }
-            Invoke-CoworkerCreditResume -Hold $Hold -Layout $Layout -Shape $shape
-            $verification = Invoke-CoworkerVerificationRun -Package $Package -Generation $Generation -Layout $Layout -Model $Model
-        }
-        catch {
-            Write-CoworkerText -Key 'plugin.resumeFailed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-            $text = Invoke-CoworkerCreditRehold -Hold $Hold -ExpectedText $text
-            return 2
-        }
-        if (-not $verification.Passed) {
-            $text = Invoke-CoworkerCreditRehold -Hold $Hold -ExpectedText $text
-            return 3
-        }
-        try { Remove-CoworkerPluginHoldIntent -ExpectedText $text }
-        catch {
-            Write-CoworkerText -Key 'plugin.resumeFailed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-            $text = Invoke-CoworkerCreditRehold -Hold $Hold -ExpectedText $text
-            return 2
-        }
-    }
-    finally {
-        Exit-CoworkerOperationLock
-    }
-    Write-CoworkerText -Key 'plugin.resumed' -Color 'Green'
-    return 0
-}
-
 # The one downtime window shared by update, creation and restore. The caller has already proven the
 # tag, staged candidate and review. Here the operator stops CPA by hand, the change is rechecked
-# under the lock, Coworker is held if verified and running, the swap runs, the operator starts CPA
-# by hand, and only a passing pricing probe lets Coworker resume.
+# under the lock, the swap runs, the operator starts CPA by hand and the pricing check reports. A
+# check that does not pass says how to go back.
+# The Change and Snapshot blocks read their caller's variables, so no parameter here may reuse one of
+# those names for another value.
 function Invoke-CoworkerCreditDowntime {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Paths,
         [Parameter(Mandatory)] [scriptblock] $Snapshot,
         [Parameter(Mandatory)] [string] $Reviewed,
-        [Parameter(Mandatory)] [pscustomobject] $Coworker,
         [Parameter(Mandatory)] [string] $Model,
         [Parameter(Mandatory)] [scriptblock] $Change,
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $Operation,
-        [Parameter(Mandatory)] [string] $OriginalSha256,
-        [Parameter(Mandatory)] [string] $CandidateSha256,
+        [Parameter(Mandatory)] [ValidateSet('update', 'create', 'restore')] [string] $Operation,
+        [AllowEmptyString()] [string] $ReplacedCopy = '',
         [AllowNull()] [securestring] $ManagementKey
     )
     Write-CoworkerText -Key 'plugin.stopPrompt' -Color 'Yellow'
     Read-CoworkerTypedWord -Word 'STOPPED' -Question (Get-CoworkerText -Key 'plugin.stoppedQ')
 
-    $hold = $null
     Enter-CoworkerOperationLock
     try {
         try {
-            Assert-CoworkerCreditNoJournal
             if ((& $Snapshot) -cne $Reviewed) {
                 Write-CoworkerText -Key 'maint.changed' -Color 'Red'
                 return 1
@@ -4043,13 +3718,6 @@ function Invoke-CoworkerCreditDowntime {
         catch {
             Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
             return 1
-        }
-        $hold = Invoke-CoworkerCreditHold -Coworker $Coworker -Paths $Paths -Layout $Layout -Generation $Generation -Operation $Operation `
-            -OriginalSha256 $OriginalSha256 -CandidateSha256 $CandidateSha256
-        if ($hold.Outcome -ceq 'hold-failed') {
-            Write-CoworkerText -Key 'plugin.holdFailed' -Color 'Red'
-            Write-CoworkerText -Key 'plugin.holdIntentKept' -Color 'Yellow'
-            return 2
         }
         $result = & $Change
         Write-CoworkerText -Key 'plugin.done' -Arguments @([string]$result.BackupPath) -Color 'Green'
@@ -4068,44 +3736,35 @@ function Invoke-CoworkerCreditDowntime {
     }
 
     Write-CoworkerText -Key 'plugin.startPrompt' -Color 'Yellow'
+    $passed = $false
     try {
         Read-CoworkerTypedWord -Word 'STARTED' -Question (Get-CoworkerText -Key 'plugin.startedQ')
-        $verdict = Invoke-CoworkerCreditPricingGate -Model $Model -ManagementKey $ManagementKey
+        $passed = (Invoke-CoworkerCreditPricingGate -Model $Model -ManagementKey $ManagementKey).Ok
     }
     catch [System.OperationCanceledException] {
-        Write-CoworkerText -Key 'plugin.heldUnverified' -Color 'Red'
-        return 3
+        Write-CoworkerText -Key 'op.canceled' -Color 'Yellow'
     }
     catch {
-        Write-CoworkerText -Key 'plugin.failedAfter' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-        return 2
+        Write-Host (Get-CoworkerSanitizedText -Text $_.Exception.Message) -ForegroundColor Red
     }
-    if (-not $verdict.Ok) {
-        Write-CoworkerText -Key 'plugin.heldPricing' -Color 'Red'
-        return 3
-    }
+    if ($passed) { return 0 }
 
-    if (-not $hold.Held) {
-        Write-CoworkerText -Key 'plugin.notHeld'
-        return 0
+    Write-CoworkerText -Key 'plugin.pricingFailed' -Color 'Red'
+    # Only an update leaves a backup of the DLL it replaced.
+    $goBack = switch ($Operation) {
+        'update'  { [IO.Path]::GetFileName($ReplacedCopy) }
+        'create'  { $Paths.ActivePath }
+        'restore' { '' }
     }
-
-    return (Invoke-CoworkerCreditResumeWindow -Hold $hold -IntentText $hold.IntentText -Package $Package -Generation $Generation -Layout $Layout -Model $Model `
-            -ExpectedLiveState 'candidate' -ExpectedShape 'held')
+    Write-CoworkerText -Key "plugin.goBack.$Operation" -Arguments @($goBack) -Color 'Yellow'
+    return 3
 }
 
 function Invoke-CoworkerCreditUpdate {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout
-    )
+    param([Parameter(Mandatory)] [pscustomobject] $Generation)
     # Local refusals come first, so no secret is asked and no network is touched for a change that
     # cannot run.
     Assert-Administrator
-    Assert-CoworkerCreditNoJournal
-    $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
-    if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
     $key = Read-CoworkerCreditKey
     $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing -WillCreate
     Assert-CoworkerCreditNoOpenAttempt -Paths $paths
@@ -4125,20 +3784,18 @@ function Invoke-CoworkerCreditUpdate {
             $backupPath = Join-Path $paths.BackupDir $backupName
         }
         $snapshot = {
-            Get-CoworkerCreditFingerprint -Paths $paths -Layout $Layout -Generation $Generation `
+            Get-CoworkerCreditFingerprint -Paths $paths `
                 -ChangeFacts @("candidate=$(Get-CmFileSha256 -Path $stage.CandidatePath)", "backup=$backupPath")
         }
         $reviewed = & $snapshot
         if ($paths.Exists) { Write-CoworkerText -Key 'plugin.liveLine' -Arguments @(Get-CoworkerCreditFileHash -Path $paths.ActivePath) }
         Write-CoworkerText -Key 'plugin.candidateLine' -Arguments @($stage.Sha256)
         Write-CoworkerCreditReview -Operation $operation -Downtime
-        Write-CoworkerCreditHoldNotice -Coworker $coworker
         Read-CoworkerTypedWord -Word 'UPDATE' -Question (Get-CoworkerText -Key 'plugin.updateQ')
 
         $change = { Invoke-CmDllSwap -TargetPath $paths.ActivePath -CandidatePath $stage.CandidatePath -BackupPath $backupPath -RecordPath $paths.SwapRecordPath }
-        return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Coworker $coworker `
-                -Model $model -Change $change -Package $Package -Generation $Generation -Layout $Layout -Operation $operation `
-                -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $stage.Sha256 -ManagementKey $key)
+        return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Model $model `
+                -Change $change -Operation $operation -ReplacedCopy $backupPath -ManagementKey $key)
     }
     finally {
         Remove-CoworkerCreditStage -Stage $stage
@@ -4146,15 +3803,8 @@ function Invoke-CoworkerCreditUpdate {
 }
 
 function Invoke-CoworkerCreditRestore {
-    param(
-        [Parameter(Mandatory)] [pscustomobject] $Package,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout
-    )
+    param([Parameter(Mandatory)] [pscustomobject] $Generation)
     Assert-Administrator
-    Assert-CoworkerCreditNoJournal
-    $coworker = Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation
-    if ($coworker.Kind -ceq 'Untrusted') { throw (Get-CoworkerText -Key 'plugin.coworkerUntrusted') }
     $key = Read-CoworkerCreditKey
     $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation
     Assert-CoworkerCreditNoOpenAttempt -Paths $paths
@@ -4180,125 +3830,71 @@ function Invoke-CoworkerCreditRestore {
     $model = Read-CoworkerPricingModel
 
     $snapshot = {
-        Get-CoworkerCreditFingerprint -Paths $paths -Layout $Layout -Generation $Generation `
+        Get-CoworkerCreditFingerprint -Paths $paths `
             -ChangeFacts @("restore=$backupPath", "restoreSha=$(Get-CoworkerCreditFileHash -Path $backupPath)")
     }
     $reviewed = & $snapshot
     Write-CoworkerCreditReview -Operation 'restore' -Downtime
-    Write-CoworkerCreditHoldNotice -Coworker $coworker
     Read-CoworkerTypedWord -Word 'RESTORE' -Question (Get-CoworkerText -Key 'plugin.restoreQ')
 
     $change = { Invoke-CmDllRestore -TargetPath $paths.ActivePath -BackupPath $backupPath -RecordPath $paths.SwapRecordPath }
-    return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Coworker $coworker `
-            -Model $model -Change $change -Package $Package -Generation $Generation -Layout $Layout -Operation 'restore' `
-            -OriginalSha256 (Get-CoworkerCreditFileHash -Path $paths.ActivePath) -CandidateSha256 $backupSha -ManagementKey $key)
+    return (Invoke-CoworkerCreditDowntime -Paths $paths -Snapshot $snapshot -Reviewed $reviewed -Model $model `
+            -Change $change -Operation 'restore' -ManagementKey $key)
 }
 
-# Completes a hold for a record still in holding, or re-establishes one for a held record whose service
-# was started by hand. Runs under the lock; the record moves to held only when the hold verifies.
-function Invoke-CoworkerCreditCompleteHold {
-    param(
-        [Parameter(Mandatory)] [string] $ExpectedText,
-        [Parameter(Mandatory)] [pscustomobject] $Generation,
-        [Parameter(Mandatory)] [pscustomobject] $Layout,
-        [Parameter(Mandatory)] [string] $ExpectedLiveState,
-        [Parameter(Mandatory)] [string] $ExpectedShape
-    )
-    Enter-CoworkerOperationLock
-    try {
-        try {
-            Assert-CoworkerCreditNoJournal
-            if ((Read-CoworkerPluginHoldIntentText) -cne $ExpectedText) { throw (Get-CoworkerText -Key 'plugin.holdIntentChanged') }
-            $record = ConvertFrom-CoworkerPluginHoldIntent -Text $ExpectedText
-            Assert-CoworkerHoldBinding -Record $record -Generation $Generation -Layout $Layout
-            Assert-CoworkerHoldLiveExpected -Record $record -Expected $ExpectedLiveState
-            [void](Assert-CoworkerHoldShapeExpected -Record $record -Coworker (Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation) -Expected $ExpectedShape)
-        }
-        catch {
-            Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-            return $null
-        }
-        if ((Invoke-CoworkerServiceHold) -cne 'held') {
-            Write-CoworkerText -Key 'plugin.holdIntentKept' -Color 'Yellow'
-            return $null
-        }
-        return (Set-CoworkerPluginHoldPhase -ExpectedText $ExpectedText -Phase 'held')
-    }
-    finally {
-        Exit-CoworkerOperationLock
-    }
-}
-
-# Closes an open hold from the plugin menu. Every refusal happens before any write, and each write
-# re-reads the exact record text under the lock. Completing a hold needs typed HOLD; resuming needs typed
-# RESUME and a passing pricing check after CPA is started by hand.
+# Closes the record an older release left, once. Every refusal happens before any change and prints
+# what to do by hand. Typed RESUME approves; the checks run again under the lock.
 function Invoke-CoworkerCreditHoldRecovery {
     param(
-        [Parameter(Mandatory)] [pscustomobject] $Package,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
     Assert-Administrator
-    $text = Read-CoworkerPluginHoldIntentText
-    if ($null -eq $text) {
+    if (-not (Test-CoworkerPluginHoldRecord)) {
         Write-CoworkerText -Key 'plugin.noHoldIntent' -Color 'Yellow'
         return 0
     }
-    $record = ConvertFrom-CoworkerPluginHoldIntent -Text $text
-    Assert-CoworkerCreditNoJournal
-    $attemptPath = (Get-CoworkerCreditPaths -ActivePath $record.ActivePath).AttemptPath
-    if (Test-Path -LiteralPath $attemptPath -PathType Leaf) { throw (Get-CoworkerText -Key 'plugin.recoverAttempt') }
-    Assert-CoworkerHoldBinding -Record $record -Generation $Generation -Layout $Layout
-    $liveState = Get-CoworkerHoldLiveState -Record $record
-    $shape = Get-CoworkerHoldShape -Record $record -Coworker (Get-CoworkerCreditCoworkerState -Layout $Layout -Generation $Generation)
-    $needsHold = ($record.Phase -ceq 'holding') -or ($shape -ceq 'disabled-running')
-
-    Write-CoworkerCreditReview -Operation 'recover-hold'
-    if ($liveState -ceq 'original') { Write-CoworkerText -Key 'plugin.recoverOriginal' -Color 'Yellow' }
-    if ($needsHold) {
-        Read-CoworkerTypedWord -Word 'HOLD' -Question (Get-CoworkerText -Key 'plugin.completeHoldQ')
-        $text = Invoke-CoworkerCreditCompleteHold -ExpectedText $text -Generation $Generation -Layout $Layout `
-            -ExpectedLiveState $liveState -ExpectedShape $shape
-        if ($null -eq $text) { return 2 }
-        # The approved HOLD verified stopped and disabled, so the reviewed shape moves to held.
-        $shape = 'held'
-    }
-    if ($shape -ceq 'prior-running') { Write-CoworkerText -Key 'plugin.resumeWarnRunning' -Color 'Yellow' }
-    Read-CoworkerTypedWord -Word 'RESUME' -Question (Get-CoworkerText -Key 'plugin.recoverQ')
-
-    # Approval is given. Any abort from here, including a canceled prompt, a failed pricing check or a
-    # failed resume window, is re-held under the lock unless the service was already held.
-    $hold = [pscustomobject]@{ StartMode = $record.PriorStartMode; DelayedAutoStart = $record.PriorDelayedAutoStart }
-    $windowReached = $false
-    $code = 2
+    $record = $null
     try {
-        $model = Read-CoworkerPricingModel
-        Write-CoworkerText -Key 'plugin.startPrompt' -Color 'Yellow'
-        Read-CoworkerTypedWord -Word 'STARTED' -Question (Get-CoworkerText -Key 'plugin.startedQ')
-        $verdict = Invoke-CoworkerCreditPricingGate -Model $model
-        if (-not $verdict.Ok) {
-            Write-CoworkerText -Key 'plugin.heldPricing' -Color 'Red'
-            $code = 3
-        }
-        else {
-            $windowReached = $true
-            $code = Invoke-CoworkerCreditResumeWindow -Hold $hold -IntentText $text -Package $Package -Generation $Generation -Layout $Layout -Model $model `
-                -ExpectedLiveState $liveState -ExpectedShape $shape
-        }
-    }
-    catch [System.OperationCanceledException] {
-        Write-CoworkerText -Key 'plugin.heldUnverified' -Color 'Red'
-        $code = 3
+        $text = Read-CoworkerPluginHoldIntentText
+        $record = ConvertFrom-CoworkerPluginHoldIntent -Text $text
+        Assert-CoworkerHoldCloseable -Record $record -Generation $Generation -Layout $Layout
     }
     catch {
-        Write-CoworkerText -Key 'plugin.failedAfter' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
-        $code = 2
+        Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+        Write-CoworkerHoldManualSteps -Record $record -Layout $Layout
+        return 1
     }
-    if (-not $windowReached -and $shape -cne 'held') {
-        [void](Invoke-CoworkerCreditReholdAfterAbort -ExpectedText $text -Hold $hold -Generation $Generation -Layout $Layout `
-                -ExpectedLiveState $liveState -ExpectedShape $shape)
+
+    Write-CoworkerCreditReview -Operation 'recover-hold'
+    Read-CoworkerTypedWord -Word 'RESUME' -Question (Get-CoworkerText -Key 'plugin.recoverQ')
+
+    Enter-CoworkerOperationLock
+    try {
+        try {
+            if ((Read-CoworkerPluginHoldIntentText) -cne $text) { throw (Get-CoworkerText -Key 'plugin.holdIntentChanged') }
+            Assert-CoworkerHoldCloseable -Record $record -Generation $Generation -Layout $Layout
+        }
+        catch {
+            Write-CoworkerText -Key 'maint.refused' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+            Write-CoworkerHoldManualSteps -Record $record -Layout $Layout
+            return 1
+        }
+        try {
+            Restore-CoworkerHeldService -Record $record -Layout $Layout
+            Remove-CoworkerPluginHoldIntent -ExpectedText $text
+        }
+        catch {
+            Write-CoworkerText -Key 'plugin.closeFailed' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Red'
+            Write-CoworkerHoldManualSteps -Record $record -Layout $Layout
+            return 2
+        }
     }
-    return $code
+    finally {
+        Exit-CoworkerOperationLock
+    }
+    Write-CoworkerText -Key 'plugin.closed' -Color 'Green'
+    return 0
 }
 
 # Finalizes only when the live DLL already holds the attempted candidate, or discards only when it
@@ -4306,15 +3902,10 @@ function Invoke-CoworkerCreditHoldRecovery {
 function Invoke-CoworkerCreditResolve {
     param([Parameter(Mandatory)] [pscustomobject] $Generation)
     Assert-Administrator
-    # While a hold record is open, only the path it recorded may be resolved; otherwise the target is
-    # found like any other run, without a key and tolerating a DLL that never got written.
-    $record = Read-CoworkerPluginHoldIntent
-    if ($null -ne $record) { $paths = Get-CoworkerCreditPaths -ActivePath (Get-CmSanitizedActivePath -Path $record.ActivePath) }
-    else {
-        # Same resolution as update, so the attempt is looked for where the update left it.
-        $key = Read-CoworkerCreditKey
-        $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing
-    }
+    # Same resolution as update, so the attempt is looked for where the update left it, tolerating a
+    # DLL that never got written.
+    $key = Read-CoworkerCreditKey
+    $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing
     $attempt = Read-CmSwapRecord -Path $paths.AttemptPath
     if ($null -eq $attempt) {
         Write-CoworkerText -Key 'plugin.noAttempt' -Color 'Yellow'
@@ -4338,7 +3929,6 @@ function Invoke-CoworkerCreditResolve {
 
     Enter-CoworkerOperationLock
     try {
-        Assert-CoworkerCreditNoJournal
         if ((Get-CoworkerCreditFileHash -Path $paths.ActivePath) -cne $observed) {
             Write-CoworkerText -Key 'maint.changed' -Color 'Red'
             return 1
@@ -4361,17 +3951,15 @@ function Invoke-CoworkerCreditResolve {
 function Invoke-CoworkerCreditAction {
     param(
         [Parameter(Mandatory)] [string] $Id,
-        [Parameter(Mandatory)] [pscustomobject] $Package,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
     try {
-        if ($Id -cin @('update', 'restore')) { Assert-CoworkerNoPluginHold }
         switch ($Id) {
-            'update'       { $outcome = Invoke-CoworkerCreditUpdate -Package $Package -Generation $Generation -Layout $Layout }
-            'restore'      { $outcome = Invoke-CoworkerCreditRestore -Package $Package -Generation $Generation -Layout $Layout }
+            'update'       { $outcome = Invoke-CoworkerCreditUpdate -Generation $Generation }
+            'restore'      { $outcome = Invoke-CoworkerCreditRestore -Generation $Generation }
             'resolve'      { $outcome = Invoke-CoworkerCreditResolve -Generation $Generation }
-            'recover-hold' { $outcome = Invoke-CoworkerCreditHoldRecovery -Package $Package -Generation $Generation -Layout $Layout }
+            'recover-hold' { $outcome = Invoke-CoworkerCreditHoldRecovery -Generation $Generation -Layout $Layout }
             default   { throw "Unknown Credit Manager action '$Id'." }
         }
         return [int](@($outcome)[-1])
@@ -4388,7 +3976,7 @@ function Invoke-CoworkerCreditAction {
 
 function Get-CoworkerCreditMenuActions {
     $ids = @('update', 'restore', 'resolve', 'back')
-    if (Test-Path -LiteralPath (Get-CoworkerPluginHoldIntentPath) -PathType Leaf) { $ids = @('recover-hold') + $ids }
+    if (Test-CoworkerPluginHoldRecord) { $ids = @('recover-hold') + $ids }
     return @($ids | ForEach-Object {
             [pscustomobject]@{ Id = $_; Label = (Get-CoworkerText -Key "plugin.sub.$_"); Enabled = $true; Reason = '' }
         })
@@ -4398,7 +3986,6 @@ function Get-CoworkerCreditMenuActions {
 # shows its own review and asks for its own typed approval.
 function Invoke-CoworkerCreditMaintenanceMenu {
     param(
-        [Parameter(Mandatory)] [pscustomobject] $Package,
         [Parameter(Mandatory)] [pscustomobject] $Generation,
         [Parameter(Mandatory)] [pscustomobject] $Layout
     )
@@ -4424,7 +4011,7 @@ function Invoke-CoworkerCreditMaintenanceMenu {
         return 0
     }
     if ($action.Id -ceq 'back') { return 0 }
-    return (Invoke-CoworkerCreditAction -Id $action.Id -Package $Package -Generation $Generation -Layout $Layout)
+    return (Invoke-CoworkerCreditAction -Id $action.Id -Generation $Generation -Layout $Layout)
 }
 
 function Invoke-CoworkerMenuAction {
@@ -4446,7 +4033,7 @@ function Invoke-CoworkerMenuAction {
         'install' { return (Invoke-CoworkerGuidedInstall -Package $Package -Generation $Generation -Layout $Layout) }
         'verify'  { return (Invoke-CoworkerVerifyOperation -Package $Package -Generation $Generation -Layout $Layout) }
         'pricing' { return (Invoke-CoworkerPricingOperation) }
-        'plugin'  { return (Invoke-CoworkerCreditMaintenanceMenu -Package $Package -Generation $Generation -Layout $Layout) }
+        'plugin'  { return (Invoke-CoworkerCreditMaintenanceMenu -Generation $Generation -Layout $Layout) }
         'remove'  { return (Invoke-CoworkerRemovalOperation -Generation $Generation -Layout $Layout) }
         'upgrade' { return (Invoke-CoworkerUpgradeOperation -Package $Package -Generation $Generation -Layout $Layout) }
         'recover' { return (Invoke-CoworkerRecoveryOperation -Package $Package -Generation $Generation -Layout $Layout) }

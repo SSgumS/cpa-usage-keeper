@@ -1395,6 +1395,74 @@ Check 'recovery hold: a closed or absent journal needs no hold and touches nothi
     }
 }
 
+# The two factories return blocks that run later, so these checks use the real ones and replace only the
+# cmdlets below them. The service name matches no real service, in case a stub is ever bypassed.
+Check 'recovery hold: the real service ops stop, disable and read back the configured service' {
+    Invoke-WithTempAppRoot {
+        $savedName = $script:CoworkerServiceName
+        $name = 'CpaCoworkerAbsent-' + [guid]::NewGuid().ToString('N')
+        $script:CoworkerServiceName = $name
+        try {
+            $calls = [System.Collections.Generic.List[string]]::new()
+            function sc.exe { $calls.Add("sc $($args -join ' ')"); $global:LASTEXITCODE = 0 }
+            function Stop-Service { [CmdletBinding()] param([Parameter(Mandatory)] [string] $Name, [switch] $Force) $calls.Add("stop $Name") }
+            function Get-CimInstance {
+                [CmdletBinding()] param($ClassName, $Filter)
+                $calls.Add("read $Filter")
+                [pscustomobject]@{ State = 'Stopped'; StartMode = 'Disabled' }
+            }
+            Start-CoworkerJournal -Operation 'upgrade'
+            $verdict = Invoke-CoworkerRecoveryHold
+            Expect ($verdict -ceq 'held') "verdict $verdict"
+            $expected = "sc config $name start= disabled|stop $name|read Name='$name'"
+            Expect (($calls -join '|') -ceq $expected) "calls: $($calls -join '|')"
+        }
+        finally { $script:CoworkerServiceName = $savedName }
+    }
+}
+
+# The manager starts the Rollback script with '&', so its functions live in that script's scope and not
+# in the global one. A child pwsh started with -Command reproduces that; this suite's own -File run does not.
+Check 'recovery ops: every adapter works when the script is started with &' {
+    $root = New-TempRoot
+    $harness = Join-Path $root 'harness.ps1'
+    Set-Content -LiteralPath $harness -Value @'
+param([string] $WindowsDir, [string] $Root, [string] $TestsDir)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $WindowsDir 'CoworkerKeeper.Common.ps1')
+. (Join-Path $WindowsDir 'Rollback-CoworkerKeeper.ps1') -FunctionsOnly
+. (Join-Path $TestsDir 'Use-IsolatedCoworkerState.ps1')
+$script:CoworkerServiceName = 'CpaCoworkerAbsent-' + [guid]::NewGuid().ToString('N')
+$script:CoworkerAppRoot = $Root
+$calls = [System.Collections.Generic.List[string]]::new()
+function sc.exe { $calls.Add("sc $($args[0])"); $global:LASTEXITCODE = 0 }
+function Start-Service { [CmdletBinding()] param([Parameter(Mandatory)] [string] $Name) $calls.Add("start $Name") }
+function Get-CimInstance {
+    [CmdletBinding()] param($ClassName, $Filter)
+    $calls.Add("read $Filter")
+    [pscustomobject]@{ State = 'Stopped'; StartMode = 'Disabled' }
+}
+function Wait-HealthyEndpoint { param($Url, $Label, $TimeoutSeconds) $calls.Add("ready $Url") }
+function Step { param([string] $Name, [scriptblock] $Body) try { & $Body | Out-Null; "OK $Name" } catch { "BAD ${Name}: $($_.Exception.Message)" } }
+$ops = New-CoworkerRecoveryOps -TargetExe (Get-Process -Id $PID).Path
+$plan = [pscustomobject]@{ PriorState = 'Running'; PriorStartMode = 'Auto'; PriorDelayedAuto = $false }
+Step 'unchanged recovery' { Invoke-CoworkerUnchangedRecovery -Plan $plan -Ops $ops }
+Step 'installed version' { if (-not (& $ops.GetInstalledVersion)) { throw 'no version' } }
+$versions = Join-Path $Root 'versions'
+New-Item -ItemType Directory -Path $versions -Force | Out-Null
+Step 'retention' { & $ops.RunRetention (Join-Path $versions 'kept') }
+Step 'calls' {
+    $name = $script:CoworkerServiceName
+    $expected = "^sc query\|read Name='$name'\|sc config\|start $name\|ready http\S+/readyz$"
+    if (($calls -join '|') -cnotmatch $expected) { throw ($calls -join '|') }
+}
+'@
+    $command = "& '$harness' -WindowsDir '$windowsDir' -Root '$root' -TestsDir '$PSScriptRoot'"
+    $output = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $command 2>&1 | ForEach-Object { "$_" })
+    $good = @($output | Where-Object { $_ -cmatch '\AOK ' })
+    Expect ($good.Count -eq 4) ($output -join ' / ')
+}
+
 # --- Resume attempts, tamper refusal, compensation, availability, paths ---
 $rollbackMarkers = @(
     'rollback-started', 'rollback-service-disabled', 'rollback-writer-stopped',
