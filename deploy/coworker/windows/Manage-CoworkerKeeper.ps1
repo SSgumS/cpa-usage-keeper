@@ -73,11 +73,11 @@ $script:ManagerRolledBackPrefix = 'Upgrade rolled back:'
 # recovered source release without asking for its ZIP.
 $script:ManagerTestedReleasePairs = @(
     [pscustomobject]@{
-        SourceTag       = 'v2.2.3-coworker-beta10'
-        TargetTag       = 'v2.2.3-coworker-beta11'
+        SourceTag       = 'v2.2.3-coworker-beta11'
+        TargetTag       = 'v2.2.3-coworker-beta12'
         SourceInventory = [ordered]@{
-            'cpa-usage-keeper.exe'                                = 'bd00a947694d058a87c5592b80277784383900f0362cf2cd5f64d34df27cab79'
-            'coworker-deploy/CoworkerKeeper.Common.ps1'           = 'a20fd909b37f1f6e0a5ef9c9bc4ded3f6b8b0dd1c8b1619897dfe6d8389e7259'
+            'cpa-usage-keeper.exe'                                = 'fa115ba6dce95198aabc1b852083311fd8e51005850b42b0fa3ca9b933437219'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'           = '22df56f822c96f5337a3077cb5c8c17f64dc56768d9b98b58cc76721ec795c62'
             'coworker-deploy/Register-CoworkerKeeperService.ps1'  = '9bb48ec4579638aae0c8f946e3709c8e79044f31ef2d7ba9aab8d59f35e9eea2'
             'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
             'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
