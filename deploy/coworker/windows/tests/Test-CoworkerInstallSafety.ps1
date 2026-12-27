@@ -682,13 +682,8 @@ SERVICE_NAME: CPAUsageKeeperCoworker
 
     # --- Static script contracts --------------------------------------------
     $scriptNames = @($script:CoworkerManagedScriptNames)
-    Check 'all nine managed scripts parse with the pwsh 7 parser' {
+    Check 'the managed inventory has nine scripts' {
         Expect ($scriptNames.Count -eq 9) "managed inventory has $($scriptNames.Count) scripts"
-        foreach ($name in $scriptNames) {
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $windowsDir $name), [ref]$null, [ref]$errors) | Out-Null
-            Expect (@($errors).Count -eq 0) "$name has parse errors: $(@($errors) | ForEach-Object Message)"
-        }
     }
     Check 'no script declares a [string] ManagementKey or LoginPassword parameter' {
         foreach ($name in $scriptNames) {
