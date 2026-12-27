@@ -45,7 +45,7 @@ esac
 // into SECONDS before each command.
 const releaseScriptStubs = `
 task=CpaCoworkerTests
-linux_pid=''
+linux_pid='' linux_tmp=''
 cd() { [[ $1 == /mnt/c ]] || builtin cd "$@"; }
 sleep() {
   local now
@@ -87,7 +87,7 @@ func runReleaseScript(t *testing.T, plan string, workFiles []string, body string
 
 	script := "set -euo pipefail\n"
 	// Extracted by name: other functions hold heredocs with a "}" in column 0.
-	for _, name := range []string{"die", "win_run", "task_state", "windows_folder", "remove_windows_files", "stop_linux_suites", "run_windows"} {
+	for _, name := range []string{"die", "win_run", "task_state", "windows_folder", "remove_windows_files", "start_linux_suites", "stop_linux_suites", "run_windows"} {
 		function := regexp.MustCompile(`(?m)^` + name + `\(\) \{(?:.*\}$|\n(?:.*\n)*?\}$)`)
 		script += function.FindString(string(content)) + "\n"
 	}
@@ -299,4 +299,46 @@ run_windows suites 1`
 		}
 		run.expectFolder(t, false)
 	})
+}
+
+// SIGTERM skips the cleanup inside pwsh, so the script owns the temp folder of the Linux suites.
+func TestCoworkerReleaseRemovesTheLinuxSuitesTempFolder(t *testing.T) {
+	// A stand-in pwsh that leaves a file in its temp folder and then ends or hangs, as $1 says.
+	const body = `
+cat >"$STUB/bin/pwsh" <<'STUB_PWSH'
+#!/usr/bin/env bash
+mkdir "$TMPDIR/coworker-run-left"
+printf '%s\n' "$TMPDIR" >"$STUB/linux-tmp"
+: >"$STUB/written"
+[[ $(<"$STUB/mode") == hang ]] && exec /bin/sleep 30
+exit 0
+STUB_PWSH
+chmod +x "$STUB/bin/pwsh"
+sleep() { /bin/sleep "$@"; }
+suites=unused linux_log=$(mktemp)
+`
+	for _, mode := range []string{"end", "hang"} {
+		t.Run(mode, func(t *testing.T) {
+			run := runReleaseScript(t, "fault", nil, body+`echo `+mode+` >"$STUB/mode"
+start_linux_suites
+while [[ ! -e $STUB/written ]]; do /bin/sleep 0.05; done
+[[ $(<"$STUB/mode") == hang ]] || wait "$linux_pid"
+stop_linux_suites`)
+			if run.code != 0 {
+				t.Fatalf("exit %d\n%s", run.code, run.stderr)
+			}
+			dir := filepath.Dir(filepath.Dir(run.work))
+			recorded, err := os.ReadFile(filepath.Join(dir, "linux-tmp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			folder := strings.TrimSpace(string(recorded))
+			if folder == dir {
+				t.Fatal("the suites got no temp folder of their own")
+			}
+			if _, err := os.Stat(folder); !os.IsNotExist(err) {
+				t.Fatalf("%s is left behind: %v", folder, err)
+			}
+		})
+	}
 }

@@ -27,6 +27,9 @@ param(
     [string] $PackageChecksumPath
 )
 
+. (Join-Path $PSScriptRoot 'Use-SuiteTempRoot.ps1') -SuiteScriptPath $PSCommandPath -SuiteParameters $PSBoundParameters
+if ($null -ne $suiteExitCode) { exit $suiteExitCode }
+
 $ErrorActionPreference = 'Stop'
 $launcherPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..\scripts\Start-CoworkerDeployment.ps1'))
 . $launcherPath

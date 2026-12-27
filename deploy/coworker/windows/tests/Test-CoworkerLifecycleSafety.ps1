@@ -11,6 +11,9 @@
 [CmdletBinding()]
 param()
 
+. (Join-Path $PSScriptRoot 'Use-SuiteTempRoot.ps1') -SuiteScriptPath $PSCommandPath -SuiteParameters $PSBoundParameters
+if ($null -ne $suiteExitCode) { exit $suiteExitCode }
+
 $ErrorActionPreference = 'Stop'
 $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1')
@@ -2334,6 +2337,92 @@ Check 'rollback capacity: an inherited or recovery run keeps the journal and the
         $calls = $run.Calls -join '|'
         Expect ($run.Exit -ne 0 -and $run.Output -match 'Free' -and $run.Output -match 'choose Recover') "exit $($run.Exit): $($run.Output)"
         Expect ($run.Calls -contains 'hold' -and $calls -notmatch 'stop|disable|journal-complete') "calls: $calls"
+    }
+}
+
+# --- Suite temp root -----------------------------------------------------------
+Check 'suite temp root: a failing run removes what it created and keeps its exit code and arguments' {
+    $root = New-TempRoot
+    try {
+        $probe = Join-Path $root 'probe.ps1'
+        Set-Content -LiteralPath $probe -Value @"
+param([string] `$Record)
+. '$(Join-Path $PSScriptRoot 'Use-SuiteTempRoot.ps1')' -SuiteScriptPath `$PSCommandPath -SuiteParameters `$PSBoundParameters
+if (`$null -ne `$suiteExitCode) { exit `$suiteExitCode }
+`$made = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) 'coworker-probe')
+Set-Content -LiteralPath `$Record -Value `$made.FullName
+throw 'probe failure'
+"@
+        $record = Join-Path $root 'record.txt'
+        $temp = [IO.Path]::GetTempPath()
+        & (Get-Process -Id $PID).Path -NoProfile -File $probe -Record $record *> $null
+        Expect ($LASTEXITCODE -ne 0) 'the failure was swallowed'
+        $made = [IO.File]::ReadAllText($record).Trim()
+        Expect (-not (Test-Path -LiteralPath $made)) "left behind: $made"
+        Expect (-not (Test-Path -LiteralPath (Split-Path -Parent $made))) 'the run folder was left behind'
+        Expect ([IO.Path]::GetTempPath() -ceq $temp) 'the caller temp folder changed'
+    }
+    finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Check 'suite temp root: every suite uses it' {
+    $missing = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Test-*.ps1' -File | Where-Object {
+            [IO.File]::ReadAllText($_.FullName) -notmatch "(?m)^\. \(Join-Path \`$PSScriptRoot 'Use-SuiteTempRoot\.ps1'\)"
+        } | ForEach-Object Name)
+    Expect ($missing.Count -eq 0) "not using it: $($missing -join ', ')"
+}
+
+# --- Rehearsal profile hive unload (functions lifted from the rehearsal script) ---
+& {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Rehearse-CoworkerUpgrade.ps1'), [ref]$tokens, [ref]$errors)
+    $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Dismount-RehearsalProfileHive' }, $true)
+    if ($definition) { . ([scriptblock]::Create($definition.Extent.Text)) }
+
+    $path = 'C:\Windows\ServiceProfiles\rehearsal'
+    $sid = 'S-1-5-80-1-2-3-4-5'
+    $hive = @{}
+    function Get-RehearsalService { $hive.Service }
+    function Get-RehearsalProcesses { param([string] $Sandbox) $hive.Processes }
+    function Get-CimInstance {
+        param([string] $ClassName)
+        if ($ClassName -ceq 'Win32_UserProfile') { $hive.Profiles } else { $hive.All }
+    }
+    function Invoke-CimMethod {
+        param([Parameter(ValueFromPipeline)] $InputObject, [string] $MethodName)
+        process { [pscustomobject]@{ Sid = $InputObject.Sid } }
+    }
+    function Invoke-RehearsalHiveUnload { param([string] $Key) $hive.Unloaded += @($Key); return 0 }
+    function Invoke-HiveCase {
+        param([hashtable] $Change = @{})
+        $hive.Service = $null
+        $hive.Processes = @()
+        $hive.All = @([pscustomobject]@{ Sid = 'S-1-5-18' })
+        $hive.Profiles = @(
+            [pscustomobject]@{ LocalPath = 'C:\Windows\ServiceProfiles\other'; SID = 'S-1-5-80-9-9-9-9-9' },
+            [pscustomobject]@{ LocalPath = $path; SID = $sid })
+        $hive.Unloaded = @()
+        foreach ($name in $Change.Keys) { $hive[$name] = $Change[$name] }
+        Dismount-RehearsalProfileHive -ProfilePath $path -Sandbox 'C:\sandbox'
+        return $hive.Unloaded -join ','
+    }
+
+    Check 'rehearsal hive unload: unloads Classes then the hive of the rehearsal profile SID' {
+        $unloaded = Invoke-HiveCase
+        Expect ($unloaded -ceq "\Registry\User\${sid}_Classes,\Registry\User\$sid") "unloaded: $unloaded"
+    }
+    Check 'rehearsal hive unload: refuses while anything of the account remains or the account is not a service' {
+        $cases = @{
+            'service present'  = @{ Service = [pscustomobject]@{ Name = 'rehearsal' } }
+            'sandbox process'  = @{ Processes = @([pscustomobject]@{ ProcessId = 1 }) }
+            'account process'  = @{ All = @([pscustomobject]@{ Sid = $sid }) }
+            'no profile'       = @{ Profiles = @() }
+            'ordinary account' = @{ Profiles = @([pscustomobject]@{ LocalPath = $path; SID = 'S-1-5-21-1-2-3-1001' }) }
+        }
+        foreach ($case in $cases.Keys) {
+            $unloaded = Invoke-HiveCase -Change $cases[$case]
+            Expect (-not $unloaded) "${case}: unloaded $unloaded"
+        }
     }
 }
 

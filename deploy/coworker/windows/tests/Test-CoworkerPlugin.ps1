@@ -18,6 +18,9 @@
 [CmdletBinding()]
 param()
 
+. (Join-Path $PSScriptRoot 'Use-SuiteTempRoot.ps1') -SuiteScriptPath $PSCommandPath -SuiteParameters $PSBoundParameters
+if ($null -ne $suiteExitCode) { exit $suiteExitCode }
+
 $ErrorActionPreference = 'Stop'
 $windowsDir = Split-Path -Parent $PSScriptRoot
 . (Join-Path $windowsDir 'CoworkerKeeper.Common.ps1')

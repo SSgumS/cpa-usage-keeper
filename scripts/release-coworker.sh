@@ -262,12 +262,19 @@ remove_windows_files() {
 
 # The Linux suites run beside the Windows suites, in their own process group so that one signal reaches
 # every suite process. Their output is kept in a file and printed whole.
-linux_pid='' linux_log=''
+linux_pid='' linux_log='' linux_tmp=''
+# The suites get a temp folder of their own: a signalled suite does not remove its own temp files.
+start_linux_suites() {
+  linux_tmp=$(mktemp -d)
+  # Without the lock descriptor, so a stray process cannot block the next run.
+  TMPDIR=$linux_tmp setsid pwsh -NoProfile -File "$suites" >"$linux_log" 2>&1 9>&- &
+  linux_pid=$!
+}
 # Ends whatever is left of the Linux suites and prints their output. Does nothing when none were started.
 stop_linux_suites() {
   # Ctrl-C also ends a reader such as tee; this and the cleanup after it must outlive the closed pipe.
   trap '' PIPE
-  [[ -n $linux_pid ]] || return 0
+  [[ -n $linux_pid ]] || { rm -rf "$linux_tmp"; return 0; }
   if kill -TERM -- "-$linux_pid" 2>/dev/null; then
     for _ in $(seq 50); do
       kill -0 -- "-$linux_pid" 2>/dev/null || break
@@ -277,6 +284,7 @@ stop_linux_suites() {
   fi
   wait "$linux_pid" 2>/dev/null || true
   linux_pid=''
+  rm -rf "$linux_tmp" || true
   step 'Linux: PowerShell suites, output' || true
   cat "$linux_log" || true
   rm -f "$linux_log"
@@ -662,9 +670,7 @@ local_tests() {
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  # Without the lock descriptor, so a stray process cannot block the next run.
-  setsid pwsh -NoProfile -File "$suites" >"$linux_log" 2>&1 9>&- &
-  linux_pid=$!
+  start_linux_suites
 
   windows_suites
   local linux_code=0

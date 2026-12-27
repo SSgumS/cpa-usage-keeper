@@ -558,6 +558,86 @@ function Get-RehearsalService {
     return Get-CimInstance Win32_Service -Filter "Name='$($script:RehearsalName)'" -ErrorAction SilentlyContinue
 }
 
+# A deleted service's profile can stay loaded, and neither reg unload nor Remove-CimInstance releases it.
+function Invoke-RehearsalHiveUnload {
+    param([Parameter(Mandatory)] [string] $Key)
+    if (-not ('CoworkerRehearsal.Hive' -as [type])) {
+        Add-Type -Namespace CoworkerRehearsal -Name Hive -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)]
+private struct UnicodeString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+[StructLayout(LayoutKind.Sequential)]
+private struct ObjectAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+[DllImport("ntdll.dll")]
+private static extern int RtlAdjustPrivilege(int privilege, bool enable, bool currentThread, out bool wasEnabled);
+[DllImport("ntdll.dll")]
+private static extern int NtUnloadKey2(ref ObjectAttributes targetKey, uint flags);
+
+public static int ForceUnload(string key)
+{
+    // SeBackupPrivilege and SeRestorePrivilege, each put back as it was.
+    var previous = new System.Collections.Generic.Dictionary<int, bool>();
+    try
+    {
+        foreach (int privilege in new[] { 17, 18 })
+        {
+            bool wasEnabled;
+            int adjusted = RtlAdjustPrivilege(privilege, true, false, out wasEnabled);
+            if (adjusted != 0) return adjusted;
+            previous[privilege] = wasEnabled;
+        }
+        return Unload(key);
+    }
+    finally
+    {
+        foreach (var entry in previous)
+        {
+            bool ignored;
+            RtlAdjustPrivilege(entry.Key, entry.Value, false, out ignored);
+        }
+    }
+}
+
+private static int Unload(string key)
+{
+    var name = new UnicodeString { Length = (ushort)(key.Length * 2), MaximumLength = (ushort)(key.Length * 2), Buffer = Marshal.StringToHGlobalUni(key) };
+    IntPtr namePointer = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
+    try
+    {
+        Marshal.StructureToPtr(name, namePointer, false);
+        // OBJ_CASE_INSENSITIVE; REG_FORCE_UNLOAD.
+        var attributes = new ObjectAttributes { Length = Marshal.SizeOf<ObjectAttributes>(), ObjectName = namePointer, Attributes = 0x40 };
+        return NtUnloadKey2(ref attributes, 1);
+    }
+    finally
+    {
+        Marshal.FreeHGlobal(namePointer);
+        Marshal.FreeHGlobal(name.Buffer);
+    }
+}
+'@
+    }
+    return [CoworkerRehearsal.Hive]::ForceUnload($Key)
+}
+
+# Force-unloads only the rehearsal's own virtual service account, and only once nothing of it runs.
+function Dismount-RehearsalProfileHive {
+    param([Parameter(Mandatory)] [string] $ProfilePath, [Parameter(Mandatory)] [string] $Sandbox)
+    if (Get-RehearsalService) { return }
+    if (@(Get-RehearsalProcesses $Sandbox).Count -gt 0) { return }
+    $owned = @(Get-CimInstance Win32_UserProfile | Where-Object { [string]$_.LocalPath -ieq $ProfilePath })
+    if ($owned.Count -ne 1) { return }
+    $sid = [string]$owned[0].SID
+    if ($sid -cnotmatch '^S-1-5-80(-\d+){5}$') { return }
+    $running = @(Get-CimInstance Win32_Process | Where-Object {
+            (($_ | Invoke-CimMethod -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid) -ceq $sid
+        })
+    if ($running.Count -gt 0) { return }
+    foreach ($key in "\Registry\User\${sid}_Classes", "\Registry\User\$sid") {
+        $status = Invoke-RehearsalHiveUnload -Key $key
+        if ($status -ne 0) { Write-Host ('cleanup: unloading {0} returned 0x{1:X8}' -f $key, $status) }
+    }
+}
+
 # Removes only what carries the exact rehearsal name or lies inside the sandbox.
 function Remove-RehearsalLeftovers {
     param([Parameter(Mandatory)] [string] $Sandbox)
@@ -582,6 +662,7 @@ function Remove-RehearsalLeftovers {
     $profilePath = Join-Path $env:SystemRoot "ServiceProfiles\$($script:RehearsalName)"
     # The profile stays loaded for a moment after the service stops.
     $script:RehearsalProfileError = ''
+    $unloadTried = $false
     for ($i = 0; $i -lt 20; $i++) {
         $userProfile = Get-CimInstance Win32_UserProfile | Where-Object { [string]$_.LocalPath -ieq $profilePath }
         if (-not $userProfile -and -not (Test-Path -LiteralPath $profilePath)) { break }
@@ -591,8 +672,17 @@ function Remove-RehearsalLeftovers {
         }
         catch {
             $script:RehearsalProfileError = $_.Exception.Message
-            # A profile Windows holds loaded does not unload within this run's patience; the check warns.
-            if ($userProfile -and $userProfile.Loaded) { break }
+            # A profile Windows still holds after the forced unload is left to a later run; the check warns.
+            if ($userProfile -and $userProfile.Loaded) {
+                if ($unloadTried) { break }
+                $unloadTried = $true
+                try { Dismount-RehearsalProfileHive -ProfilePath $profilePath -Sandbox $Sandbox }
+                catch {
+                    Write-Host "cleanup: forced profile unload failed: $($_.Exception.Message)"
+                    break
+                }
+                continue
+            }
             Start-Sleep -Seconds 2
         }
     }
