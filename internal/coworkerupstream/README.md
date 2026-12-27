@@ -26,6 +26,14 @@ connected-account inventory (ref: DL-004, DL-005, DL-007).
   workers. Inventory and quotas refresh independently, join server-side by auth
   index, and retain their last complete snapshots on incomplete fetches
   (ref: DL-007).
+- Per window id, only current windows cross the boundary: those with no reset or
+  a reset after now, or, when none is current, the newest ended non-partial cycle.
+  Credit Manager returns ended cycles as history for its own week picker; shown
+  beside a current window they read as extra limits. Codename windows are dropped.
+- Release order: ship this Keeper before the Credit Manager that sends
+  `seven_day_model_*` windows. An older Keeper has no label for that id, so it
+  humanises the id into a reworded name and skips the model-name check that this
+  Keeper applies before it shows a model name.
 - Pseudonymization happens inside this package before data crosses the
   boundary: identifiers, indices, names, emails, paths, base_urls,
   credentials, raw errors, warmup detail, and aggregate pool usage are never

@@ -56,6 +56,11 @@
   min-width: 0;
 }
 
+// Ungrouped bars span the full row; Antigravity groups keep their two columns.
+.quotaArea [data-credential-quota-variant] > div > [data-quota-key] {
+  grid-column: 1 / -1;
+}
+
 // Windows without a bar: kept visible, with the reason written out.
 .windowNotes {
   display: flex;

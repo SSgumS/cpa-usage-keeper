@@ -76,6 +76,12 @@ and a server-owned session scope, not an Admin key or browser-selected key.
   the "additional-<number>" fallback; otherwise it shows the generic "Additional
   limit" label. A numbered limit with no duration or name shows "Quota <number>".
   Windows without a computable percentage stay visible with a reason.
+- Claude limits are named by translated labels: "5h · all models", "Weekly · all
+  models", and "Weekly · <model> only" for a per-model weekly window (Opus, Sonnet,
+  or the model name from the upstream label when that name is a plain name, else
+  "Weekly · one model"). Without a translator these windows have no label and show
+  the generic "Quota <number>". Ungrouped bars span the full card row; Antigravity
+  groups keep two columns.
 - API-provider cards list the models of the whole group. Only the tier view
   follows overrides set on a single key.
 - Older servers send no `state` or `reason`; the `standby` flag is the fallback.
@@ -88,7 +94,8 @@ and a server-owned session scope, not an Admin key or browser-selected key.
 - Per-login alias overrides (`model_aliases` in an auth file) are not read by the
   inventory. The tier view follows only the global OAuth alias table and the
   models of provider groups.
-- A Codex additional limit name is checked by shape only (letters, digits, spaces
+- A Codex additional limit name and the Claude per-model weekly name (the
+  "Weekly · <model> only" label) are checked by shape only (letters, digits, spaces
   and `.+()-`, up to 40 characters). The page cannot tell an upstream name from an
   account name of the same shape, so the backend must keep account names out of
-  window labels.
+  window labels. A Claude name that fails the check shows "Weekly · one model".

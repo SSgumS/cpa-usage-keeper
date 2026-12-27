@@ -9,12 +9,19 @@ const window = (overrides: Partial<ConnectedAccountWindow> = {}): ConnectedAccou
   ...overrides,
 });
 
+// Echoes the key and any model option, so a test can see which label key was chosen.
+const translate = (key: string, options?: Record<string, unknown>) => (
+  options?.model === undefined ? key : `${key}:${String(options.model)}`
+);
+
 describe('windowLabel', () => {
   it.each([
-    ['five_hour', '5h'],
-    ['seven_day', 'Weekly'],
-    ['seven_day_opus', '7d Opus'],
-    ['seven_day_sonnet', '7d Sonnet'],
+    ['five_hour', 'coworker.accounts.claude_session'],
+    ['seven_day', 'coworker.accounts.claude_weekly_all'],
+    ['seven_day_oauth_apps', 'coworker.accounts.claude_weekly_oauth_apps'],
+    ['seven_day_cowork', 'coworker.accounts.claude_weekly_cowork'],
+    ['seven_day_opus', 'coworker.accounts.claude_weekly_model:Opus'],
+    ['seven_day_sonnet', 'coworker.accounts.claude_weekly_model:Sonnet'],
     ['extra_usage', 'Extra usage'],
     ['weekly', 'Weekly'],
     ['monthly', 'Monthly'],
@@ -22,7 +29,31 @@ describe('windowLabel', () => {
     ['gemini-5h', '5h'],
     ['3p-weekly', 'Weekly'],
   ])('maps the known id %s to %s', (id, expected) => {
-    expect(windowLabel(window({ id }))).toBe(expected);
+    expect(windowLabel(window({ id }), translate)).toBe(expected);
+  });
+
+  it('names a Claude per-model weekly window with the model name from its label', () => {
+    expect(windowLabel(window({ id: 'seven_day_model_fable', label: 'Fable' }), translate))
+      .toBe('coworker.accounts.claude_weekly_model:Fable');
+  });
+
+  it('falls back to a generic one-model name when the model label is not a plain name', () => {
+    expect(windowLabel(window({ id: 'seven_day_model_fable', label: 'alice@example.com' }), translate))
+      .toBe('coworker.accounts.claude_weekly_one_model');
+    expect(windowLabel(window({ id: 'seven_day_model_fable', label: '' }), translate))
+      .toBe('coworker.accounts.claude_weekly_one_model');
+  });
+
+  it('gives no label to retired codename windows, even when the id reads as a name', () => {
+    expect(windowLabel(window({ id: 'seven_day_omelette' }), translate)).toBeUndefined();
+    expect(windowLabel(window({ id: 'seven_day_omelette' }))).toBeUndefined();
+    expect(windowLabel(window({ id: 'iguana_necktie', duration_seconds: 604800 }), translate)).toBeUndefined();
+    expect(windowLabel(window({ id: 'iguana_necktie' }))).toBeUndefined();
+  });
+
+  it('has no label for Claude windows without a translator, so the caller shows a generic label', () => {
+    expect(windowLabel(window({ id: 'five_hour' }))).toBeUndefined();
+    expect(windowLabel(window({ id: 'seven_day_model_fable', label: 'Fable' }))).toBeUndefined();
   });
 
   it('names an xAI product window with its product and the period from the duration', () => {
@@ -59,7 +90,7 @@ describe('windowLabel', () => {
   });
 
   it('never returns the raw snake_case id or the backend label for a known id', () => {
-    expect(windowLabel(window({ id: 'seven_day_cowork', label: '周限额' }))).toBe('7d Cowork');
+    expect(windowLabel(window({ id: 'seven_day_cowork', label: '周限额' }), translate)).toBe('coworker.accounts.claude_weekly_cowork');
   });
 
   it('derives a 5h or Weekly label from duration_seconds for Codex-style role ids', () => {

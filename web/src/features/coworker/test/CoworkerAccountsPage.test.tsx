@@ -372,18 +372,18 @@ describe('connected account cards', () => {
     const html = renderContent({ ...baseResponse, items: [account({
       models: ['model-one'], windows: [{ id: 'five_hour', label: 'raw label', unit: 'percentage', remaining: 75, limit: 100, used_ratio: 0.25 }],
     })] });
-    expect(html).toContain('5h');
+    expect(html).toContain('coworker.accounts.claude_session');
     expect(html).not.toContain('five_hour');
     expect(html).not.toContain('raw label');
     expect(visibleText(html).match(/75%/g)).toHaveLength(1);
-    expect(html.indexOf('5h')).toBeLessThan(html.indexOf('model-one'));
+    expect(html.indexOf('coworker.accounts.claude_session')).toBeLessThan(html.indexOf('model-one'));
   });
 
   it('marks a partial window and keeps its reset time', () => {
     const html = renderContent({ ...baseResponse, items: [account({ windows: [
       { id: 'seven_day', label: 'x', unit: 'percentage', remaining: 40, limit: 100, partial: true, resets_at: '2026-12-25T10:00:00Z' },
     ] })] });
-    expect(html).toContain('Weekly coworker.accounts.partial');
+    expect(html).toContain('coworker.accounts.claude_weekly_all coworker.accounts.partial');
     expect(html).toContain('40%');
   });
 

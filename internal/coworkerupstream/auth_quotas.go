@@ -244,7 +244,7 @@ func pseudonymize(item authQuotasItem, pseudonyms *Pseudonymizer) ConnectedAccou
 		Windows:       make([]ConnectedQuotaWindow, 0, len(item.Windows)),
 		JoinAuthIndex: item.AuthIndex,
 	}
-	for _, window := range item.Windows {
+	for _, window := range coworkerWindows(item.Windows, time.Now()) {
 		out.Windows = append(out.Windows, ConnectedQuotaWindow{
 			ID: window.ID, Label: window.Label, Unit: window.Unit,
 			Used: window.Used, Remaining: window.Remaining, Limit: window.Limit,
@@ -253,6 +253,57 @@ func pseudonymize(item authQuotasItem, pseudonyms *Pseudonymizer) ConnectedAccou
 		})
 	}
 	return out
+}
+
+// retiredWindowIDs are codename windows that must never reach the browser.
+var retiredWindowIDs = map[string]struct{}{
+	"seven_day_omelette": {},
+	"iguana_necktie":     {},
+}
+
+// coworkerWindows keeps, per window id, the windows a viewer should see: every
+// current window (no reset, or a reset after now), or, when none is current,
+// the newest ended non-partial cycle. Credit Manager returns ended cycles as
+// history for its own week picker; shown beside a current window they read as
+// extra limits. Input order is preserved.
+func coworkerWindows(windows []authQuotasWindow, now time.Time) []authQuotasWindow {
+	visible := make([]authQuotasWindow, 0, len(windows))
+	for _, window := range windows {
+		if _, retired := retiredWindowIDs[window.ID]; !retired {
+			visible = append(visible, window)
+		}
+	}
+	hasCurrent := make(map[string]bool, len(visible))
+	for _, window := range visible {
+		if isCurrentWindow(window, now) {
+			hasCurrent[window.ID] = true
+		}
+	}
+	newestEnded := make(map[string]int, len(visible))
+	for index, window := range visible {
+		if hasCurrent[window.ID] || window.Partial || isCurrentWindow(window, now) {
+			continue
+		}
+		best, seen := newestEnded[window.ID]
+		if !seen || window.ResetsAt.After(*visible[best].ResetsAt) {
+			newestEnded[window.ID] = index
+		}
+	}
+	out := make([]authQuotasWindow, 0, len(visible))
+	for index, window := range visible {
+		if isCurrentWindow(window, now) {
+			out = append(out, window)
+			continue
+		}
+		if chosen, seen := newestEnded[window.ID]; seen && chosen == index {
+			out = append(out, window)
+		}
+	}
+	return out
+}
+
+func isCurrentWindow(window authQuotasWindow, now time.Time) bool {
+	return window.ResetsAt == nil || window.ResetsAt.After(now)
 }
 
 // safeWindowScope passes only the scopes credit-manager defines, so upstream free

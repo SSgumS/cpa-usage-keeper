@@ -6,14 +6,6 @@ import type { ConnectedAccountWindow } from './coworkerApi';
 // the Credit Manager window ids in credit-manager/internal/service/auth_quota_*.go.
 // Raw ids and upstream labels are never shown; unknown ids are humanised.
 const KNOWN_WINDOW_LABELS: Readonly<Record<string, string>> = {
-  five_hour: '5h',
-  seven_day: 'Weekly',
-  seven_day_oauth_apps: '7d OAuth Apps',
-  seven_day_opus: '7d Opus',
-  seven_day_sonnet: '7d Sonnet',
-  seven_day_cowork: '7d Cowork',
-  seven_day_omelette: '7d Omelette',
-  iguana_necktie: 'Iguana Necktie',
   extra_usage: 'Extra usage',
   'on-demand': 'On demand',
   // Antigravity windows sit under a model-group heading, so the period alone names them.
@@ -22,6 +14,26 @@ const KNOWN_WINDOW_LABELS: Readonly<Record<string, string>> = {
   '3p-5h': '5h',
   '3p-weekly': 'Weekly',
 };
+
+// Codename windows the backend no longer sends. They get no label, since humanising
+// the id would print the codename.
+const RETIRED_WINDOW_IDS: ReadonlySet<string> = new Set(['seven_day_omelette', 'iguana_necktie']);
+
+// Claude limits are named by translated labels; without a translator they have no label.
+const CLAUDE_WINDOW_LABEL_KEYS: Readonly<Record<string, string>> = {
+  five_hour: 'coworker.accounts.claude_session',
+  seven_day: 'coworker.accounts.claude_weekly_all',
+  seven_day_oauth_apps: 'coworker.accounts.claude_weekly_oauth_apps',
+  seven_day_cowork: 'coworker.accounts.claude_weekly_cowork',
+};
+
+// Opus and Sonnet weekly windows name their model in the id itself.
+const CLAUDE_FIXED_MODEL_NAMES: Readonly<Record<string, string>> = {
+  seven_day_opus: 'Opus',
+  seven_day_sonnet: 'Sonnet',
+};
+
+const CLAUDE_MODEL_WINDOW = /^seven_day_model_/;
 
 // Account-level periods follow the reported duration; the id is only a fallback.
 const PERIOD_LABELS: Readonly<Record<string, string>> = {
@@ -119,6 +131,17 @@ function additionalLimitBase(window: ConnectedAccountWindow, translate?: Transla
   return translate?.('coworker.accounts.additional_limit');
 }
 
+// A per-model weekly window names its model from the upstream label only when that label is a plain name.
+function claudeModelWindowLabel(window: ConnectedAccountWindow, id: string, translate?: Translate): string | undefined {
+  const raw = typeof window.label === 'string' ? window.label.trim() : '';
+  const model = Object.hasOwn(CLAUDE_FIXED_MODEL_NAMES, id)
+    ? CLAUDE_FIXED_MODEL_NAMES[id]
+    : (SAFE_LIMIT_NAME.test(raw) ? raw : undefined);
+  return model
+    ? translate?.('coworker.accounts.claude_weekly_model', { model })
+    : translate?.('coworker.accounts.claude_weekly_one_model');
+}
+
 export function antigravityQuotaGroupKey(id: string): string | undefined {
   const trimmed = id.trim();
   return ANTIGRAVITY_GROUP_PREFIXES.find(([prefix]) => trimmed.startsWith(prefix))?.[1];
@@ -126,10 +149,14 @@ export function antigravityQuotaGroupKey(id: string): string | undefined {
 
 export function windowLabel(window: ConnectedAccountWindow, translate?: Translate): string | undefined {
   const id = window.id.trim();
-  if (!id) return undefined;
+  if (!id || RETIRED_WINDOW_IDS.has(id)) return undefined;
   const duration = isValidCount(window.duration_seconds) ? durationLabel(window.duration_seconds) : undefined;
   if (window.scope === 'product') return productWindowLabel(window, duration, translate);
   if (Object.hasOwn(PERIOD_LABELS, id)) return duration ?? PERIOD_LABELS[id];
+  if (Object.hasOwn(CLAUDE_WINDOW_LABEL_KEYS, id)) return translate?.(CLAUDE_WINDOW_LABEL_KEYS[id]);
+  if (Object.hasOwn(CLAUDE_FIXED_MODEL_NAMES, id) || CLAUDE_MODEL_WINDOW.test(id)) {
+    return claudeModelWindowLabel(window, id, translate);
+  }
   if (Object.hasOwn(KNOWN_WINDOW_LABELS, id)) return KNOWN_WINDOW_LABELS[id];
 
   const role = ROLE_SUFFIX.exec(id);
