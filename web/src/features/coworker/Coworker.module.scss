@@ -80,6 +80,18 @@
   color: var(--warning-color, $warning-color);
 }
 
+// One row per detail: inline nowrap rows would form a single unbreakable line.
+.syncDetails {
+  min-width: 0;
+
+  > .syncFreshnessLane {
+    display: block;
+    margin-top: 4px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 // Overview stat cards reuse the key-viewer stat card visual contract:
 // accent strip, large value, label underneath.
 .statGrid {

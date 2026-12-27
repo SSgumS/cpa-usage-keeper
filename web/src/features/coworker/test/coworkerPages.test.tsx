@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -121,6 +123,17 @@ describe('coworker freshness state contract', () => {
     const unavailableHtml = renderToStaticMarkup(<SyncFreshnessBanner sync={{ ...freshSync, source_available: false }} />);
     expect(unavailableHtml).toContain('coworker.sync.source_unavailable');
     expect(unavailableHtml).not.toContain('coworker.sync.data_stale');
+  });
+});
+
+describe('admin sync details layout', () => {
+  // Inline nowrap rows have no break point between them and run out of the banner.
+  it('stacks the detail rows and lets them wrap', () => {
+    const styles = readFileSync(resolve(process.cwd(), 'src/features/coworker/Coworker.module.scss'), 'utf8');
+
+    expect(styles).toContain('> .syncFreshnessLane {\n    display: block;');
+    expect(styles).toMatch(/\.syncDetails \{[^}]*min-width: 0;/);
+    expect(styles).toContain('white-space: normal;\n    overflow-wrap: anywhere;');
   });
 });
 

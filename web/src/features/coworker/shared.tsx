@@ -97,7 +97,7 @@ function AdminSyncBanner({ sync }: { sync: SyncFreshness }) {
           {sync.stale && <strong className={styles.syncFreshnessWarning}>{t('coworker.sync.data_stale')}</strong>}
         </>
       )}
-      <details data-sync-details>
+      <details className={styles.syncDetails} data-sync-details>
         <summary>{t('coworker.sync.sync_details')}</summary>
         <span className={styles.syncFreshnessLane}>
           {t('coworker.sync.last_attempt')}: {sync.last_attempt_at ? new Date(sync.last_attempt_at).toLocaleString() : t('coworker.sync.last_attempt_none')}
