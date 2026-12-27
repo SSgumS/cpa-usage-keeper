@@ -623,7 +623,7 @@ function Exit-CoworkerOperationLock {
 # Release CI parses the KeeperVersion, WinSWVersion, WinSWFileName and
 # WinSWSha256 lines below (release-policy.yml, release-binaries.yml): keep each as
 # a single `$script:Name = 'value'` line.
-$script:KeeperVersion = 'v2.2.3-coworker-beta12'
+$script:KeeperVersion = 'v2.2.3-coworker-beta13'
 $script:KeeperAssetName = "cpa-usage-keeper_$($script:KeeperVersion)_windows_amd64.zip"
 $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/releases/download/$($script:KeeperVersion)"
 # Credit Manager is an independently released CPA plugin: Keeper pins no plugin
