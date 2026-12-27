@@ -75,16 +75,16 @@ $script:ManagerRolledBackPrefix = 'Upgrade rolled back:'
 # recovered source release without asking for its ZIP.
 $script:ManagerTestedReleasePairs = @(
     [pscustomobject]@{
-        SourceTag       = 'v2.2.3-coworker-beta12'
-        TargetTag       = 'v2.2.3-coworker-beta13'
+        SourceTag       = 'v2.2.3-coworker-beta13'
+        TargetTag       = 'v2.2.3-coworker-beta14'
         SourceInventory = [ordered]@{
-            'cpa-usage-keeper.exe'                                = '578bd0c878b74b18cee5d9a24975f1c4f79e20941b95c1780b0cf8d29b2ae8cd'
-            'coworker-deploy/CoworkerKeeper.Common.ps1'           = '148fea47bda756e50f15868b63d42dd9e02111476c2fef0ed86f374132ada316'
+            'cpa-usage-keeper.exe'                                = '8733e2a7803b462ea3acc9718e4e009bd353d5c22c3b1d95c083e73285c369bf'
+            'coworker-deploy/CoworkerKeeper.Common.ps1'           = '77233baaddc8b3e09ead07fbdaf45bf324e5cdc022dd0f61770ca36091a2d3c3'
             'coworker-deploy/Register-CoworkerKeeperService.ps1'  = '9bb48ec4579638aae0c8f946e3709c8e79044f31ef2d7ba9aab8d59f35e9eea2'
             'coworker-deploy/coworker-deploy-parser.exe'          = '5ec9be7ebd7ecad31aa8bf5d18c77aab7392d7febd6cd3f2d4317a2807b206d1'
             'coworker-deploy/WinSW-x64.exe'                       = 'a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20'
             'coworker-deploy/Install-CoworkerKeeper.ps1'          = 'e48d76cb8b5ad00bcf30e1fcedecc48b39e4d88bc12ba6544923dcb287b87c44'
-            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = '52b8b63b13e49acadcc7f7ba5f1a7749912b9afc61c0569dad327189500d355b'
+            'coworker-deploy/Rollback-CoworkerKeeper.ps1'         = '0b80cd3440231c71d7ccc63127e98aeec7ab58bb09fea84f347251a2335d7d54'
             'coworker-deploy/Test-CoworkerKeeperDeployment.ps1'   = '637d742202f7228978a8192633ba016dc3c321b25f505055f9fdff05a2f49f96'
             'coworker-deploy/Test-CreditManagerPricingGate.ps1'   = 'b0ba57b2602397b14e15ee265f0f133b7a1602e112b70ba530d09924770ec46c'
             'coworker-deploy/Uninstall-CoworkerKeeper.ps1'        = '87311a1219d988482c9e9d028dd57987bcb66b07d81cea0a700e1d350a549d15'
