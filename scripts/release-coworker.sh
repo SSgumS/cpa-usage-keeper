@@ -46,24 +46,39 @@ case "${1:-}" in
 esac
 [[ $# -eq 1 ]] || die "$usage"
 
-# WSL sometimes fails to start a Windows program ("accept4 failed 110"); nothing ran then, so retry.
-win_powershell() {
-  local out err attempt code
-  err=$(mktemp)
-  for attempt in 1 2 3 4 5; do
+# With fragmented memory WSL cannot open the sockets that start a Windows program ("accept4 failed 110").
+# Windows creates the process only after they are all open, so nothing ran and repeating is safe.
+# Returns the program's exit code, or 75 when it never started: schtasks.exe itself answers with 1.
+win_run() {
+  local program=$1 out err attempt code
+  shift
+  err=$(mktemp) || return 75
+  for attempt in $(seq 10); do
     code=0
-    out=$(cd /mnt/c && pwsh.exe -NoProfile "$@" 2>"$err") || code=$?
-    if (( code == 0 )) && [[ -n $out ]]; then break; fi
-    grep -qF 'accept4 failed 110' "$err" <(printf '%s\n' "$out") || break
-    (( attempt == 5 )) || sleep $((attempt * 2))
+    out=$(cd /mnt/c && "$program" "$@" 2>"$err") || code=$?
+    (( code != 0 )) && grep -qF 'accept4 failed 110' "$err" || break
+    code=75
+    # Cleanup calls this after Ctrl-C may have closed the log pipe.
+    printf 'release: WSL could not start %s (try %s of 10)\n' "$program" "$attempt" >&2 || true
+    (( attempt == 10 )) || sleep $((attempt * 2))
   done
-  cat "$err" >&2
+  cat "$err" >&2 || true
   rm -f "$err"
   [[ -z $out ]] || printf '%s\n' "$out" | tr -d '\r'
   return "$code"
 }
-task_exists() { (cd /mnt/c && schtasks.exe /query /tn "$task") >/dev/null 2>&1; }
-task_running() { (cd /mnt/c && schtasks.exe /query /tn "$task" /fo csv /nh) | grep -q '"Running"'; }
+win_powershell() { win_run pwsh.exe -NoProfile "$@"; }
+# missing means schtasks.exe answered with an error; unknown means it gave no answer.
+# 126 and 127 come from the shell when it cannot execute the program.
+task_state() {
+  local out code=0
+  out=$(win_run schtasks.exe /query /tn "$task" /fo csv /nh) || code=$?
+  if (( code == 75 || code == 126 || code == 127 )); then echo unknown
+  elif (( code != 0 )); then echo missing
+  elif [[ $out == *'"Running"'* ]]; then echo running
+  else echo idle
+  fi
+}
 
 # One administrator click, once. The task then runs the suites elevated without asking.
 # Any program running as this user can start it, so it is a standing way to gain administrator rights.
@@ -83,7 +98,10 @@ PS1
   setup_win=${setup_win//$quote/$quote$quote}
   win_powershell -Command "Start-Process -FilePath (Get-Process -Id \$PID).Path -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"$setup_win\"'" ||
     die 'the setup did not start (was the administrator prompt declined?)'
-  task_exists || die "the $task task was not registered"
+  case $(task_state) in
+    idle | running) ;;
+    *) die "the $task task was not registered" ;;
+  esac
   echo "Registered the $task scheduled task. Releases need no further approval."
   exit 0
 fi
@@ -184,7 +202,10 @@ if (( ! resume )); then
   for tool in go pwsh pwsh.exe schtasks.exe wslpath curl python3 npm unzip; do
     command -v "$tool" >/dev/null || die "$tool is not on PATH"
   done
-  task_exists || die "the $task scheduled task is missing; run: scripts/release-coworker.sh --setup (one administrator click)"
+  case $(task_state) in
+    missing) die "the $task scheduled task is missing; run: scripts/release-coworker.sh --setup (one administrator click)" ;;
+    unknown) die 'WSL cannot start Windows programs right now; run again later' ;;
+  esac
 
   # The version being built and the source release of its upgrade.
   published=$(published_tags) || die 'could not list the published releases'
@@ -226,9 +247,12 @@ remove_windows_files() {
   if [[ -e $work/started && ! -e $work/done ]]; then
     printf 'release: waiting for the elevated Windows run to finish\n' >&2 || true
     sleep 15
-    for _ in $(seq 125); do
+    # A deadline, as one unanswered query takes minutes; it is past the task's 20 minute limit.
+    local deadline=$((SECONDS + 1250)) state
+    while (( SECONDS < deadline )); do
       [[ -e $work/done ]] && break
-      task_running || break
+      state=$(task_state)
+      [[ $state == running || $state == unknown ]] || break
       sleep 10
     done
   fi
@@ -467,7 +491,12 @@ windows_folder() {
   appdata=$(win_powershell -Command '[Environment]::GetFolderPath("LocalApplicationData")') || appdata=''
   [[ -n $appdata ]] || die 'could not find the Windows local application data folder'
   work="$(wslpath -u "$appdata")/cpa-coworker-tests"
-  if task_running; then die 'the Windows test task is still running; wait for it'; fi
+  case $(task_state) in
+    idle) ;;
+    running) die 'the Windows test task is still running; wait for it' ;;
+    missing) die "the $task scheduled task is missing; run: scripts/release-coworker.sh --setup (one administrator click)" ;;
+    *) die 'WSL cannot start Windows programs right now; run again later' ;;
+  esac
 
   trap 'stop_linux_suites; remove_windows_files' EXIT
   trap 'exit 130' INT
@@ -487,9 +516,15 @@ windows_folder() {
 # Runs $work/run.ps1 through the elevated task and collects its result and log.
 # Arguments: label, minutes to wait (longer than the limit inside run.ps1).
 run_windows() {
-  local label=$1 minutes=$2 result
+  local label=$1 minutes=$2 result code=0
   : >"$work/started"
-  (cd /mnt/c && schtasks.exe /run /tn "$task") >/dev/null || die "could not start the $task task"
+  win_run schtasks.exe /run /tn "$task" >/dev/null || code=$?
+  if (( code == 75 )); then
+    # Nothing to wait for.
+    rm -f "$work/started"
+    die 'WSL cannot start Windows programs right now; run again later'
+  fi
+  (( code == 0 )) || die "could not start the $task task"
   for _ in $(seq $((minutes * 6))); do
     [[ -e $work/done ]] && break
     sleep 10
