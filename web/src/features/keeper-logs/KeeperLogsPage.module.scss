@@ -50,8 +50,9 @@
   border-bottom: 1px solid var(--border-color);
   color: var(--text-primary);
 
+  // --warning-color is the same red as --error-color.
   &[data-level='warn'] .level {
-    color: var(--warning-color, $warning-color);
+    color: #b45309;
   }
 
   &[data-level='error'] .level,
@@ -59,6 +60,10 @@
   &[data-level='panic'] .level {
     color: var(--error-color);
   }
+}
+
+:global([data-theme='dark']) .line[data-level='warn'] .level {
+  color: #fbbf24;
 }
 
 .time,

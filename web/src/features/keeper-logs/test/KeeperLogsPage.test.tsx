@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act, createRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -21,6 +23,15 @@ const logPage = (texts: string[], patch: Partial<KeeperLogPage> = {}): KeeperLog
 })
 
 describe('KeeperLogsPage', () => {
+  // The theme's warning and error tokens are the same red, so warn needs its own color.
+  it('colors warn amber in both themes and leaves error red', () => {
+    const styles = readFileSync(resolve(process.cwd(), 'src/features/keeper-logs/KeeperLogsPage.module.scss'), 'utf8')
+
+    expect(styles).toContain("&[data-level='warn'] .level {\n    color: #b45309;")
+    expect(styles).toContain(":global([data-theme='dark']) .line[data-level='warn'] .level {\n  color: #fbbf24;")
+    expect(styles).toContain("&[data-level='panic'] .level {\n    color: var(--error-color);")
+  })
+
   let container: HTMLDivElement
   let root: Root
   let visibility: DocumentVisibilityState
