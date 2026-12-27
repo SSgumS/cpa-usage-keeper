@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -246,7 +247,7 @@ func TestIncompleteModelsOmitShares(t *testing.T) {
 }
 
 func TestIncompleteInventoryRetainsCompleteSnapshot(t *testing.T) {
-	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
+	cache := newTestAccountsCache(t)
 	complete := connectedInventorySnapshot{fetchedAt: time.Now().Add(-2 * time.Minute), entries: []connectedInventoryEntry{{Provider: "original"}}}
 	partial := connectedInventorySnapshot{fetchedAt: time.Now(), modelsIncomplete: true, entries: []connectedInventoryEntry{{Provider: "partial"}}}
 	cache.replaceInventoryIfComplete(complete)
@@ -255,7 +256,7 @@ func TestIncompleteInventoryRetainsCompleteSnapshot(t *testing.T) {
 	if state.lastAttemptComplete || !state.stale || state.snapshot.entries[0].Provider != "original" {
 		t.Fatalf("state = %+v, snapshot = %+v", state, state.snapshot)
 	}
-	cold := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
+	cold := newTestAccountsCache(t)
 	cold.replaceInventoryIfComplete(partial)
 	if state := cold.currentInventory(); state.snapshot == nil || state.lastAttemptComplete {
 		t.Fatalf("cold state = %+v", state)
@@ -282,7 +283,7 @@ func TestDuplicateJoinIndicesRemainUnjoined(t *testing.T) {
 }
 
 func TestConnectedResponseReportsStaleInventoryAndAmbiguousJoin(t *testing.T) {
-	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
+	cache := newTestAccountsCache(t)
 	cache.replaceIfComplete(coworkerupstream.ConnectedAccountsPage{FetchedAt: time.Now(), Items: []coworkerupstream.ConnectedAccount{{JoinAuthIndex: "x"}, {JoinAuthIndex: "x"}}})
 	cache.replaceInventoryIfComplete(connectedInventorySnapshot{fetchedAt: time.Now().Add(-2 * time.Minute), entries: []connectedInventoryEntry{{Kind: connectedInventoryKindAuth, AuthIndex: "x"}}, strategyIncomplete: true, routingStrategy: "unknown"})
 	response := httptest.NewRecorder()
@@ -299,7 +300,7 @@ func TestConnectedResponseReportsStaleInventoryAndAmbiguousJoin(t *testing.T) {
 }
 
 func TestFailedStrategyKeepsPriorValueWithoutDiscardingCards(t *testing.T) {
-	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
+	cache := newTestAccountsCache(t)
 	cache.replaceInventoryIfComplete(connectedInventorySnapshot{routingStrategy: "cpa-native"})
 	cache.replaceInventoryIfComplete(connectedInventorySnapshot{routingStrategy: "unknown", strategyIncomplete: true, entries: []connectedInventoryEntry{{Provider: "new"}}})
 	state := cache.currentInventory()
@@ -341,5 +342,55 @@ func TestBackendsMadeIdenticalByLabelProtectionMerge(t *testing.T) {
 
 	if len(backends) != 1 || backends[0].Model != "" || backends[0].Share != 1 || backends[0].Accounts != 1 {
 		t.Fatalf("backends = %+v, want one merged row", backends)
+	}
+}
+
+func newTestAccountsCache(t *testing.T) *ConnectedAccountsCache {
+	t.Helper()
+	return NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms).WithAccountNames(newTestAccountNames(t))
+}
+
+func TestConnectedCardsAndBackendsCarryAccountNames(t *testing.T) {
+	cache := newTestAccountsCache(t)
+	inventory := cpa.ConnectedInventory{
+		Auths: []cpa.InventoryAuth{
+			{ID: "codex", AuthIndex: "codex-1", Provider: "codex", Models: []string{"low"}},
+			{ID: "claude", AuthIndex: "claude-1", Provider: "claude"},
+		},
+		ProviderGroups: []cpa.InventoryProviderGroup{{
+			Type: connectedOpenAICompatibilityType, Name: "private-group", Models: []cpa.InventoryModelAlias{{Name: "model-x", Alias: "low"}},
+			Keys: []cpa.InventoryProviderKey{{AuthIndex: "compat-1"}, {AuthIndex: "compat-2"}},
+		}},
+		FetchedAt: time.Now(),
+	}
+	if err := refreshConnectedInventoryOnce(context.Background(), labelLeakSource(inventory), nil, cache); err != nil {
+		t.Fatalf("refresh inventory: %v", err)
+	}
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	coworkerConnectedAccounts(cache)(ctx)
+	var body struct {
+		Items []struct {
+			Pseudonym string `json:"pseudonym"`
+		} `json:"items"`
+		Tiers []connectedRoutedTier `json:"tiers"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	var titles []string
+	for _, item := range body.Items {
+		titles = append(titles, item.Pseudonym)
+	}
+	if want := "Claude 1|Codex 1|OpenAI-compatible 1|OpenAI-compatible 2"; strings.Join(titles, "|") != want {
+		t.Fatalf("cards = %v, want %s", titles, want)
+	}
+	labels := map[string]bool{}
+	for _, backend := range body.Tiers[0].Backends {
+		labels[backend.Label] = true
+	}
+	if !labels["Codex"] || !labels["OpenAI-compatible 1, OpenAI-compatible 2"] {
+		t.Fatalf("low tier labels = %v", labels)
 	}
 }

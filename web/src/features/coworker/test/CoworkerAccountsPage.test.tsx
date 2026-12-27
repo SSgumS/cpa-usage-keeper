@@ -47,9 +47,9 @@ const routedTiers: RoutingTier[] = [
   {
     alias: 'low',
     backends: [
-      { provider: 'openai', model: 'gpt-small', share: 0.6, state: 'active' },
-      { provider: 'anthropic', model: '', share: 0.4, state: 'active' },
-      { provider: 'gemini', model: 'standby-only', share: 0, state: 'standby', priority: 2 },
+      { provider: 'openai', label: 'OpenAI', model: 'gpt-small', share: 0.6, state: 'active' },
+      { provider: 'anthropic', label: 'Anthropic', model: '', share: 0.4, state: 'active' },
+      { provider: 'gemini', label: 'Gemini', model: 'standby-only', share: 0, state: 'standby', priority: 2 },
     ],
   },
 ];
@@ -149,9 +149,9 @@ describe('configured backend mix', () => {
 
   it('keeps active rows with a zero share listed as covered, with a dash and no chart slice', () => {
     const tiers: RoutingTier[] = [{ alias: 'low', backends: [
-      { provider: 'claude', model: '', share: 1, state: 'active' },
-      { provider: 'claude', model: 'opus', share: 0, state: 'active' },
-      { provider: 'claude', model: 'haiku', share: 0, state: 'active' },
+      { provider: 'claude', label: 'Claude', model: '', share: 1, state: 'active' },
+      { provider: 'claude', label: 'Claude', model: 'opus', share: 0, state: 'active' },
+      { provider: 'claude', label: 'Claude', model: 'haiku', share: 0, state: 'active' },
     ] }];
     const view = buildRoutingTiers(tiers)[0];
     const html = renderToStaticMarkup(<RoutingTierPanel tier={view} colorSlots={buildBackendColorSlots([view])} />);
@@ -166,10 +166,10 @@ describe('configured backend mix', () => {
 
   it('lists a tier with only unavailable backends with their reasons instead of saying no data', () => {
     const tiers: RoutingTier[] = [{ alias: 'xhigh', backends: [
-      { provider: 'devin', model: 'd', share: 0, state: 'unavailable', reason: 'no_login', accounts: 0 },
-      { provider: 'openai', model: 'o', share: 0, state: 'unavailable', reason: 'not_registered', accounts: 1 },
-      { provider: 'kimi', model: 'k', share: 0, state: 'unavailable', reason: 'disabled', accounts: 3 },
-      { provider: 'codex', model: 'c', share: 0, state: 'unavailable', reason: 'zero_weight', accounts: 1 },
+      { provider: 'devin', label: 'Devin', model: 'd', share: 0, state: 'unavailable', reason: 'no_login', accounts: 0 },
+      { provider: 'openai', label: 'OpenAI', model: 'o', share: 0, state: 'unavailable', reason: 'not_registered', accounts: 1 },
+      { provider: 'kimi', label: 'Kimi', model: 'k', share: 0, state: 'unavailable', reason: 'disabled', accounts: 3 },
+      { provider: 'codex', label: 'Codex', model: 'c', share: 0, state: 'unavailable', reason: 'zero_weight', accounts: 1 },
     ] }];
     const html = renderContent({ ...baseResponse, tiers });
     expect(html).toContain('coworker.accounts.routing_unavailable');
@@ -185,8 +185,8 @@ describe('configured backend mix', () => {
 
   it('never gives an unavailable row a percentage', () => {
     const tiers: RoutingTier[] = [{ alias: 'low', backends: [
-      { provider: 'anthropic', model: 'm', share: 1, state: 'active' },
-      { provider: 'devin', model: 'd', share: 0.5, state: 'unavailable', reason: 'no_login' },
+      { provider: 'anthropic', label: 'Anthropic', model: 'm', share: 1, state: 'active' },
+      { provider: 'devin', label: 'Devin', model: 'd', share: 0.5, state: 'unavailable', reason: 'no_login' },
     ] }];
     const view = buildRoutingTiers(tiers)[0];
     const html = renderToStaticMarkup(<RoutingTierPanel tier={view} colorSlots={buildBackendColorSlots([view])} />);
@@ -214,8 +214,8 @@ describe('configured backend mix', () => {
 
   it('shows the logins count only when a row is behind more than one account', () => {
     const tiers: RoutingTier[] = [{ alias: 'low', backends: [
-      { provider: 'claude', model: 'a', share: 0.5, state: 'active', accounts: 2 },
-      { provider: 'codex', model: 'b', share: 0.5, state: 'active', accounts: 1 },
+      { provider: 'claude', label: 'Claude', model: 'a', share: 0.5, state: 'active', accounts: 2 },
+      { provider: 'codex', label: 'Codex', model: 'b', share: 0.5, state: 'active', accounts: 1 },
     ] }];
     const html = renderContent({ ...baseResponse, tiers });
     expect(html).toContain('coworker.accounts.routing_accounts(2)');
@@ -252,7 +252,7 @@ describe('observed backend mix', () => {
         alias: 'low',
         requests: 10,
         backends: [
-          { provider: 'claude', model: 'opus', requests: 7, share: 0.7 },
+          { provider: 'claude', label: 'Claude', model: 'opus', requests: 7, share: 0.7 },
           { provider: '', model: '', requests: 3, share: 0.3 },
         ],
       },
@@ -333,22 +333,20 @@ describe('connected account cards', () => {
     expect(html).not.toContain('weird-upstream');
   });
 
-  it('titles brands with their spelling, numbers repeats, and never shows raw provider strings', () => {
+  it('titles each card with the server name, once, and never shows raw provider strings', () => {
     const html = renderContent({
       ...baseResponse,
       items: [
-        account({ pseudonym: 'c-1', provider: 'claude', plan: 'max_20x' }),
-        account({ pseudonym: 'c-2', provider: 'claude' }),
-        account({ pseudonym: 'd-1', provider: 'devin' }),
-        account({ pseudonym: 'o-1', provider: 'openai-compatibility/secret-group', kind: 'ai_provider' }),
-        account({ pseudonym: 'x-1', provider: 'pseudonym-7f3a', kind: 'ai_provider' }),
+        account({ pseudonym: 'Claude 1', provider: 'claude', plan: 'max_20x' }),
+        account({ pseudonym: 'Claude 2', provider: 'claude' }),
+        account({ pseudonym: 'OpenAI-compatible 1', provider: 'openai-compatibility/secret-group', kind: 'ai_provider' }),
+        account({ pseudonym: 'AI provider', provider: 'pseudonym-7f3a', kind: 'ai_provider' }),
       ],
     });
-    expect(html).toContain('>Claude 1<');
-    expect(html).toContain('>Claude 2<');
-    expect(html).toContain('>Devin<');
-    expect(html).toContain('coworker.accounts.provider_openai_compatible');
-    expect(html).toContain('coworker.accounts.provider_generic');
+    for (const name of ['Claude 1', 'Claude 2', 'OpenAI-compatible 1', 'AI provider']) {
+      expect(html).toContain(`>${name}<`);
+      expect(visibleText(html).split(name).length - 1).toBe(1);
+    }
     expect(html).not.toContain('secret-group');
     expect(html).not.toContain('pseudonym-7f3a');
     expect(html).not.toContain('openai-compatibility');
@@ -480,26 +478,24 @@ describe('connected account cards', () => {
     expect(html).not.toContain('Third-party');
   });
 
-  it('numbers repeated OpenAI-compatible groups the same way in the legend and on the cards', () => {
+  it('names a backend group and its card with the same server name', () => {
     const tiers: RoutingTier[] = [{ alias: 'low', backends: [
-      { provider: 'openai-compatibility/group-9c1d', model: 'glm-4.6', share: 0.5, state: 'active' },
-      { provider: 'openai-compatibility/group-7f3a', model: 'glm-4.6', share: 0, state: 'unavailable', reason: 'disabled' },
+      { provider: 'openai-compatibility/group-9c1d', label: 'OpenAI-compatible 2', model: 'glm-4.6', share: 1, state: 'active' },
+      { provider: 'openai-compatibility/group-7f3a', label: 'OpenAI-compatible 1', model: 'glm-4.6', share: 0, state: 'unavailable', reason: 'disabled' },
     ] }];
     const html = renderContent({ ...baseResponse, tiers, items: [
-      account({ pseudonym: 'oc-a', provider: 'openai-compatibility/group-7f3a', kind: 'ai_provider' }),
-      account({ pseudonym: 'oc-b', provider: 'openai-compatibility/group-9c1d', kind: 'ai_provider' }),
+      account({ pseudonym: 'OpenAI-compatible 1', provider: 'openai-compatibility/group-7f3a', kind: 'ai_provider' }),
     ] });
-    expect(html).toContain('coworker.accounts.provider_openai_compatible 1 · glm-4.6');
-    expect(html).toContain('coworker.accounts.provider_openai_compatible 2 · glm-4.6');
-    expect(html).toContain('coworker.accounts.provider_openai_compatible 1</span>');
-    expect(html).toContain('coworker.accounts.provider_openai_compatible 2</span>');
+    expect(html).toContain('OpenAI-compatible 1 · glm-4.6');
+    expect(html).toContain('OpenAI-compatible 2 · glm-4.6');
+    expect(html).toContain('>OpenAI-compatible 1</span>');
     expect(html).not.toContain('openai-compatibility/');
   });
 
   it('names a shadowed backend as overridden and shows a future unknown reason as plain unavailable', () => {
     const tiers: RoutingTier[] = [{ alias: 'high', backends: [
-      { provider: 'claude', model: 'claude-opus-4-1', share: 0, state: 'unavailable', reason: 'shadowed' },
-      { provider: 'codex', model: 'gpt-5', share: 0, state: 'unavailable', reason: 'future_reason' },
+      { provider: 'claude', label: 'Claude', model: 'claude-opus-4-1', share: 0, state: 'unavailable', reason: 'shadowed' },
+      { provider: 'codex', label: 'Codex', model: 'gpt-5', share: 0, state: 'unavailable', reason: 'future_reason' },
     ] }];
     const html = renderContent({ ...baseResponse, tiers, items: [] });
     expect(html).toContain('coworker.accounts.routing_reason_shadowed');
@@ -509,7 +505,7 @@ describe('connected account cards', () => {
 
   it('names an unresolved configured model as other model', () => {
     const tiers: RoutingTier[] = [{ alias: 'low', backends: [
-      { provider: 'anthropic', model: '', share: 1, state: 'active' },
+      { provider: 'anthropic', label: 'Anthropic', model: '', share: 1, state: 'active' },
     ] }];
     const html = renderContent({ ...baseResponse, tiers, items: [] });
     expect(html).toContain('Anthropic · coworker.accounts.routing_other_model');
@@ -520,7 +516,6 @@ describe('connected account cards', () => {
     const legacy = { pseudonym: 'legacy-1', provider: 'openai', status: 'active', windows: [] } as ConnectedAccount;
     const html = renderContent({ ...baseResponse, items: [legacy] });
     expect(html).toContain('coworker.accounts.kind_unknown');
-    expect(html).toContain('OpenAI');
     expect(html).toContain('legacy-1');
   });
 
@@ -607,8 +602,6 @@ describe('connected accounts translations', () => {
     'coworker.accounts.kind_auth',
     'coworker.accounts.kind_ai_provider',
     'coworker.accounts.kind_unknown',
-    'coworker.accounts.provider_generic',
-    'coworker.accounts.provider_openai_compatible',
     'coworker.accounts.disabled',
     'coworker.accounts.status_fresh',
     'coworker.accounts.status_stale',

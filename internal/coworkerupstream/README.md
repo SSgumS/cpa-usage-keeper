@@ -56,3 +56,48 @@ connected-account inventory (ref: DL-004, DL-005, DL-007).
 - History stays with the original key identity: a replacement key (new `kid`)
   is a new principal (`cmk:<kid>`) and does not inherit the prior key's
   events — deliberate spec decision, not a gap.
+
+## Account names
+
+Every coworker sees one name per upstream account ("Claude 1", "Codex 2") on the
+cards, request list, filters, sessions, realtime, comparisons and analysis. The
+names are built by `internal/api/coworker_account_names.go`.
+
+- Stored in the coworker database, `app_settings` key `coworker.account_names`
+  (auth index to brand and number). The sync never copies that table from main,
+  and backups copy the whole file.
+- An entry is never changed or deleted, and the next number is the highest of
+  the brand plus 1. Removed accounts keep their name in history.
+- Named in the background only: at startup, after each sync round and on each
+  inventory refresh. The first numbering takes active accounts, then deleted
+  ones, then accounts seen only in history.
+- OAuth logins and API keys of one brand share a sequence. OpenAI-compatible
+  keys are "OpenAI-compatible N"; a provider outside the allow list is "AI
+  provider N", never its real name. An account not named yet is "New account",
+  or the brand alone on a card. An empty auth index is "Unattributed".
+- Rows are keyed by the per-viewer filter token, never by the name, so filter
+  tokens and session ids still differ between coworkers.
+
+### What a shared name shows
+
+Coworkers can match accounts with each other by name, and a gap or a high number
+hints that other accounts existed. It does not show emails, file names, custom
+provider names, auth indexes or anyone else's requests.
+
+### When a name stays
+
+The name is bound to the CPA auth index, a hash of the auth file path, or of the
+base URL and API key.
+
+| Event | Result |
+| --- | --- |
+| Token refresh, restart, reorder, disable, or remove and add back the same file | Same name |
+| CPA's re-login on an existing account (it keeps the file) | Same name |
+| New login of the same Claude, Antigravity, xAI or Devin account | Same name when the file name is the same, which is the normal case. A one-time CPA rename of an old Claude file gives a new name |
+| New Codex login after a plan change | New name: the plan is part of the file name |
+| New Kimi login without choosing the existing account | New name: the file name contains the time |
+| File content replaced by another account under the same file name | Same name: CPA itself sees the same account |
+| API key or base URL changed, or auth folder moved | New name |
+
+Restoring an older database loses the names given after that copy; those
+accounts are numbered again.

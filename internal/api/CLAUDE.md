@@ -12,7 +12,8 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 | `coworker_auth.go` | Coworker login/logout, session issue, 60s revalidation middleware | Changing coworker authentication |
 | `coworker_read_only.go` | Coworker-install guard: admin writes outside the allow list, and listed reads, return 403 `read_only_mirror` | Adding an admin write route or a GET that calls a provider |
 | `coworker_usage.go` | Session owner, status, key label and freshness; admin `/status` with `coworker_sync` (state, tables, pricing age) | Changing coworker identity or sync status |
-| `coworker_identity_labels.go` | Owner pseudonyms for comparison rows, analysis compositions and session ids | Exposing identity-keyed data to coworkers |
+| `coworker_account_names.go` | Stored account names shared by all coworkers: numbering, lookup, ordering (rules in `internal/coworkerupstream/README.md`) | Changing how accounts are named |
+| `coworker_identity_labels.go` | Account names and owner-keyed rows for comparisons and analysis compositions, keyed session ids | Exposing identity-keyed data to coworkers |
 | `coworker_usage_scope.go` | Owner-locked dashboard routes, event filters, sessions and cost coverage | Changing shared coworker usage reads |
 | `keeper_logs.go` | `/keeper-logs` for the admin of a coworker install; pages the keeper's own log through `internal/logging/reader.go` and never logs | Changing the Keeper Logs endpoint |
 | `models_test.go` | Catalog and effective rate projection tests | Verifying read-only Models |
@@ -23,7 +24,7 @@ HTTP API layer: admin routes, key-viewer routes, and the coworker route group wi
 | `connected_model_guard.go` | Removes private names from model names shown to coworkers | Changing which model names coworkers see |
 | `coworker_routing_distribution.go` | Session owner's request distribution per tier | Changing the Real backend mix |
 | `coworker_auth_test.go` | Coworker auth, session, revalidation tests | Verifying auth behavior |
-| `coworker_identity_labels_test.go`, `connected_inventory_labels_test.go` | Pseudonym and label stability tests | Verifying coworker-visible labels |
+| `coworker_account_names_test.go`, `coworker_identity_labels_test.go`, `connected_inventory_labels_test.go` | Account name, pseudonym and label stability tests | Verifying coworker-visible labels |
 | `pricing.go` | Pricing read routes; coworker installs proxy writes to credit-manager | Changing pricing routes |
 | `auth.go` | Password login, API key login (refused on a coworker install) and session handlers | Changing admin or API key login |
 | `auth_oidc.go` | OIDC login flow | Changing OIDC |

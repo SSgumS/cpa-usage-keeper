@@ -15,6 +15,7 @@ const routingDistributionWindowDays = 7
 
 type routingDistributionBackend struct {
 	Provider string  `json:"provider"`
+	Label    string  `json:"label"`
 	Model    string  `json:"model"`
 	Requests int64   `json:"requests"`
 	Share    float64 `json:"share"`
@@ -53,14 +54,14 @@ func coworkerRoutingDistribution(db *gorm.DB, cache *ConnectedAccountsCache) gin
 			WindowDays: routingDistributionWindowDays,
 			From:       timeutil.FormatStorageTime(start),
 			To:         timeutil.FormatStorageTime(end),
-			Tiers:      buildRoutingDistributionTiers(rows, cache.currentInventory().snapshot),
+			Tiers:      buildRoutingDistributionTiers(rows, cache.currentInventory().snapshot, cache.names),
 		})
 	}
 }
 
 // buildRoutingDistributionTiers replaces credential indices with inventory
 // provider labels and merges the rows that then share a provider and model.
-func buildRoutingDistributionTiers(rows []repository.UsageRoutingRow, snapshot *connectedInventorySnapshot) []routingDistributionTier {
+func buildRoutingDistributionTiers(rows []repository.UsageRoutingRow, snapshot *connectedInventorySnapshot, names *CoworkerAccountNames) []routingDistributionTier {
 	providers := make(map[string]string)
 	var indices []string
 	if snapshot != nil {
@@ -83,12 +84,15 @@ func buildRoutingDistributionTiers(rows []repository.UsageRoutingRow, snapshot *
 	guard := snapshotModelGuard(snapshot).with(indices)
 
 	counts := make(map[string]map[routedTargetKey]int64)
+	behind := make(map[string]map[routedTargetKey][]string)
 	for _, row := range rows {
 		key := routedTargetKey{provider: providers[row.AuthIndex], model: guard.safeModel(row.Model)}
 		if counts[row.Alias] == nil {
 			counts[row.Alias] = make(map[routedTargetKey]int64)
+			behind[row.Alias] = make(map[routedTargetKey][]string)
 		}
 		counts[row.Alias][key] += row.Requests
+		behind[row.Alias][key] = append(behind[row.Alias][key], row.AuthIndex)
 	}
 
 	tiers := make([]routingDistributionTier, 0, len(connectedTierAliases))
@@ -96,7 +100,12 @@ func buildRoutingDistributionTiers(rows []repository.UsageRoutingRow, snapshot *
 		tier := routingDistributionTier{Alias: alias, Backends: []routingDistributionBackend{}}
 		for key, requests := range counts[alias] {
 			tier.Requests += requests
-			tier.Backends = append(tier.Backends, routingDistributionBackend{Provider: key.provider, Model: key.model, Requests: requests})
+			backend := routingDistributionBackend{Provider: key.provider, Model: key.model, Requests: requests}
+			// An empty provider is a login missing from the inventory; the page calls it unknown.
+			if key.provider != "" {
+				backend.Label = names.BackendLabel(key.provider, behind[alias][key])
+			}
+			tier.Backends = append(tier.Backends, backend)
 		}
 		for i := range tier.Backends {
 			tier.Backends[i].Share = float64(tier.Backends[i].Requests) / float64(tier.Requests)

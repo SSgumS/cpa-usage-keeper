@@ -115,7 +115,7 @@ func TestAdminModelsOnCoworkerInstallListsModelsWhenCreditManagerIsDown(t *testi
 	catalog := &availableModelsStub{result: &response.ModelsResult{Payload: models.ModelsResponse{Object: "list", Data: []models.ModelInfo{{ID: "claude-test", OwnedBy: "anthropic"}}}}}
 	router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "", keeperapi.OptionalProviders{
 		Models:   catalog,
-		Coworker: &keeperapi.CoworkerProviders{Upstream: upstream, Pseudonyms: testCoworkerPseudonyms()},
+		Coworker: &keeperapi.CoworkerProviders{Upstream: upstream, Pseudonyms: testCoworkerPseudonyms(), AccountNames: testCoworkerAccountNames(t, openAPITestDatabase(t))},
 	})
 	out := coworkerGet(t, router, "/api/v1/models", nil)
 	want := `{"object":"list","data":[{"id":"claude-test","owned_by":"anthropic"}],"prices":{"state":"unavailable","items":[]}}`

@@ -40,6 +40,9 @@ const (
 	mirrorCoworkerSecretSetting = "coworker.pseudonym_secret"
 )
 
+// mirrorCodexName is the coworker's account name of the only Codex account.
+const mirrorCodexName = "Codex 1"
+
 // mirrorCPAState is the credential list that main's upstream reports. Rounds change it
 // the way CPA would: a renamed file, a removed file.
 type mirrorCPAState struct {
@@ -365,7 +368,7 @@ type mirrorCoworkerMapping struct {
 	owner      string
 	keyRowID   int64
 	pseudonyms *coworkerupstream.Pseudonymizer
-	// names are main's account names and labels for the owner's credential, which the coworker shows as its Source label.
+	// names are main's account names and labels for the owner's credential, which the coworker shows as its account name.
 	names []string
 	// ids maps main's session and source ids to the coworker's ids for the same session or source.
 	ids map[string]string
@@ -449,16 +452,16 @@ func (m mirrorCoworkerMapping) mapString(value, field string) string {
 	if value == "Third-party Identity #"+strconv.FormatInt(m.keyRowID, 10) {
 		return "Third-party Identity #0"
 	}
-	if value == "auth-codex" && (field == "auth_index" || field == "value") {
+	if value == "auth-codex" && (field == "auth_index" || field == "value" || field == "key") {
 		return m.pseudonyms.FilterToken(m.owner, "auth-codex")
 	}
-	source := m.pseudonyms.Source(m.owner, "auth-codex")
+	// Analysis keys are redacted, on the coworker from its filter token instead of the auth index.
 	if value == helper.RedactSensitiveValue("auth-codex") {
-		return helper.RedactSensitiveValue(source)
+		return helper.RedactSensitiveValue(m.pseudonyms.FilterToken(m.owner, "auth-codex"))
 	}
 	for _, name := range m.names {
 		if value == name {
-			return source
+			return mirrorCodexName
 		}
 	}
 	return value

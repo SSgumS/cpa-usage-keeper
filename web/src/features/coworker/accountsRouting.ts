@@ -31,6 +31,7 @@ export interface RoutingBackendView {
   // Stable identity across tiers and views; the same provider and model share a color.
   identity: string;
   provider: string;
+  label: string;
   // Empty string means the real model is unresolved.
   model: string;
   // Configured share of an active, charted row. Standby, unavailable and covered
@@ -157,6 +158,7 @@ export function buildRoutingTiers(tiers: RoutingTier[] | null | undefined): Rout
         key: `${alias}-${index}`,
         identity: `${provider}\u0000${model}`,
         provider,
+        label: trimmedString(backend.label),
         model,
         share: isActive && backend.share > 0 ? backend.share : 0,
         state,

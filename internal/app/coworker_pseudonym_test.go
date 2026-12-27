@@ -46,7 +46,7 @@ func TestCoworkerPseudonymSecretSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first load: %v", err)
 	}
-	wantSource := before.Source("coworker-key", "idx-oauth")
+	wantLabel := before.Label("session", "idx-oauth")
 	wantFilter := before.FilterToken("coworker-key", "idx-oauth")
 	closeCoworkerPseudonymTestDB(t, first)
 
@@ -55,8 +55,8 @@ func TestCoworkerPseudonymSecretSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load after restart: %v", err)
 	}
-	if got := after.Source("coworker-key", "idx-oauth"); got != wantSource {
-		t.Fatalf("source label after restart = %q, want %q", got, wantSource)
+	if got := after.Label("session", "idx-oauth"); got != wantLabel {
+		t.Fatalf("session label after restart = %q, want %q", got, wantLabel)
 	}
 	if got := after.FilterToken("coworker-key", "idx-oauth"); got != wantFilter {
 		t.Fatalf("filter token after restart changed")
@@ -75,8 +75,8 @@ func TestCoworkerPseudonymSecretIsPerInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second install: %v", err)
 	}
-	if firstLabels.Source("coworker-key", "idx-oauth") == secondLabels.Source("coworker-key", "idx-oauth") {
-		t.Fatal("two installs derived the same source label")
+	if firstLabels.FilterToken("coworker-key", "idx-oauth") == secondLabels.FilterToken("coworker-key", "idx-oauth") {
+		t.Fatal("two installs derived the same filter token")
 	}
 }
 

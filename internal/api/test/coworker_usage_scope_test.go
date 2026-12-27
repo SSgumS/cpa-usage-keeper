@@ -286,8 +286,8 @@ func TestCoworkerScopedEventsPseudonymizeSourcesAndHideOtherOwners(t *testing.T)
 	if strings.Contains(body, "account-owner@example.test") {
 		t.Fatal("oauth account name leaked through events")
 	}
-	if !strings.Contains(body, "Source ") {
-		t.Fatal("owner oauth source must be pseudonymized, not dropped")
+	if !strings.Contains(body, `"source":"New account"`) {
+		t.Fatal("owner oauth source must be renamed, not dropped")
 	}
 	if strings.Contains(body, "other-user-model-marker") {
 		t.Fatal("events leaked another owner's rows")
@@ -329,8 +329,8 @@ func TestCoworkerScopedOptionsStatusAndCoverageAreOwnerOnly(t *testing.T) {
 	if strings.Contains(sourceBody, "idx-oauth") {
 		t.Fatalf("source options carry a raw auth index: %s", sourceBody)
 	}
-	if !strings.Contains(sourceBody, "\"value\":\"src-") || !strings.Contains(sourceBody, "Source ") {
-		t.Fatalf("source options must carry keyed filter tokens with pseudonym labels: %s", sourceBody)
+	if !strings.Contains(sourceBody, "\"value\":\"src-") || !strings.Contains(sourceBody, `"label":"New account"`) {
+		t.Fatalf("source options must carry keyed filter tokens with account names: %s", sourceBody)
 	}
 
 	coverage := coworkerGet(t, h.router, "/api/v1/coworker/usage/cost-coverage?range=7d", cookie)

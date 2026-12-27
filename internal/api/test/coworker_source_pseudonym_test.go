@@ -1,17 +1,20 @@
 package test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
+	"cpa-usage-keeper/internal/cpa"
 	"cpa-usage-keeper/internal/entities"
 )
 
-// Events and sessions show one owner pseudonym per auth_index for OAuth and
-// API-key rows alike, matching the source option label, and never a raw name.
-func TestCoworkerSourcePseudonymsCoverOAuthAndAPIKey(t *testing.T) {
+// Events, sessions and filter options show one account name per auth_index for
+// OAuth and API-key rows alike, the same for every coworker, never a raw name.
+func TestCoworkerAccountNamesCoverOAuthAndAPIKey(t *testing.T) {
 	stub := newCoworkerUpstreamStub()
 	h := newCoworkerHarness(t, stub, 15*time.Minute)
 	h.seedSyncSuccess(t)
@@ -28,6 +31,20 @@ func TestCoworkerSourcePseudonymsCoverOAuthAndAPIKey(t *testing.T) {
 	if err := h.db.Create(&apiKeyEvent).Error; err != nil {
 		t.Fatalf("seed api-key event: %v", err)
 	}
+	otherEvent := apiKeyEvent
+	otherEvent.ID, otherEvent.APIGroupKey, otherEvent.RequestID, otherEvent.SessionID = 92, coworkerOwnerGroupKey("kid2"), "req-other-92", "sess-other"
+	if err := h.db.Create(&otherEvent).Error; err != nil {
+		t.Fatalf("seed other owner event: %v", err)
+	}
+	for _, identity := range []entities.UsageIdentity{
+		{ID: 1, AuthType: entities.UsageIdentityAuthTypeCredential, Identity: "idx-oauth", Name: "account-owner@example.test", Type: "codex"},
+		{ID: 2, AuthType: entities.UsageIdentityAuthTypeAIProvider, Identity: "idx-apikey", Name: "raw-key-name-xyz", Type: "claude"},
+	} {
+		if err := h.db.Create(&identity).Error; err != nil {
+			t.Fatalf("seed identity: %v", err)
+		}
+	}
+	h.nameAccounts(t)
 	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
 
 	options := coworkerGet(t, h.router, "/api/v1/coworker/usage/events/filters/sources", cookie)
@@ -53,7 +70,7 @@ func TestCoworkerSourcePseudonymsCoverOAuthAndAPIKey(t *testing.T) {
 		event := raw.(map[string]any)
 		authIndex, _ := event["auth_index"].(string)
 		source, _ := event["source"].(string)
-		if !strings.HasPrefix(source, "Source ") || source != labels[authIndex] {
+		if source != labels[authIndex] {
 			t.Fatalf("event %v source = %q, want option label %q", event["id"], source, labels[authIndex])
 		}
 	}
@@ -75,9 +92,40 @@ func TestCoworkerSourcePseudonymsCoverOAuthAndAPIKey(t *testing.T) {
 		for _, rawSource := range rawSession.(map[string]any)["sources"].([]any) {
 			source, _ := rawSource.(map[string]any)["source"].(string)
 			if !labelSet[source] {
-				t.Fatalf("session source %q is not an owner pseudonym from the source options", source)
+				t.Fatalf("session source %q is not a name from the source options", source)
 			}
 		}
+	}
+	if !labelSet["Codex 1"] || !labelSet["Claude 1"] || len(labelSet) != 2 {
+		t.Fatalf("option labels = %v", labels)
+	}
+	// The card title and the realtime panel use the same name.
+	inventory := fixedInventorySource{Auths: []cpa.InventoryAuth{{ID: "oauth.json", AuthIndex: "idx-oauth", Name: "oauth.json", Provider: "codex"}}}
+	if err := refreshCoworkerInventoryCache(context.Background(), inventory, nil, unsafe.Pointer(h.providers.AccountsCache)); err != nil {
+		t.Fatalf("refresh inventory: %v", err)
+	}
+	if cards := coworkerGet(t, h.router, "/api/v1/coworker/connected-accounts", cookie).Body.String(); !strings.Contains(cards, `"pseudonym":"Codex 1"`) {
+		t.Fatalf("card title differs from the request list: %s", cards)
+	}
+	realtime := coworkerGet(t, h.router, "/api/v1/coworker/usage/overview/realtime?range=7d", cookie)
+	if items := realtimeCredentialItems(t, realtime); !realtimeHasLabel(items, "Codex 1") {
+		t.Fatalf("realtime rows = %v", items)
+	}
+
+	otherCookie := coworkerLoginCookieFor(t, h.router, coworkerTestOtherKey)
+	otherSources, _ := decodeBody(t, coworkerGet(t, h.router, "/api/v1/coworker/usage/events/filters/sources", otherCookie))["sources"].([]any)
+	if len(otherSources) != 1 {
+		t.Fatalf("other coworker sources = %v", otherSources)
+	}
+	other := otherSources[0].(map[string]any)
+	token := other["value"].(string)
+	if _, shared := labels[token]; shared || other["label"] != "Claude 1" {
+		t.Fatalf("other coworker option = %v, want the same name under its own token", other)
+	}
+	// The filter token is the one used before names existed, so it keeps working.
+	filtered, _ := decodeBody(t, coworkerGet(t, h.router, "/api/v1/coworker/usage/events?range=7d&source="+token, otherCookie))["events"].([]any)
+	if len(filtered) != 1 || filtered[0].(map[string]any)["source"] != "Claude 1" {
+		t.Fatalf("filtered events = %v", filtered)
 	}
 }
 

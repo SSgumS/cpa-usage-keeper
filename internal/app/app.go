@@ -324,6 +324,10 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		if err != nil {
 			return nil, err
 		}
+		accountNames, err := api.LoadCoworkerAccountNames(context.Background(), db)
+		if err != nil {
+			return nil, err
+		}
 		upstreamClient := coworkerupstream.NewClient(cfg.CreditManagerBaseURL, cfg.CreditManagerAdminKey, cfg.RequestTimeout, cfg.TLSSkipVerify).WithPseudonymizer(pseudonyms)
 		coworkerUpstreamClient = upstreamClient
 		pricingSnapshotStore := coworkerpricing.NewSnapshotStore(db)
@@ -365,8 +369,14 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		scheduler := coworkersync.NewSchedulerWithOpener(func(ctx context.Context) (*coworkersync.SourceReader, error) {
 			return coworkersync.OpenSourceReadOnly(cfg.MainSQLitePath)
 		}, db, costCalculator, usageAggregationRunner, coworkersync.SchedulerOptions{
-			WarmupPricing:      func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
-			AfterRound:         refreshReadState,
+			WarmupPricing: func(ctx context.Context) error { return pricingSync.RefreshNow(ctx) },
+			AfterRound: func() {
+				// Naming comes first: the refresh below wakes the readers.
+				if err := accountNames.Refresh(context.Background()); err != nil {
+					logrus.WithError(err).Warn("coworker account naming failed")
+				}
+				refreshReadState()
+			},
 			PricingCovers:      pricingSync.SnapshotCoversLocalNames,
 			Interval:           cfg.SyncInterval,
 			ReadOverlap:        cfg.SyncReadOverlap,
@@ -383,7 +393,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		// 路由读取与后台刷新必须共享同一个快照缓存；否则后台任务写入的完整
 		// auth-quotas 快照永远不会到达 coworker API。刷新节奏沿用同步间隔，
 		// 15 分钟 stale 阈值只是展示语义，不是抓取节奏。
-		accountsCache := api.NewConnectedAccountsCache(cfg.SyncStaleAfter).WithPseudonymizer(pseudonyms)
+		accountsCache := api.NewConnectedAccountsCache(cfg.SyncStaleAfter).WithPseudonymizer(pseudonyms).WithAccountNames(accountNames)
 		coworkerProviders = &api.CoworkerProviders{
 			DB:             db,
 			SyncState:      coworkersync.NewSyncStateStore(db),
@@ -405,6 +415,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			PricingStaleAfter:   cfg.PricingStaleAfter,
 			RevalidateInterval:  cfg.CoworkerRevalidateInterval,
 			Pseudonyms:          pseudonyms,
+			AccountNames:        accountNames,
 			AccountsCache:       accountsCache,
 			AccountsPageSize:    cfg.ConnectedAccountsPageSize,
 			AccountsMaxPages:    cfg.ConnectedAccountsMaxPages,

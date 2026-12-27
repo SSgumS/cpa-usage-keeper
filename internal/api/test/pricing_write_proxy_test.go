@@ -91,10 +91,10 @@ func (s *pricingUpstreamStub) server(t *testing.T) *httptest.Server {
 	return server
 }
 
-func coworkerPricingRouter(upstreamURL string) http.Handler {
+func coworkerPricingRouter(t *testing.T, upstreamURL string) http.Handler {
 	client := coworkerupstream.NewClient(upstreamURL, pricingWriteProxyAdminKey, 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
 	return keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "",
-		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: client, Pseudonyms: testCoworkerPseudonyms()}})
+		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: client, Pseudonyms: testCoworkerPseudonyms(), AccountNames: testCoworkerAccountNames(t, openAPITestDatabase(t))}})
 }
 
 func postPricingWrite(router http.Handler, target, body string) *httptest.ResponseRecorder {
@@ -109,7 +109,7 @@ func postPricingWrite(router http.Handler, target, body string) *httptest.Respon
 func TestPricingWriteProxiesToCreditManagerAndRereadsRevision(t *testing.T) {
 	stub := newPricingUpstreamStub()
 	server := stub.server(t)
-	router := coworkerPricingRouter(server.URL)
+	router := coworkerPricingRouter(t, server.URL)
 
 	writeBody := `{"provider":"anthropic","model":"claude-test","price":{"input":1000000}}`
 	response := postPricingWrite(router, "/api/v1/pricing/rules", writeBody)
@@ -131,7 +131,7 @@ func TestPricingWriteProxiesToCreditManagerAndRereadsRevision(t *testing.T) {
 func TestPricingWriteEnabledAndDeleteProxyPaths(t *testing.T) {
 	stub := newPricingUpstreamStub()
 	server := stub.server(t)
-	router := coworkerPricingRouter(server.URL)
+	router := coworkerPricingRouter(t, server.URL)
 
 	if response := postPricingWrite(router, "/api/v1/pricing/rules/enabled", `{"id":"rule-1","enabled":false}`); response.Code != http.StatusOK {
 		t.Fatalf("enabled write status %d: %s", response.Code, response.Body.String())
@@ -150,7 +150,7 @@ func TestPricingWriteUpstreamErrorSkipsReread(t *testing.T) {
 	stub.writeStatus = http.StatusUnprocessableEntity
 	stub.writePayload = `{"error":"invalid price"}`
 	server := stub.server(t)
-	router := coworkerPricingRouter(server.URL)
+	router := coworkerPricingRouter(t, server.URL)
 
 	response := postPricingWrite(router, "/api/v1/pricing/rules", `{"bad":true}`)
 	if response.Code != http.StatusUnprocessableEntity {
@@ -167,7 +167,7 @@ func TestPricingWriteRereadFailureYieldsBadGateway(t *testing.T) {
 	stub := newPricingUpstreamStub()
 	stub.effectiveStatus = http.StatusInternalServerError
 	server := stub.server(t)
-	router := coworkerPricingRouter(server.URL)
+	router := coworkerPricingRouter(t, server.URL)
 
 	response := postPricingWrite(router, "/api/v1/pricing/rules", `{"provider":"anthropic"}`)
 	if response.Code != http.StatusBadGateway {
@@ -179,7 +179,7 @@ func TestPricingWriteUpstreamOutageYieldsBadGateway(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	serverURL := server.URL
 	server.Close()
-	router := coworkerPricingRouter(serverURL)
+	router := coworkerPricingRouter(t, serverURL)
 
 	response := postPricingWrite(router, "/api/v1/pricing/rules", `{"provider":"anthropic"}`)
 	if response.Code != http.StatusBadGateway {

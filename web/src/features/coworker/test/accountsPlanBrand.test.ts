@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { backendLabel, planBadgeModel, providerDisplayName, providerGroupNumbers, providerIdentity, numberedTitleIndexes } from '../accountsPlanBrand';
+import { backendLabel, planBadgeModel } from '../accountsPlanBrand';
 
 describe('planBadgeModel', () => {
   it('maps Claude plans that arrive with underscores to the hyphenated badge keys', () => {
@@ -29,86 +29,17 @@ describe('planBadgeModel', () => {
   });
 });
 
-describe('providerIdentity', () => {
-  it('spells known providers with their brand names', () => {
-    expect(providerIdentity('claude')).toEqual({ kind: 'brand', name: 'Claude' });
-    expect(providerIdentity('xai')).toEqual({ kind: 'brand', name: 'xAI' });
-    expect(providerIdentity('devin')).toEqual({ kind: 'brand', name: 'Devin' });
-    expect(providerIdentity('githubcopilot')).toEqual({ kind: 'brand', name: 'GitHub Copilot' });
-    expect(providerIdentity(' Claude ')).toEqual({ kind: 'brand', name: 'Claude' });
-  });
-
-  it('shows a generic OpenAI-compatible label for compatibility groups and never the raw string', () => {
-    expect(providerIdentity('openai-compatibility/secret-group-name')).toEqual({ kind: 'openai-compatible' });
-    expect(providerIdentity('openai-compatibility')).toEqual({ kind: 'openai-compatible' });
-  });
-
-  it('shows a generic label for opaque or unknown providers and never the raw string', () => {
-    expect(providerIdentity('pseudonym-7f3a')).toEqual({ kind: 'generic' });
-    expect(providerIdentity('')).toEqual({ kind: 'generic' });
-  });
-});
-
-describe('standard provider names', () => {
-  it.each([
-    ['gemini-cli', 'Gemini CLI'],
-    ['aistudio', 'Google AI Studio'],
-    ['copilot', 'GitHub Copilot'],
-    ['kimi-ai', 'Kimi'],
-    ['kimi-code', 'Kimi Code'],
-    ['iflow', 'iFlow'],
-    ['vertex', 'Vertex AI'],
-    ['vertex-ai', 'Vertex AI'],
-    ['qwen', 'Qwen'],
-    ['meta', 'Meta'],
-    ['xai', 'xAI'],
-    ['interactions', 'Gemini Interactions'],
-  ])('spells %s as %s', (provider, name) => {
-    expect(providerDisplayName(provider, (key) => key)).toBe(name);
-  });
-});
-
-describe('providerGroupNumbers', () => {
-  it('numbers identities with several provider values by sorted value and leaves single values unnumbered', () => {
-    const numbers = providerGroupNumbers([
-      'openai-compatibility/group-9c1d',
-      'openai-compatibility/group-7f3a',
-      'openai-compatibility/group-9c1d',
-      'claude',
-    ]);
-    expect(numbers.get('openai-compatibility/group-7f3a')).toBe(1);
-    expect(numbers.get('openai-compatibility/group-9c1d')).toBe(2);
-    expect(numbers.has('claude')).toBe(false);
-  });
-});
-
 describe('backendLabel', () => {
   const translate = (key: string) => key;
 
-  it('joins the provider name, its group number and the model, using other model for an unresolved model', () => {
-    const numbers = providerGroupNumbers(['openai-compatibility/group-7f3a', 'openai-compatibility/group-9c1d']);
-    expect(backendLabel('openai-compatibility/group-9c1d', 'glm-4.6', translate, numbers))
-      .toBe('coworker.accounts.provider_openai_compatible 2 · glm-4.6');
-    expect(backendLabel('claude', '', translate, numbers)).toBe('Claude · coworker.accounts.routing_other_model');
+  it('joins the server label and the model, using other model for an unresolved model', () => {
+    expect(backendLabel('OpenAI-compatible 1', 'glm-4.6', translate)).toBe('OpenAI-compatible 1 · glm-4.6');
+    expect(backendLabel('Claude', '', translate)).toBe('Claude · coworker.accounts.routing_other_model');
   });
 
-  it('names an unknown provider with its model when the model is known', () => {
-    expect(backendLabel('', 'gemini-2.5-flash', translate, new Map()))
+  it('names a backend without a label as unknown, with its model when that is known', () => {
+    expect(backendLabel('', 'gemini-2.5-flash', translate))
       .toBe('coworker.accounts.routing_unknown_backend · gemini-2.5-flash');
-  });
-
-  it('names an unknown provider with no model as a plain unknown backend', () => {
-    expect(backendLabel('', '', translate, new Map())).toBe('coworker.accounts.routing_unknown_backend');
-  });
-});
-
-describe('numberedTitleIndexes', () => {
-  it('numbers only providers that appear more than once, in feed order', () => {
-    const providers = ['claude', 'devin', 'claude', 'kimi', 'devin', 'claude'];
-    expect(numberedTitleIndexes(providers)).toEqual([1, 1, 2, undefined, 2, 3]);
-  });
-
-  it('numbers generic and compatibility groups with their own counters', () => {
-    expect(numberedTitleIndexes(['pseudonym-a', 'openai-compatibility/x', 'pseudonym-b', 'openai-compatibility/y'])).toEqual([1, 1, 2, 2]);
+    expect(backendLabel('', '', translate)).toBe('coworker.accounts.routing_unknown_backend');
   });
 });

@@ -1,9 +1,11 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -49,10 +51,11 @@ func coworkerOwnerFromContext(ctx context.Context) (string, bool) {
 // coworkerScopedUsage wraps the shared usage service. Each read replaces the
 // browser-supplied API key with the session owner, so Admin builders run
 // unchanged but can only see that owner's rows, and identity-bearing source
-// names are pseudonymized before any builder renders them.
+// names are replaced by account names before any builder renders them.
 type coworkerScopedUsage struct {
 	inner      service.UsageProvider
 	pseudonyms *coworkerupstream.Pseudonymizer
+	names      *CoworkerAccountNames
 }
 
 var _ service.UsageProvider = coworkerScopedUsage{}
@@ -88,8 +91,8 @@ func (p coworkerScopedUsage) GetUsageOverviewComparisons(ctx context.Context, fi
 	if err != nil || snapshot == nil || snapshot.Comparisons == nil {
 		return snapshot, err
 	}
-	snapshot.Comparisons.Credentials = coworkerComparisonRows(p.pseudonyms, owner, snapshot.Comparisons.Credentials)
-	snapshot.Comparisons.AIProviders = coworkerComparisonRows(p.pseudonyms, owner, snapshot.Comparisons.AIProviders)
+	snapshot.Comparisons.Credentials = coworkerComparisonRows(p.pseudonyms, p.names, owner, snapshot.Comparisons.Credentials)
+	snapshot.Comparisons.AIProviders = coworkerComparisonRows(p.pseudonyms, p.names, owner, snapshot.Comparisons.AIProviders)
 	return snapshot, nil
 }
 
@@ -111,8 +114,8 @@ func (p coworkerScopedUsage) GetUsageOverviewRealtime(ctx context.Context, filte
 		return nil, err
 	}
 	if realtime != nil {
-		realtime.CurrentUsage.Credentials = coworkerRealtimeIdentityItems(p.pseudonyms, owner, realtime.CurrentUsage.Credentials)
-		realtime.CurrentUsage.AIProviders = coworkerRealtimeIdentityItems(p.pseudonyms, owner, realtime.CurrentUsage.AIProviders)
+		realtime.CurrentUsage.Credentials = coworkerRealtimeIdentityItems(p.pseudonyms, p.names, owner, realtime.CurrentUsage.Credentials)
+		realtime.CurrentUsage.AIProviders = coworkerRealtimeIdentityItems(p.pseudonyms, p.names, owner, realtime.CurrentUsage.AIProviders)
 	}
 	return realtime, nil
 }
@@ -123,12 +126,12 @@ const (
 )
 
 // coworkerRealtimeIdentityItems projects credential and AI provider rows for a coworker.
-// Rows with an auth_index are keyed and labeled by the owner pseudonym. Rows without
+// Rows with an auth_index are keyed by the owner token and labeled by account name. Rows without
 // one are keyed by a raw source name, which may be an email, so that name is never
 // hashed (a hash would let a coworker confirm a guessed address); they fold into one
 // Unattributed row with totals preserved. The "Other" aggregate names no identity and
 // stays last.
-func coworkerRealtimeIdentityItems(pseudonyms *coworkerupstream.Pseudonymizer, owner string, items []servicedto.RealtimeUsageTopItem) []servicedto.RealtimeUsageTopItem {
+func coworkerRealtimeIdentityItems(pseudonyms *coworkerupstream.Pseudonymizer, names *CoworkerAccountNames, owner string, items []servicedto.RealtimeUsageTopItem) []servicedto.RealtimeUsageTopItem {
 	result := make([]servicedto.RealtimeUsageTopItem, 0, len(items))
 	var unattributed []servicedto.RealtimeUsageTopItem
 	var other *servicedto.RealtimeUsageTopItem
@@ -140,8 +143,7 @@ func coworkerRealtimeIdentityItems(pseudonyms *coworkerupstream.Pseudonymizer, o
 			aggregate := item
 			other = &aggregate
 		default:
-			pseudonym := pseudonyms.Source(owner, item.Key)
-			item.Key, item.Label = pseudonym, pseudonym
+			item.Key, item.Label = coworkerAccountKey(pseudonyms, owner, item.Key), names.Name(item.Key)
 			result = append(result, item)
 		}
 	}
@@ -179,7 +181,7 @@ func foldCoworkerUnattributedRows(rows []servicedto.RealtimeUsageTopItem) servic
 }
 
 func (p coworkerScopedUsage) ListUsageEvents(ctx context.Context, filter servicedto.UsageFilter) (*servicedto.UsageEventsPage, error) {
-	owner, scoped, err := p.scope(ctx, filter)
+	_, scoped, err := p.scope(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -188,18 +190,18 @@ func (p coworkerScopedUsage) ListUsageEvents(ctx context.Context, filter service
 		return nil, err
 	}
 	for index := range page.Events {
-		page.Events[index].Source = p.pseudonyms.Source(owner, page.Events[index].AuthIndex)
+		page.Events[index].Source = p.names.Name(page.Events[index].AuthIndex)
 	}
 	return page, nil
 }
 
 func (p coworkerScopedUsage) StreamUsageEvents(ctx context.Context, filter servicedto.UsageFilter, emit func(servicedto.UsageEventRecord) error) error {
-	owner, scoped, err := p.scope(ctx, filter)
+	_, scoped, err := p.scope(ctx, filter)
 	if err != nil {
 		return err
 	}
 	return p.inner.StreamUsageEvents(ctx, scoped, func(record servicedto.UsageEventRecord) error {
-		record.Source = p.pseudonyms.Source(owner, record.AuthIndex)
+		record.Source = p.names.Name(record.AuthIndex)
 		return emit(record)
 	})
 }
@@ -233,8 +235,8 @@ func (p coworkerScopedUsage) GetAnalysis(ctx context.Context, filter servicedto.
 	if err != nil || snapshot == nil {
 		return snapshot, err
 	}
-	snapshot.CredentialsComposition = coworkerCompositionItems(p.pseudonyms, owner, snapshot.CredentialsComposition)
-	snapshot.AIProviderComposition = coworkerCompositionItems(p.pseudonyms, owner, snapshot.AIProviderComposition)
+	snapshot.CredentialsComposition = coworkerCompositionItems(p.pseudonyms, p.names, owner, snapshot.CredentialsComposition)
+	snapshot.AIProviderComposition = coworkerCompositionItems(p.pseudonyms, p.names, owner, snapshot.AIProviderComposition)
 	return snapshot, nil
 }
 
@@ -248,7 +250,7 @@ func (p coworkerScopedUsage) GetAnalysisLatency(ctx context.Context, filter serv
 
 // ListUsageSessions is exposed to the Admin sessions builder through the
 // UsageSessionsProvider assertion, so it must carry the owner lock on the
-// nested time filter and pseudonymize each session source.
+// nested time filter and rename each session source.
 func (p coworkerScopedUsage) ListUsageSessions(ctx context.Context, filter servicedto.UsageSessionsFilter) (*servicedto.UsageSessionsPage, error) {
 	owner, scopedTime, err := p.scope(ctx, filter.Time)
 	if err != nil {
@@ -264,7 +266,7 @@ func (p coworkerScopedUsage) ListUsageSessions(ctx context.Context, filter servi
 		return nil, err
 	}
 	for sessionIndex := range page.Sessions {
-		page.Sessions[sessionIndex].Sources = coworkerSessionSources(p.pseudonyms, owner, page.Sessions[sessionIndex].Sources)
+		page.Sessions[sessionIndex].Sources = coworkerSessionSources(p.pseudonyms, p.names, owner, page.Sessions[sessionIndex].Sources)
 	}
 	return page, nil
 }
@@ -278,7 +280,7 @@ const coworkerUnattributedSourceKey = "__unattributed_source__"
 // provider names when no auth_index exists, so the key is rebuilt from the owner,
 // auth type and auth index only. Sources without an auth index merge into one
 // Unattributed source, keeping totals, so no raw name reaches the id.
-func coworkerSessionSources(pseudonyms *coworkerupstream.Pseudonymizer, owner string, sources []servicedto.UsageSessionSource) []servicedto.UsageSessionSource {
+func coworkerSessionSources(pseudonyms *coworkerupstream.Pseudonymizer, names *CoworkerAccountNames, owner string, sources []servicedto.UsageSessionSource) []servicedto.UsageSessionSource {
 	result := make([]servicedto.UsageSessionSource, 0, len(sources))
 	var unattributed *servicedto.UsageSessionSource
 	for _, source := range sources {
@@ -291,9 +293,9 @@ func coworkerSessionSources(pseudonyms *coworkerupstream.Pseudonymizer, owner st
 			continue
 		}
 		source.IdentityKey = pseudonyms.FilterToken(owner, source.AuthIndex)
-		source.Source = pseudonyms.Source(owner, source.AuthIndex)
+		source.Source = names.Name(source.AuthIndex)
 		if !strings.EqualFold(strings.TrimSpace(source.AuthType), "oauth") {
-			// Admin falls back to the provider name for non-OAuth sources; replace it with the pseudonym.
+			// Admin falls back to the provider name for non-OAuth sources; replace it with the account name.
 			source.Provider = source.Source
 		}
 		result = append(result, source)
@@ -334,6 +336,7 @@ func (p coworkerOwnKeyProvider) ListCPAAPIKeys(ctx context.Context) ([]entities.
 // coworkerUsageDeps groups the collaborators needed by the scoped usage routes.
 type coworkerUsageDeps struct {
 	pseudonyms *coworkerupstream.Pseudonymizer
+	names      *CoworkerAccountNames
 	db         *gorm.DB
 	usage      service.UsageProvider
 	keys       service.CPAAPIKeyProvider
@@ -352,7 +355,10 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 	if deps.pseudonyms == nil {
 		panic("coworker usage routes require the pseudonym key")
 	}
-	scoped := coworkerScopedUsage{inner: deps.usage, pseudonyms: deps.pseudonyms}
+	if deps.names == nil {
+		panic("coworker usage routes require the account names")
+	}
+	scoped := coworkerScopedUsage{inner: deps.usage, pseudonyms: deps.pseudonyms, names: deps.names}
 	var ownKeys service.CPAAPIKeyProvider
 	if deps.keys != nil {
 		ownKeys = coworkerOwnKeyProvider{CPAAPIKeyProvider: deps.keys}
@@ -451,7 +457,7 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 		}
 		owner, _ := coworkerOwnerFromContext(c.Request.Context())
 		c.JSON(http.StatusOK, coworkerUsageEventsResponse{
-			Events:     buildCoworkerUsageEventsPayload(rows.Events, apiKeyInfos, scoped.pseudonyms, owner),
+			Events:     buildCoworkerUsageEventsPayload(rows.Events, apiKeyInfos, scoped.pseudonyms, scoped.names, owner),
 			TotalCount: rows.TotalCount,
 			Page:       rows.Page,
 			PageSize:   rows.PageSize,
@@ -487,9 +493,12 @@ func registerCoworkerScopedUsageRoutes(router gin.IRoutes, deps coworkerUsageDep
 		sources := make([]usageSourceFilterOption, 0, len(options.AuthIndexes))
 		owner, _ := coworkerOwnerFromContext(c.Request.Context())
 		for _, authIndex := range options.AuthIndexes {
-			label := scoped.pseudonyms.Source(owner, authIndex)
+			label := scoped.names.Name(authIndex)
 			sources = append(sources, usageSourceFilterOption{Value: scoped.pseudonyms.FilterToken(owner, authIndex), Label: label, DisplayName: label})
 		}
+		slices.SortFunc(sources, func(left, right usageSourceFilterOption) int {
+			return cmp.Or(compareCoworkerNames(left.Label, right.Label), cmp.Compare(left.Value, right.Value))
+		})
 		c.JSON(http.StatusOK, gin.H{"sources": sources})
 	})
 	registerUsageSessionsRoute(router, scoped, nil, ownKeys, usageSessionRelabel{
@@ -599,14 +608,14 @@ type coworkerUsageEventsResponse struct {
 
 // buildCoworkerUsageEventsPayload reuses Admin's event builder for every shared
 // field and only adds the coworker cost contract on top, preserving row order.
-func buildCoworkerUsageEventsPayload(rows []servicedto.UsageEventRecord, apiKeyInfos map[string]analysisAPIKeyInfo, pseudonyms *coworkerupstream.Pseudonymizer, owner string) []coworkerUsageEventPayload {
+func buildCoworkerUsageEventsPayload(rows []servicedto.UsageEventRecord, apiKeyInfos map[string]analysisAPIKeyInfo, pseudonyms *coworkerupstream.Pseudonymizer, names *CoworkerAccountNames, owner string) []coworkerUsageEventPayload {
 	base := buildUsageEventsPayload(rows, usageIdentityResolver{}, apiKeyInfos)
 	payload := make([]coworkerUsageEventPayload, 0, len(base))
 	for index, event := range base {
 		// Coworker reads carry no identity resolver, so a missing identity is unknown, not deleted.
 		event.IsDelete = false
-		// Every auth type shows the owner pseudonym; the Admin fallback would show the raw provider.
-		event.Source = pseudonyms.Source(owner, rows[index].AuthIndex)
+		// Every auth type shows the account name; the Admin fallback would show the raw provider.
+		event.Source = names.Name(rows[index].AuthIndex)
 		event.AuthIndex = ""
 		if rows[index].AuthIndex != "" {
 			// The raw auth index is a hash of the auth file path, so the browser gets the keyed filter token instead.

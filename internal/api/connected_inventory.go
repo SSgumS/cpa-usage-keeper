@@ -115,6 +115,40 @@ func buildConnectedInventorySnapshot(inventory cpa.ConnectedInventory, routingSt
 	return snapshot
 }
 
+// inventoryAccountRefs lists the accounts of an inventory in its own order.
+func inventoryAccountRefs(inventory cpa.ConnectedInventory) []CoworkerAccountRef {
+	var refs []CoworkerAccountRef
+	for _, auth := range inventory.Auths {
+		refs = append(refs, CoworkerAccountRef{AuthIndex: auth.AuthIndex, Provider: auth.Provider})
+	}
+	for _, group := range inventory.ProviderGroups {
+		if len(group.Keys) == 0 {
+			refs = append(refs, CoworkerAccountRef{AuthIndex: group.AuthIndex, Provider: group.Type})
+			continue
+		}
+		for _, key := range group.Keys {
+			refs = append(refs, CoworkerAccountRef{AuthIndex: key.AuthIndex, Provider: group.Type})
+		}
+	}
+	return refs
+}
+
+// labelRoutedBackends names each backend from the logins and keys behind it.
+func labelRoutedBackends(tiers []connectedRoutedTier, names *CoworkerAccountNames) {
+	for i := range tiers {
+		for j := range tiers[i].Backends {
+			backend := &tiers[i].Backends[j]
+			var authIndexes []string
+			for identity := range backend.identities {
+				if authIndex, ok := strings.CutPrefix(identity, "index:"); ok {
+					authIndexes = append(authIndexes, authIndex)
+				}
+			}
+			backend.Label = names.BackendLabel(backend.Provider, authIndexes)
+		}
+	}
+}
+
 func authDisplayModels(auth cpa.InventoryAuth, aliases []cpa.InventoryOAuthAlias) []string {
 	registered := make(map[string]struct{}, len(auth.Models))
 	for _, model := range auth.Models {
@@ -275,7 +309,7 @@ func protectInventoryLabels(snapshot *connectedInventorySnapshot, inventory cpa.
 	// Only this snapshot's keyed group labels and the quota allow list pass unchanged;
 	// any other name, including a login or group name, is replaced by a keyed label.
 	provider := func(value string) string {
-		if keyedLabels[value] || coworkerQuotaProviderTypes[value] {
+		if _, allowed := coworkerQuotaProviderTypes[value]; allowed || keyedLabels[value] {
 			return value
 		}
 		return pseudonyms.Label("provider", value)

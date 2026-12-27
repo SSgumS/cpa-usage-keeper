@@ -27,6 +27,11 @@ const tiers: RoutingTier[] = [
 ];
 
 describe('buildRoutingTiers', () => {
+  it('carries the server label of each backend', () => {
+    const tiers = buildRoutingTiers([{ alias: 'low', backends: [{ provider: 'claude', label: ' Claude ', model: 'm', share: 1 }] }]);
+    expect(tiers[0].primary[0].label).toBe('Claude');
+  });
+
   it('returns all four tiers in fixed order even without data', () => {
     const views = buildRoutingTiers(undefined);
     expect(views.map((view) => view.alias)).toEqual(['low', 'med', 'high', 'xhigh']);

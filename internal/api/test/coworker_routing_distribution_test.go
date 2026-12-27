@@ -140,7 +140,7 @@ func TestCoworkerRoutingDistributionRejectsOtherRoles(t *testing.T) {
 	}
 	config := keeperapi.AuthConfig{Enabled: true, LoginPassword: coworkerTestPassword, SessionTTL: time.Hour}
 	viewerRouter := keeperapi.NewRouter(nil, nil, nil, nil, config, keeperapi.NewAuthHandler(config, sessions), "",
-		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{DB: h.db, Upstream: h.client, Pseudonyms: h.providers.Pseudonyms}})
+		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{DB: h.db, Upstream: h.client, Pseudonyms: h.providers.Pseudonyms, AccountNames: h.providers.AccountNames}})
 
 	for name, response := range map[string]int{
 		"anonymous":  coworkerGet(t, h.router, routingDistributionPath, nil).Code,
@@ -190,5 +190,8 @@ func TestCoworkerRoutingDistributionServedOnReadOnlyMirror(t *testing.T) {
 	low := decoded.Tiers[0]
 	if low.Alias != "low" || low.Requests != 1 || len(low.Backends) != 1 || low.Backends[0].Provider != "claude" || low.Backends[0].Model != "sonnet" {
 		t.Fatalf("low = %+v, body %s", low, body)
+	}
+	if !strings.Contains(body, `"label":"Claude"`) {
+		t.Fatalf("observed backend lacks its brand label: %s", body)
 	}
 }

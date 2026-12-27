@@ -9,7 +9,7 @@ import {
   type RoutingTierView,
 } from './accountsRouting';
 import { buildObservedTiers, observedChartable, type ObservedBackendView, type ObservedTierView } from './accountsObserved';
-import { backendLabel, providerGroupNumbers } from './accountsPlanBrand';
+import { backendLabel } from './accountsPlanBrand';
 import { AccountProviderIcon } from './AccountProviderIcon';
 import { coworkerApi, type RoutingAlias, type RoutingDistributionResponse } from './coworkerApi';
 import { CoworkerResourceView } from './shared';
@@ -30,12 +30,10 @@ const MAX_LEGEND_SLOTS = 7;
 // Mounted only while the Observed view is selected, so polling starts and stops with it.
 export function ObservedMix({
   configured,
-  providers,
   refreshNonce,
   onAuthRequired,
 }: {
   configured: RoutingTierView[];
-  providers: readonly string[];
   refreshNonce: number;
   onAuthRequired?: () => void;
 }) {
@@ -45,7 +43,7 @@ export function ObservedMix({
   );
   return (
     <CoworkerResourceView resource={resource} isEmpty={() => false} emptyTitle="">
-      {(data) => <ObservedTiers data={data} configured={configured} providers={providers} />}
+      {(data) => <ObservedTiers data={data} configured={configured} />}
     </CoworkerResourceView>
   );
 }
@@ -53,21 +51,17 @@ export function ObservedMix({
 function ObservedTiers({
   data,
   configured,
-  providers,
 }: {
   data: RoutingDistributionResponse;
   configured: RoutingTierView[];
-  providers: readonly string[];
 }) {
   const tiers = buildObservedTiers(data);
   // Observed identities take color slots after the configured ones so the same backend keeps its color.
   const colorSlots = buildBackendColorSlots(configured, tiers.flatMap((tier) => tier.backends.map((backend) => backend.identity)));
-  // Group numbers match the configured view: same provider values, plus any seen only in traffic.
-  const providerNumbers = providerGroupNumbers([...providers, ...tiers.flatMap((tier) => tier.backends.map((backend) => backend.provider))]);
   return (
     <div className={accountStyles.routingGrid}>
       {tiers.map((tier) => (
-        <ObservedTierPanel key={tier.alias} tier={tier} colorSlots={colorSlots} providerNumbers={providerNumbers} />
+        <ObservedTierPanel key={tier.alias} tier={tier} colorSlots={colorSlots} />
       ))}
     </div>
   );
@@ -78,6 +72,7 @@ function toRoutingView(backend: ObservedBackendView): RoutingBackendView {
     key: backend.key,
     identity: backend.identity,
     provider: backend.provider,
+    label: backend.label,
     model: backend.model,
     share: backend.share,
     state: 'active',
@@ -87,11 +82,9 @@ function toRoutingView(backend: ObservedBackendView): RoutingBackendView {
 function ObservedTierPanel({
   tier,
   colorSlots,
-  providerNumbers,
 }: {
   tier: ObservedTierView;
   colorSlots: BackendColorSlots;
-  providerNumbers: ReadonlyMap<string, number>;
 }) {
   const { t } = useTranslation();
   const titleId = useId();
@@ -99,7 +92,7 @@ function ObservedTierPanel({
   const tierLabel = t(TIER_LABEL_KEYS[tier.alias]);
   const translate = (key: string) => t(key);
   const views = tier.backends.map(toRoutingView);
-  const labelFor = (view: RoutingBackendView) => backendLabel(view.provider, view.model, translate, providerNumbers);
+  const labelFor = (view: RoutingBackendView) => backendLabel(view.label, view.model, translate);
   const chart = observedChartable(tier) ? buildRoutingChart(views, colorSlots) : null;
   const slotByKey = new Map((chart?.slices ?? []).map((slice) => [slice.view.key, slice.slot]));
   const legendSlot = (view: RoutingBackendView): number | null => {

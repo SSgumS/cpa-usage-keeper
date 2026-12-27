@@ -66,7 +66,7 @@ func TestCoworkerRoutingEndpointsNeverReturnInternalLabels(t *testing.T) {
 			t.Fatalf("seed event: %v", err)
 		}
 	}
-	cache := NewConnectedAccountsCache(time.Minute).WithPseudonymizer(testConnectedPseudonyms)
+	cache := newTestAccountsCache(t)
 	if err := refreshConnectedInventoryOnce(context.Background(), labelLeakSource(inventory), nil, cache); err != nil {
 		t.Fatalf("refresh inventory: %v", err)
 	}

@@ -44,6 +44,7 @@ var connectedReasonRank = map[connectedBackendReason]int{
 // behind an unavailable row.
 type connectedRoutedBackend struct {
 	Provider string                 `json:"provider"`
+	Label    string                 `json:"label"`
 	Model    string                 `json:"model"`
 	Share    float64                `json:"share"`
 	Standby  bool                   `json:"standby,omitempty"`

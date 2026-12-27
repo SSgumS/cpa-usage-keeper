@@ -10,7 +10,7 @@ import {
   type RoutingFlag,
   type RoutingTierView,
 } from './accountsRouting';
-import { backendLabel, providerGroupNumbers } from './accountsPlanBrand';
+import { backendLabel } from './accountsPlanBrand';
 import { AccountProviderIcon } from './AccountProviderIcon';
 import { LegendGroup, LegendRow } from './RoutingLegend';
 import { RoutingDonut, percentText } from './RoutingDonut';
@@ -47,14 +47,11 @@ const MAX_LEGEND_SLOTS = 7;
 export function RoutingMix({
   configured,
   flags,
-  providers,
   refreshNonce,
   onAuthRequired,
 }: {
   configured: RoutingTierView[];
   flags: RoutingFlag[];
-  // Provider values of every login on the page; with the configured rows they set group numbers.
-  providers: readonly string[];
   refreshNonce: number;
   onAuthRequired?: () => void;
 }) {
@@ -62,11 +59,6 @@ export function RoutingMix({
   const headingId = useId();
   const [mode, setMode] = useState<RoutingViewMode>('configured');
   const configuredSlots = buildBackendColorSlots(configured);
-  const knownProviders = [
-    ...providers,
-    ...configured.flatMap((tier) => [...tier.primary, ...tier.covered, ...tier.standby, ...tier.unavailable].map((view) => view.provider)),
-  ];
-  const providerNumbers = providerGroupNumbers(knownProviders);
 
   return (
     <section className={accountStyles.routingSection} aria-labelledby={headingId}>
@@ -94,11 +86,11 @@ export function RoutingMix({
       {mode === 'configured' ? (
         <div className={accountStyles.routingGrid}>
           {configured.map((tier) => (
-            <RoutingTierPanel key={tier.alias} tier={tier} colorSlots={configuredSlots} providerNumbers={providerNumbers} />
+            <RoutingTierPanel key={tier.alias} tier={tier} colorSlots={configuredSlots} />
           ))}
         </div>
       ) : (
-        <ObservedMix configured={configured} providers={knownProviders} refreshNonce={refreshNonce} onAuthRequired={onAuthRequired} />
+        <ObservedMix configured={configured} refreshNonce={refreshNonce} onAuthRequired={onAuthRequired} />
       )}
     </section>
   );
@@ -129,23 +121,19 @@ function standbyDetail(view: RoutingBackendView, translate: (key: string, option
   );
 }
 
-const NO_GROUP_NUMBERS: ReadonlyMap<string, number> = new Map();
-
 export function RoutingTierPanel({
   tier,
   colorSlots,
-  providerNumbers = NO_GROUP_NUMBERS,
 }: {
   tier: RoutingTierView;
   colorSlots: BackendColorSlots;
-  providerNumbers?: ReadonlyMap<string, number>;
 }) {
   const { t } = useTranslation();
   const titleId = useId();
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const tierLabel = t(TIER_LABEL_KEYS[tier.alias]);
   const translate = (key: string) => t(key);
-  const labelFor = (view: RoutingBackendView) => backendLabel(view.provider, view.model, translate, providerNumbers);
+  const labelFor = (view: RoutingBackendView) => backendLabel(view.label, view.model, translate);
 
   const candidate = tier.primary.length > 0 ? buildRoutingChart(tier.primary, colorSlots) : null;
   const inconsistent = candidate !== null && Math.abs(candidate.total - 1) > 1e-9;

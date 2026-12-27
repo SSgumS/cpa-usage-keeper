@@ -26,9 +26,6 @@ func TestPseudonymsDependOnSecret(t *testing.T) {
 	first := newTestPseudonymizer(t, strings.Repeat("a", 32))
 	second := newTestPseudonymizer(t, strings.Repeat("b", 32))
 
-	if first.Source("coworker-key", guessedAuthIndex) == second.Source("coworker-key", guessedAuthIndex) {
-		t.Fatal("source label is the same under two install secrets")
-	}
 	if first.FilterToken("coworker-key", guessedAuthIndex) == second.FilterToken("coworker-key", guessedAuthIndex) {
 		t.Fatal("filter token is the same under two install secrets")
 	}
@@ -56,7 +53,6 @@ func TestPseudonymsDoNotContainGuessableInput(t *testing.T) {
 	const email = "someone@example.com"
 	pseudonymizer := newTestPseudonymizer(t, strings.Repeat("c", 32))
 	for _, value := range []string{
-		pseudonymizer.Source("coworker-key", email),
 		pseudonymizer.FilterToken("coworker-key", email),
 		pseudonymizer.Label("provider", email),
 	} {
@@ -66,28 +62,16 @@ func TestPseudonymsDoNotContainGuessableInput(t *testing.T) {
 	}
 }
 
-func TestSourceLabelIsStablePerOwnerAndAccount(t *testing.T) {
+func TestFilterTokenIsStablePerOwnerAndAccount(t *testing.T) {
 	pseudonymizer := newTestPseudonymizer(t, strings.Repeat("d", 32))
 	const authIndex = "a1b2c3d4"
 
-	label := pseudonymizer.Source("owner-one", authIndex)
-	if label != pseudonymizer.Source("owner-one", authIndex) {
-		t.Fatal("source label is not stable for one owner and account")
+	token := pseudonymizer.FilterToken("owner-one", authIndex)
+	if token != pseudonymizer.FilterToken("owner-one", authIndex) {
+		t.Fatal("filter token is not stable for one owner and account")
 	}
-	if label == pseudonymizer.Source("owner-two", authIndex) {
-		t.Fatal("source label is shared across owners")
-	}
-	if !strings.HasPrefix(label, "Source ") {
-		t.Fatalf("source label %q lacks the Source prefix", label)
-	}
-}
-
-func TestSourceWithoutAuthIndexIsUnattributed(t *testing.T) {
-	pseudonymizer := newTestPseudonymizer(t, strings.Repeat("e", 32))
-	for _, authIndex := range []string{"", "   "} {
-		if got := pseudonymizer.Source("owner", authIndex); got != UnattributedLabel {
-			t.Fatalf("Source(%q) = %q, want %q", authIndex, got, UnattributedLabel)
-		}
+	if token == pseudonymizer.FilterToken("owner-two", authIndex) {
+		t.Fatal("filter token is shared across owners")
 	}
 }
 

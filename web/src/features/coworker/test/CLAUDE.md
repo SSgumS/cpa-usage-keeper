@@ -15,4 +15,4 @@ Tests for the coworker frontend pages.
 | `accountsRouting.test.ts` | Tier normalization, color slots and strategy warnings | Verifying routing helper rules |
 | `accountsObserved.test.ts` | Request distribution normalization | Verifying Real view data |
 | `accountsWindows.test.ts` | Quota window labels and capacity | Verifying window labels per provider |
-| `accountsPlanBrand.test.ts` | Provider names, group numbers and plan mapping | Verifying names and badges |
+| `accountsPlanBrand.test.ts` | Backend label and plan mapping | Verifying names and badges |

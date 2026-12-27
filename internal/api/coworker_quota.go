@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -60,6 +61,8 @@ func logPersonalQuotaFailure(err error, elapsed time.Duration) {
 type ConnectedAccountsCache struct {
 	// pseudonyms keys every browser-facing label of the cached snapshots; nil refuses the route.
 	pseudonyms *coworkerupstream.Pseudonymizer
+	// names titles the cards and backends; nil refuses the route.
+	names      *CoworkerAccountNames
 	mu         sync.RWMutex
 	snapshot   *coworkerupstream.ConnectedAccountsPage
 	complete   bool
@@ -81,6 +84,12 @@ type ConnectedAccountsCache struct {
 // WithPseudonymizer installs the per-install key used for every label in the snapshots.
 func (c *ConnectedAccountsCache) WithPseudonymizer(pseudonyms *coworkerupstream.Pseudonymizer) *ConnectedAccountsCache {
 	c.pseudonyms = pseudonyms
+	return c
+}
+
+// WithAccountNames installs the account names shown on the cards and routing backends.
+func (c *ConnectedAccountsCache) WithAccountNames(names *CoworkerAccountNames) *ConnectedAccountsCache {
+	c.names = names
 	return c
 }
 
@@ -252,21 +261,23 @@ func composeConnectedAccountItems(quotas []coworkerupstream.ConnectedAccount, in
 	return items, ambiguous
 }
 
-// coworkerQuotaProviderTypes are the provider names shown as-is to coworkers. The
-// CPA built-in types come from the executor baseline (sdk/cliproxy/service_executors.go),
-// its dispatch cases, the constant package, and the OAuth file types the parser maps
-// natively. The last four names stay from the earlier allow list; CPA core has no
-// built-in executor for them.
-var coworkerQuotaProviderTypes = map[string]bool{
-	"codex": true, "claude": true, "gemini": true, "gemini-interactions": true, "google-ultra": true,
-	"vertex": true, "aistudio": true, "antigravity": true, "kimi": true, "kimi-ai": true, "kimi.ai": true,
-	"kimi.com": true, "xai": true, "copilot": true, "devin": true, "meta": true,
-	"openai-compatibility": true, "openai": true, "anthropic": true, "gemini-cli": true,
-	"qwen": true, "iflow": true, "kimi-code": true, "vertex-ai": true, "interactions": true,
+// coworkerQuotaProviderTypes are the provider names shown as-is to coworkers, each
+// with the brand its accounts are named after. The CPA built-in types come from the
+// executor baseline (sdk/cliproxy/service_executors.go), its dispatch cases, the
+// constant package, and the OAuth file types the parser maps natively. The last four
+// names stay from the earlier allow list; CPA core has no built-in executor for them.
+var coworkerQuotaProviderTypes = map[string]string{
+	"codex": "Codex", "claude": "Claude", "gemini": "Gemini", "gemini-interactions": "Gemini Interactions",
+	"google-ultra": "Google Ultra", "vertex": "Vertex AI", "aistudio": "Google AI Studio",
+	"antigravity": "Antigravity", "kimi": "Kimi", "kimi-ai": "Kimi", "kimi.ai": "Kimi", "kimi.com": "Kimi",
+	"xai": "xAI", "copilot": "GitHub Copilot", "devin": "Devin", "meta": "Meta",
+	"openai-compatibility": coworkerCompatibleBrand, "openai": coworkerCompatibleBrand,
+	"anthropic": "Anthropic", "gemini-cli": "Gemini CLI", "qwen": "Qwen", "iflow": "iFlow",
+	"kimi-code": "Kimi Code", "vertex-ai": "Vertex AI", "interactions": "Gemini Interactions",
 }
 
 func safeQuotaOnlyProvider(provider string, pseudonyms *coworkerupstream.Pseudonymizer) string {
-	if coworkerQuotaProviderTypes[provider] {
+	if _, ok := coworkerQuotaProviderTypes[provider]; ok {
 		return provider
 	}
 	return pseudonyms.Label("provider", provider)
@@ -302,7 +313,7 @@ func (c *ConnectedAccountsCache) current() connectedAccountsState {
 // (ref: DL-007)
 func coworkerConnectedAccounts(cache *ConnectedAccountsCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if cache.pseudonyms == nil {
+		if cache.pseudonyms == nil || cache.names == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "connected accounts unavailable"})
 			return
 		}
@@ -328,13 +339,13 @@ func coworkerConnectedAccounts(cache *ConnectedAccountsCache) gin.HandlerFunc {
 			quotas = state.snapshot.Items
 		}
 		items, ambiguous := composeConnectedAccountItems(quotas, inventoryState.snapshot, cache.pseudonyms)
-		owner, _ := coworkerOwnerFromContext(c.Request.Context())
+		// Cards take the same account name as the event and session panels.
 		for index := range items {
-			// Rows with an auth index take the same owner-scoped name as the event and session panels.
-			if items[index].authIndex != "" {
-				items[index].Pseudonym = cache.pseudonyms.Source(owner, items[index].authIndex)
-			}
+			items[index].Pseudonym = cache.names.CardName(items[index].authIndex, items[index].Provider)
 		}
+		slices.SortStableFunc(items, func(left, right connectedAccountItem) int {
+			return compareCoworkerNames(left.Pseudonym, right.Pseudonym)
+		})
 		response := gin.H{
 			"items":                items,
 			"total":                len(items),
@@ -403,8 +414,8 @@ func refreshConnectedAccountsOnce(ctx context.Context, upstream *coworkerupstrea
 // complete CPA round. The Credit Manager routing strategy is best-effort: its
 // failure omits routing-dependent output but keeps the inventory complete.
 func refreshConnectedInventoryOnce(ctx context.Context, source ConnectedInventorySource, upstream *coworkerupstream.Client, cache *ConnectedAccountsCache) error {
-	if cache.pseudonyms == nil {
-		return errors.New("connected inventory requires a pseudonym key")
+	if cache.pseudonyms == nil || cache.names == nil {
+		return errors.New("connected inventory requires a pseudonym key and account names")
 	}
 	inventory, err := source.FetchConnectedInventory(ctx)
 	if err != nil {
@@ -422,7 +433,12 @@ func refreshConnectedInventoryOnce(ctx context.Context, source ConnectedInventor
 			routingStrategy = strategy
 		}
 	}
+	// A new login is named here even while main's database is unreachable.
+	if err := cache.names.Ensure(ctx, inventoryAccountRefs(inventory)); err != nil {
+		logrus.WithError(err).Warn("connected account naming failed")
+	}
 	snapshot := buildConnectedInventorySnapshot(inventory, routingStrategy, cache.pseudonyms)
+	labelRoutedBackends(snapshot.tiers, cache.names)
 	snapshot.strategyIncomplete = strategyIncomplete
 	if strategyIncomplete {
 		snapshot.routingStrategy = "unknown"

@@ -74,6 +74,8 @@ type CoworkerProviders struct {
 	Authority *coworkerauth.Authority
 	// Pseudonyms keys every coworker-visible label and id. Required when Coworker is set.
 	Pseudonyms *coworkerupstream.Pseudonymizer
+	// AccountNames gives each upstream account the name every coworker sees. Required when Coworker is set.
+	AccountNames *CoworkerAccountNames
 	// RevalidateInterval 是 coworker 会话最长重新验证间隔，默认 60 秒。
 	RevalidateInterval  time.Duration
 	AccountsCache       *ConnectedAccountsCache
@@ -262,12 +264,15 @@ func NewRouter(
 		if coworkerProviders.Pseudonyms == nil {
 			panic("coworker routes require the pseudonym key")
 		}
+		if coworkerProviders.AccountNames == nil {
+			panic("coworker routes require the account names")
+		}
 		authHandler.setCoworkerAuth(coworkerProviders.Upstream, coworkerProviders.RevalidateInterval)
 		if coworkerProviders.Authority != nil {
 			authHandler.setCoworkerAuthority(coworkerProviders.Authority)
 		}
 		if coworkerProviders.AccountsCache == nil {
-			coworkerProviders.AccountsCache = NewConnectedAccountsCache(coworkerProviders.SyncStaleAfter).WithPseudonymizer(coworkerProviders.Pseudonyms)
+			coworkerProviders.AccountsCache = NewConnectedAccountsCache(coworkerProviders.SyncStaleAfter).WithPseudonymizer(coworkerProviders.Pseudonyms).WithAccountNames(coworkerProviders.AccountNames)
 		}
 		coworkerProtected := apiV1.Group("/coworker")
 		coworkerProtected.Use(authHandler.coworkerMiddleware())
@@ -282,6 +287,7 @@ func NewRouter(
 			usage:      usageProvider,
 			keys:       cpaAPIKeyProvider,
 			pseudonyms: coworkerProviders.Pseudonyms,
+			names:      coworkerProviders.AccountNames,
 			stateStore: coworkerProviders.SyncState,
 			staleAfter: coworkerProviders.SyncStaleAfter,
 			syncStatus: func() CoworkerSyncStatus {

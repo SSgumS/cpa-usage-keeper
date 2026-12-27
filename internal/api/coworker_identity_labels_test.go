@@ -19,50 +19,53 @@ func newIdentityLabelTestPseudonyms(t *testing.T, secret string) *coworkerupstre
 	return pseudonyms
 }
 
-func TestCoworkerComparisonRowsUseOwnerSourceLabels(t *testing.T) {
+func TestCoworkerComparisonRowsShareNamesAndKeyByOwnerToken(t *testing.T) {
 	pseudonyms := newIdentityLabelTestPseudonyms(t, strings.Repeat("c", 32))
+	names := newTestAccountNames(t, CoworkerAccountRef{AuthIndex: "idx-oauth", Provider: "codex"})
 	items := map[string]*repodto.UsageComparisonItemRecord{
 		"idx-oauth": {Key: "idx-oauth", Label: "account-owner@example.test", Requests: 4, TotalTokens: 90},
+		"idx-new-a": {Key: "idx-new-a", Requests: 1, TotalTokens: 10},
+		"idx-new-b": {Key: "idx-new-b", Requests: 2, TotalTokens: 20},
 	}
 
-	rows := coworkerComparisonRows(pseudonyms, "coworker-key", items)
+	rows := coworkerComparisonRows(pseudonyms, names, "coworker-key", items)
 
-	if len(rows) != 1 {
-		t.Fatalf("rows = %d, want 1", len(rows))
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want two unnamed accounts to stay separate", len(rows))
 	}
-	for key, row := range rows {
-		if key != pseudonyms.Source("coworker-key", "idx-oauth") || row.Key != key || row.Label != key {
-			t.Fatalf("row %q = %+v, want the owner source label on key and label", key, row)
-		}
-		if row.Requests != 4 || row.TotalTokens != 90 {
-			t.Fatalf("totals changed: %+v", row)
-		}
-		if strings.Contains(key+row.Label, "example") || strings.Contains(key+row.Label, "idx-oauth") {
-			t.Fatalf("row leaks a name: %+v", row)
+	for authIndex, item := range items {
+		key := pseudonyms.FilterToken("coworker-key", authIndex)
+		row := rows[key]
+		if row == nil || row.Key != key || row.Label != names.Name(authIndex) || row.Requests != item.Requests || row.TotalTokens != item.TotalTokens {
+			t.Fatalf("row of %q = %+v", authIndex, row)
 		}
 	}
-	other := coworkerComparisonRows(pseudonyms, "other-key", items)
-	for key := range other {
+	other := coworkerComparisonRows(pseudonyms, names, "other-key", items)
+	for key, row := range other {
 		if _, same := rows[key]; same {
-			t.Fatal("two owners share one source label")
+			t.Fatal("two owners share one row key")
+		}
+		if row.Label != "Codex 1" && row.Label != "New account" {
+			t.Fatalf("label = %q", row.Label)
 		}
 	}
 }
 
-func TestCoworkerCompositionItemsUseOwnerSourceLabels(t *testing.T) {
+func TestCoworkerCompositionItemsShareNamesAndKeyByOwnerToken(t *testing.T) {
 	pseudonyms := newIdentityLabelTestPseudonyms(t, strings.Repeat("d", 32))
+	names := newTestAccountNames(t, CoworkerAccountRef{AuthIndex: "idx-provider", Provider: "openai"})
 	items := []servicedto.AnalysisCompositionItem{
 		{Key: "idx-provider", Label: "private-provider-name", TotalTokens: 30, Requests: 2},
+		{Key: "", TotalTokens: 5, Requests: 1},
 	}
 
-	result := coworkerCompositionItems(pseudonyms, "coworker-key", items)
+	result := coworkerCompositionItems(pseudonyms, names, "coworker-key", items)
 
-	if len(result) != 1 {
-		t.Fatalf("items = %d, want 1", len(result))
+	if len(result) != 2 || result[0].Key != pseudonyms.FilterToken("coworker-key", "idx-provider") || result[0].Label != "OpenAI-compatible 1" {
+		t.Fatalf("items = %+v", result)
 	}
-	want := pseudonyms.Source("coworker-key", "idx-provider")
-	if result[0].Key != want || result[0].Label != want {
-		t.Fatalf("item = %+v, want %q", result[0], want)
+	if result[1].Key != "Unattributed" || result[1].Label != "Unattributed" {
+		t.Fatalf("empty auth index item = %+v", result[1])
 	}
 	if result[0].TotalTokens != 30 || result[0].Requests != 2 {
 		t.Fatalf("totals changed: %+v", result[0])
@@ -126,7 +129,7 @@ func TestCoworkerBuiltInProviderTypesPassUnchangedInEvents(t *testing.T) {
 	for _, provider := range coworkerBuiltInProviderTypes {
 		t.Run(provider, func(t *testing.T) {
 			rows := []servicedto.UsageEventRecord{{Provider: provider, AuthType: "oauth", AuthIndex: "idx-1", Timestamp: time.Now()}}
-			payload := buildCoworkerUsageEventsPayload(rows, nil, pseudonyms, "owner")
+			payload := buildCoworkerUsageEventsPayload(rows, nil, pseudonyms, newTestAccountNames(t), "owner")
 			if len(payload) != 1 {
 				t.Fatalf("event payload rows = %d, want 1", len(payload))
 			}

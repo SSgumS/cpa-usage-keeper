@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"strings"
 )
 
 // UnattributedLabel names every usage row whose auth index is empty. Hashing the
@@ -39,22 +38,13 @@ func (p *Pseudonymizer) mac(purpose string, parts ...string) []byte {
 	return hasher.Sum(nil)
 }
 
-// Source is the label one account shows to one owner. Every panel uses it, so
-// one account keeps one name. An empty auth index is the shared Unattributed label.
-func (p *Pseudonymizer) Source(owner, authIndex string) string {
-	if strings.TrimSpace(authIndex) == "" {
-		return UnattributedLabel
-	}
-	return "Source " + hex.EncodeToString(p.mac("source", owner, authIndex))[:8]
-}
-
 // FilterToken is the source filter value for one account of one owner. It filters
 // correctly and does not reveal the auth index it stands for.
 func (p *Pseudonymizer) FilterToken(owner, authIndex string) string {
 	return "src-" + hex.EncodeToString(p.mac("filter", owner, authIndex))[:24]
 }
 
-// Label is the opaque name of a provider or account that has no owner-scoped source.
+// Label is the opaque stand-in for a provider or session name.
 func (p *Pseudonymizer) Label(kind, value string) string {
 	return "acct-" + hex.EncodeToString(p.mac("label:"+kind, value))[:10]
 }

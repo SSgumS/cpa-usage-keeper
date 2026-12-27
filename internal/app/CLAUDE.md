@@ -8,7 +8,7 @@ Application assembly: startup pipeline, runners, and HTTP server lifecycle.
 
 | File | Contents (WHAT) | Read When (WHEN) |
 | --- | --- | --- |
-| `app.go` | App struct and wiring; coworker mode activates only when MAIN_SQLITE_PATH is set (dual-mode binary) and wires the lazy Main opener, pricing settlement, key inventory runner, synced quota service and the archived-event index, without metadata sync, quota refresh, credential writes or identity statistics | Changing startup wiring or runner set |
+| `app.go` | App struct and wiring; coworker mode activates only when MAIN_SQLITE_PATH is set (dual-mode binary) and wires the lazy Main opener, pricing settlement, key inventory runner, synced quota service, the archived-event index and account naming (at startup and after each sync round), without metadata sync, quota refresh, credential writes or identity statistics | Changing startup wiring or runner set |
 | `coworker_latency_reset.go` | One-time latency rebuild of a coworker database, guarded by `app_settings` key `coworker.latency_sample_key` | Changing latency sampling or coworker upgrade steps |
 | `coworker_pseudonym.go` | Per-install pseudonym secret, created once in `app_settings` | Changing coworker-visible labels |
 | `coworker_read_state.go` | Recent cache and credential health reload, live stream wake after a sync round or price settlement | Changing post-sync read freshness |

@@ -89,3 +89,12 @@ describe('observedChartable', () => {
     expect(observedChartable({ ...low, backends: [] })).toBe(false);
   });
 });
+
+describe('observed backend labels', () => {
+  it('carries the server label of each backend', () => {
+    const [low] = buildObservedTiers({ tiers: [{ alias: 'low', requests: 1, backends: [
+      { provider: 'claude', label: 'Claude', model: 'm', requests: 1, share: 1 },
+    ] }] });
+    expect(low.backends[0].label).toBe('Claude');
+  });
+});

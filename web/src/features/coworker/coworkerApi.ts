@@ -76,6 +76,8 @@ export type RoutingAlias = 'low' | 'med' | 'high' | 'xhigh';
 // for active and standby rows, and every login or key behind an unavailable row.
 export interface RoutingBackend {
   provider: string;
+  // Display name built by the server; provider only picks icons and colors.
+  label?: string;
   model: string;
   share: number;
   standby?: boolean;
@@ -91,6 +93,7 @@ export type RoutingUnavailableReason = 'no_login' | 'disabled' | 'not_registered
 
 export interface RoutingDistributionBackend {
   provider: string;
+  label?: string;
   model: string;
   requests: number;
   share: number;

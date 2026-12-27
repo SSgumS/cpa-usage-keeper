@@ -58,7 +58,10 @@ and a server-owned session scope, not an Admin key or browser-selected key.
   provider-group names are removed, and a slash-qualified name is sent only when
   the inventory lists it. A CPA login `prefix` stays visible because clients must
   type it, so it must not hold a private name.
-- Provider names use an allow list (`coworkerQuotaProviderTypes` in the backend,
+- Account and backend names come from the server (`pseudonym` on cards, `label`
+  on backends); the browser numbers nothing. Rules are in
+  `internal/coworkerupstream/README.md`.
+- Provider values use an allow list (`coworkerQuotaProviderTypes` in the backend,
   which includes `interactions`). Any other name is replaced by a keyed `acct-…`
   label, so a login, account or provider-group name, or a forged
   `openai-compatibility/<name>`, never reaches the browser. Openai-compatible groups

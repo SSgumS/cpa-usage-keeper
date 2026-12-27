@@ -16,7 +16,7 @@
 | `accountsRouting.ts` | Tier normalization, color slots, strategy flags, account kinds | Changing how routing data is normalized |
 | `accountsObserved.ts` | Normalization of the owner's request distribution | Changing Real view data |
 | `accountsWindows.ts` | Quota window labels, capacity and card rows | Changing or adding window labels |
-| `accountsPlanBrand.ts` | Provider names, group numbers and plan badges | Adding a provider or plan |
+| `accountsPlanBrand.ts` | Routing backend label and plan badges | Changing backend labels or adding a plan |
 | `coworkerApi.ts` | Personal quota, connected-account and routing-distribution requests | Changing personal page data |
 | `useCoworkerResource.ts` | Resource polling and cancellation | Changing refresh behavior |
 | `shared.tsx` | Shared display helpers, `SyncFreshnessBanner`, and its detailed admin variant fed by `adminSyncFreshness` (tables, last error class, price age) | Changing coworker or admin sync status presentation |

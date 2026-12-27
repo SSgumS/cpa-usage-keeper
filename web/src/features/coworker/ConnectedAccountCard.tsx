@@ -190,13 +190,10 @@ function AccountModels({ models }: { models: string[] }) {
 export function ConnectedAccountCard({
   account,
   index,
-  title,
   timeZone,
 }: {
   account: ConnectedAccount;
   index: number;
-  // Display title: brand name, numbered when the same provider appears more than once.
-  title: string;
   timeZone?: string;
 }) {
   const { t } = useTranslation();
@@ -248,12 +245,7 @@ export function ConnectedAccountCard({
     <CredentialCardShell
       identityId={`account-${index}`}
       icon={<AccountProviderIcon provider={account.provider} size={30} />}
-      title={(
-        <>
-          <span className={styles.titleName}>{title}</span>
-          {account.pseudonym && <span className={styles.pseudonym}>{account.pseudonym}</span>}
-        </>
-      )}
+      title={<span className={styles.titleName}>{account.pseudonym}</span>}
       badges={badgeModel ? <SubscriptionBadge model={badgeModel} /> : undefined}
       status={(
         <>

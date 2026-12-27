@@ -12,6 +12,7 @@ export interface ObservedBackendView {
   // Empty when the login is not in the inventory; rendered as "unknown backend".
   provider: string;
   unknownProvider: boolean;
+  label: string;
   // Empty string means the real model is unresolved.
   model: string;
   requests: number;
@@ -57,6 +58,7 @@ export function buildObservedTiers(response: RoutingDistributionResponse | null 
           identity: `${provider}\u0000${model}`,
           provider,
           unknownProvider: provider === '',
+          label: typeof backend.label === 'string' ? backend.label.trim() : '',
           model,
           requests: backendRequests,
           share: backend.share,

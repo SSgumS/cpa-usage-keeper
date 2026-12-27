@@ -4,7 +4,6 @@ import { EmptyState } from '../../components/ui/EmptyState';
 import cardStyles from '../../components/usage/credentials/cards/CredentialCards.module.scss';
 import { coworkerApi, type ConnectedAccount, type ConnectedAccountsResponse } from './coworkerApi';
 import { accountKind, buildRoutingTiers, routingFlags, type AccountKindKey } from './accountsRouting';
-import { numberedTitleIndexes, providerDisplayName } from './accountsPlanBrand';
 import { ConnectedAccountCard } from './ConnectedAccountCard';
 import { RoutingMix } from './RoutingMix';
 import { useCoworkerResource } from './useCoworkerResource';
@@ -23,7 +22,7 @@ const KIND_LABEL_KEYS: Record<AccountKindKey, string> = {
   unknown: 'coworker.accounts.kind_unknown',
 };
 
-// Pseudonyms and provider identifiers are the only account labels rendered.
+// Server account names are the only account labels rendered.
 export function CoworkerConnectedAccountsPage({ onAuthRequired, refreshNonce }: CoworkerPageProps) {
   const { t } = useTranslation();
   const resource = useCoworkerResource(
@@ -85,7 +84,6 @@ export function ConnectedAccountsContent({
       <RoutingMix
         configured={configured}
         flags={flags}
-        providers={data.items.map((item) => item.provider)}
         refreshNonce={refreshNonce}
         onAuthRequired={onAuthRequired}
       />
@@ -99,9 +97,7 @@ function AccountGroups({ items }: { items: ConnectedAccount[] }) {
   if (items.length === 0) {
     return <EmptyState title={t('coworker.accounts.empty')} />;
   }
-  // Numbers are assigned across the whole feed so a provider keeps one sequence on the page.
-  const numbers = numberedTitleIndexes(items.map((item) => item.provider));
-  const entries = items.map((item, index) => ({ item, index, number: numbers[index] }));
+  const entries = items.map((item, index) => ({ item, index }));
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return (
     <>
@@ -120,7 +116,7 @@ function AccountGroupSection({
   timeZone,
 }: {
   kind: AccountKindKey;
-  entries: Array<{ item: ConnectedAccount; index: number; number: number | undefined }>;
+  entries: Array<{ item: ConnectedAccount; index: number }>;
   timeZone: string;
 }) {
   const { t } = useTranslation();
@@ -132,12 +128,11 @@ function AccountGroupSection({
       </h2>
       <div className={`${cardStyles.cardContent} ${accountStyles.accountCards}`}>
         <div className={`${cardStyles.credentialCardGrid} ${accountStyles.accountGrid}`}>
-          {entries.map(({ item, index, number }) => (
+          {entries.map(({ item, index }) => (
             <ConnectedAccountCard
               key={index}
               account={item}
               index={index}
-              title={accountTitle(item.provider, number, (key) => t(key))}
               timeZone={timeZone}
             />
           ))}
@@ -145,9 +140,4 @@ function AccountGroupSection({
       </div>
     </section>
   );
-}
-
-function accountTitle(provider: string, number: number | undefined, translate: (key: string) => string): string {
-  const name = providerDisplayName(provider, translate);
-  return number === undefined ? name : `${name} ${number}`;
 }

@@ -66,7 +66,7 @@ func TestPricingRouterRegistersOnlyCompleteContract(t *testing.T) {
 	// coworker 形态：写操作代理到 credit-manager，本地定价权威路由一律不注册。
 	upstream := coworkerupstream.NewClient("http://127.0.0.1:0", "test-key", 5*time.Second, false).WithPseudonymizer(testCoworkerPseudonyms())
 	router := keeperapi.NewRouter(nil, nil, nil, nil, keeperapi.AuthConfig{}, nil, "",
-		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: upstream, Pseudonyms: testCoworkerPseudonyms()}})
+		keeperapi.OptionalProviders{Coworker: &keeperapi.CoworkerProviders{Upstream: upstream, Pseudonyms: testCoworkerPseudonyms(), AccountNames: testCoworkerAccountNames(t, openAPITestDatabase(t))}})
 	registered := make(map[string]bool)
 	for _, route := range router.Routes() {
 		registered[route.Method+" "+route.Path] = true

@@ -282,6 +282,7 @@ func newCoworkerHarnessWithUpstreamTimeout(t *testing.T, stub *coworkerUpstreamS
 	handler := keeperapi.NewAuthHandler(config, auth.NewSessionManager(time.Hour))
 	providers := &keeperapi.CoworkerProviders{
 		Pseudonyms:         testCoworkerPseudonyms(),
+		AccountNames:       testCoworkerAccountNames(t, db),
 		DB:                 db,
 		SyncState:          coworkersync.NewSyncStateStore(db),
 		SyncStaleAfter:     staleAfter,
@@ -438,9 +439,9 @@ func TestCoworkerConnectedAccountsPseudonymizedAllowlisted(t *testing.T) {
 	cookie := coworkerLoginCookieFor(t, h.router, coworkerTestUserKey)
 	response := coworkerGet(t, h.router, "/api/v1/coworker/connected-accounts", cookie)
 	body := response.Body.String()
-	// Rows with an auth index share the owner-scoped Source label used by the event and session panels.
-	if !strings.Contains(body, `"pseudonym":"Source `) {
-		t.Fatalf("accounts response misses pseudonyms: %s", body)
+	// Without an inventory no account is named yet, so each card carries its brand.
+	if !strings.Contains(body, `"pseudonym":"Anthropic"`) || strings.Contains(body, "acct-") || strings.Contains(body, "Source ") {
+		t.Fatalf("accounts response misses brand titles: %s", body)
 	}
 	for _, forbidden := range []string{"secret-auth-id", "secret-index", "@example.com", "auth_id", "auth_index"} {
 		if strings.Contains(body, forbidden) {
@@ -847,5 +848,22 @@ func TestCoworkerQuotaBrowserCancelIsNotLogged(t *testing.T) {
 
 	if entries := coworkerQuotaFailureLogs(hook); len(entries) != 0 {
 		t.Fatalf("a cancelled browser request is not an upstream failure: %v", entries[0].Data)
+	}
+}
+
+func testCoworkerAccountNames(t *testing.T, db *gorm.DB) *keeperapi.CoworkerAccountNames {
+	t.Helper()
+	names, err := keeperapi.LoadCoworkerAccountNames(context.Background(), db)
+	if err != nil {
+		t.Fatalf("load account names: %v", err)
+	}
+	return names
+}
+
+// nameAccounts stands in for the background naming that runs after a sync round.
+func (h *coworkerHarness) nameAccounts(t *testing.T) {
+	t.Helper()
+	if err := h.providers.AccountNames.Refresh(context.Background()); err != nil {
+		t.Fatalf("name accounts: %v", err)
 	}
 }
