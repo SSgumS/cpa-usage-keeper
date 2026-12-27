@@ -3,7 +3,8 @@
 # 1. bump and commit the KeeperVersion pin and the manager's tested pair (generated from the newest
 #    published source ZIP); this commit is the only one that can be tagged,
 # 2. run the Go and PowerShell tests on Linux,
-# 3. run the PowerShell suites on this machine's Windows as administrator, then rehearse the guided upgrade
+# 3. run the PowerShell suites on this machine's Windows as administrator (beside the Linux PowerShell
+#    suites), then rehearse the guided upgrade
 #    there from the newest published beta below the built version, with the real release ZIPs under a
 #    second service identity, and delete every temporary file,
 # 4. push coworker and the tag, then wait for the release run and check its files.
@@ -223,7 +224,7 @@ assert_unchanged() {
 remove_windows_files() {
   [[ -d $work ]] || return 0
   if [[ -e $work/started && ! -e $work/done ]]; then
-    printf 'release: waiting for the elevated Windows run to finish\n' >&2
+    printf 'release: waiting for the elevated Windows run to finish\n' >&2 || true
     sleep 15
     for _ in $(seq 125); do
       [[ -e $work/done ]] && break
@@ -232,7 +233,29 @@ remove_windows_files() {
     done
   fi
   rm -rf "$work" 2>/dev/null || true
-  [[ ! -e $work ]] || printf 'release: temporary files are left on Windows: %s\n' "$work" >&2
+  [[ ! -e $work ]] || printf 'release: temporary files are left on Windows: %s\n' "$work" >&2 || true
+}
+
+# The Linux suites run beside the Windows suites, in their own process group so that one signal reaches
+# every suite process. Their output is kept in a file and printed whole.
+linux_pid='' linux_log=''
+# Ends whatever is left of the Linux suites and prints their output. Does nothing when none were started.
+stop_linux_suites() {
+  # Ctrl-C also ends a reader such as tee; this and the cleanup after it must outlive the closed pipe.
+  trap '' PIPE
+  [[ -n $linux_pid ]] || return 0
+  if kill -TERM -- "-$linux_pid" 2>/dev/null; then
+    for _ in $(seq 50); do
+      kill -0 -- "-$linux_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$linux_pid" 2>/dev/null || true
+  fi
+  wait "$linux_pid" 2>/dev/null || true
+  linux_pid=''
+  step 'Linux: PowerShell suites, output' || true
+  cat "$linux_log" || true
+  rm -f "$linux_log"
 }
 
 # Ubuntu's cross compiler for the cgo keeper, unpacked without root.
@@ -446,7 +469,7 @@ windows_folder() {
   work="$(wslpath -u "$appdata")/cpa-coworker-tests"
   if task_running; then die 'the Windows test task is still running; wait for it'; fi
 
-  trap remove_windows_files EXIT
+  trap 'stop_linux_suites; remove_windows_files' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
@@ -485,7 +508,8 @@ run_windows() {
     die "the elevated $label run (exit ${result:-unknown}) left temporary files in $work; logs: $log_dir"
   remove_windows_files
   [[ ! -e $work ]] || die "temporary files are left on Windows: $work; logs: $log_dir"
-  trap - EXIT INT TERM
+  # The Windows files are gone, but the Linux suites may still be running.
+  trap stop_linux_suites EXIT
   [[ $result == 0 ]] || die "Windows $label failed (exit ${result:-unknown}); logs: $log_dir"
   rm -rf "$log_dir"
 }
@@ -597,11 +621,26 @@ local_tests() {
   # CI runs in UTC; some date tests fail in other time zones.
   TZ=UTC go test ./cmd/... ./internal/...
 
-  step 'Linux: PowerShell suites'
-  pwsh -NoProfile -File "$suites"
+  step 'Linux: PowerShell suites (in the background; output follows the Windows suites)'
+  linux_log=$(mktemp)
+  trap stop_linux_suites EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # Without the lock descriptor, so a stray process cannot block the next run.
+  setsid pwsh -NoProfile -File "$suites" >"$linux_log" 2>&1 9>&- &
+  linux_pid=$!
 
   windows_suites
+  local linux_code=0
+  wait "$linux_pid" || linux_code=$?
+  stop_linux_suites
+  trap - EXIT HUP INT TERM PIPE
+  (( linux_code == 0 )) || die "the Linux PowerShell suites failed (exit $linux_code)"
+
   windows_rehearsal
+  # An interrupt during push, tag and the release wait ends the script at once again.
+  trap - INT TERM
 }
 
 if (( rehearse_only )); then
