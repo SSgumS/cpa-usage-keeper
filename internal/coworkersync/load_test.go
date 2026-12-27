@@ -158,9 +158,13 @@ func newLoadTestEnv(t *testing.T, events int) *loadTestEnv {
 	// (quota_history_aggregation.go)；夹具若用 api-key/空 auth_index，重算聚合到
 	// 零行，30 秒预算就会空洞通过。所以合成事件必须落在被测周期同一个过滤维度里。
 	base := time.Now().Add(-2 * time.Hour)
+	seed, err := sourceDB.Begin()
+	if err != nil {
+		t.Fatalf("begin synthetic seed: %v", err)
+	}
 	for i := 1; i <= events; i++ {
 		ts := base.Add(time.Duration(i) * time.Second).UTC().Format("2006-01-02 15:04:05")
-		_, err := sourceDB.Exec(`INSERT INTO usage_events (
+		_, err := seed.Exec(`INSERT INTO usage_events (
 			id, timestamp, created_at, api_group_key, provider, endpoint, auth_type,
 			request_id, session_id, model, response_model, service_tier, effective_service_tier,
 			auth_index, failed, latency_ms, input_tokens, output_tokens, reasoning_tokens,
@@ -171,6 +175,9 @@ func newLoadTestEnv(t *testing.T, events int) *loadTestEnv {
 		if err != nil {
 			t.Fatalf("seed synthetic event %d: %v", i, err)
 		}
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("commit synthetic seed: %v", err)
 	}
 
 	coworkerDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
