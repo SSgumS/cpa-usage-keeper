@@ -117,6 +117,7 @@ function Reset-PluginMocks {
         StartIgnored       = $false
         StartModeIgnored   = $false
         CpaList            = $null
+        ReleaseList        = $null
         DerivedTargets     = @()
     }
 }
@@ -152,6 +153,11 @@ function Read-CoworkerSecret {
     param([string] $Prompt)
     $script:m.Events.Add('secret')
     return (ConvertTo-SecureString -String 'synthetic-management-key' -AsPlainText -Force)
+}
+function Invoke-CoworkerCreditReleaseListRequest {
+    if ($null -eq $script:m.ReleaseList) { throw 'release list unreachable (synthetic).' }
+    # One object, the way Invoke-RestMethod delivers a JSON array.
+    return , $script:m.ReleaseList
 }
 function Assert-CpaStopped {
     if ($script:m.CpaRunning) { throw 'CPA is still running (synthetic).' }
@@ -533,6 +539,74 @@ Check 'a legacy declaration file is ignored and removed after a successful chang
     Expect ($code -eq 0) "exit code $code"
     Expect ((Get-Sha256 -Path $f.Live) -ceq $newSha) 'the resolved DLL was not updated'
     Expect (-not (Test-Path -LiteralPath $legacy)) 'the legacy declaration survived a successful change'
+}
+
+# --- Release picker ---------------------------------------------------------
+
+function New-CreditRelease {
+    param([string] $Tag, [switch] $Draft, [switch] $NoChecksums)
+    $names = @('credit-manager_' + $Tag.Substring(1) + '_windows_amd64.zip')
+    if (-not $NoChecksums) { $names += 'checksums.txt' }
+    return [pscustomobject]@{ tag_name = $Tag; draft = [bool]$Draft; assets = @($names | ForEach-Object { [pscustomobject]@{ name = $_ } }) }
+}
+# Nine usable releases, deliberately out of order: version order differs from text order and from list order.
+function Get-CreditReleaseSet {
+    return @(
+        foreach ($tag in 'v1.10.2-beta02', 'v1.9.0', 'v1.10.2-beta10', 'v1.10.1', 'v1.10.2', 'v1.8.0', 'v1.10.2-beta09', 'v1.10.0', 'v1.7.0') { New-CreditRelease -Tag $tag }
+        New-CreditRelease -Tag 'v2.0.0' -Draft
+        New-CreditRelease -Tag 'v2.0.1' -NoChecksums
+        [pscustomobject]@{ tag_name = 'nightly'; draft = $false; assets = @() }
+    )
+}
+function Read-PickedRelease {
+    param([string[]] $Answers)
+    $null = New-PluginFixture
+    $script:m.ReleaseList = Get-CreditReleaseSet
+    Set-PluginAnswers $Answers
+    return (Read-CoworkerCreditRelease)
+}
+
+Check 'the release picker lists the newest seven by version, says how many older ones exist and takes Enter as the newest' {
+    $null = New-PluginFixture
+    $script:m.ReleaseList = Get-CreditReleaseSet
+    Set-PluginAnswers @('')
+    $output = @(Read-CoworkerCreditRelease 6>&1)
+    $picked = @($output | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] })[-1]
+    $printed = @($output | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { "$_" })
+    $listed = @($printed | ForEach-Object { if ($_ -match '\A  \[\d+\] (\S+)\z') { $Matches[1] } })
+    Expect (($listed -join ',') -ceq 'v1.10.2,v1.10.2-beta10,v1.10.2-beta09,v1.10.2-beta02,v1.10.1,v1.10.0,v1.9.0') "listed $($listed -join ',')"
+    Expect ([bool]($printed -match '2 older .*v1\.8\.0')) "no line about older releases: $($printed -join ' | ')"
+    Expect ($picked.Version -ceq 'v1.10.2') "Enter picked $($picked.Version)"
+}
+
+Check 'the release picker takes a listed number or a typed older tag and re-asks anything else' {
+    Expect ((Read-PickedRelease -Answers @('2')).Version -ceq 'v1.10.2-beta10') 'number 2 did not pick the second newest'
+    Expect ((Read-PickedRelease -Answers @('v1.7.0')).Version -ceq 'v1.7.0') 'a typed older tag was not taken'
+    Expect ((Read-PickedRelease -Answers @('8', 'v2.0.0', 'v1.8.0')).Version -ceq 'v1.8.0') 'an unlisted number or a draft tag was taken'
+    $refused = $false
+    try { $null = Read-PickedRelease -Answers @('8', '0', 'v9.9.9') }
+    catch [System.OperationCanceledException] { $refused = $true }
+    Expect $refused 'three wrong answers did not end the operation'
+}
+
+Check 'an unreadable or empty release list falls back to typing the tag' {
+    foreach ($list in $null, @()) {
+        $null = New-PluginFixture
+        $script:m.ReleaseList = $list
+        Set-PluginAnswers @('v1.1.0')
+        Expect ((Read-CoworkerCreditRelease).Version -ceq 'v1.1.0') 'the typed tag was not taken'
+    }
+}
+
+Check 'an update installs the release picked from the list' {
+    $f = New-PluginFixture -LiveSeed 'live-original'
+    $expected = Set-SyntheticRelease -Root $f.Root -DllSeed 'release-v1.1.0'
+    $script:m.ReleaseList = @(New-CreditRelease -Tag 'v1.1.0')
+    Set-PluginAnswers @('', 'low', 'UPDATE', 'STOPPED', 'STARTED')
+
+    $code = Invoke-PluginAction -Id 'update' -Fixture $f
+    Expect ($code -eq 0) "exit code $code"
+    Expect ((Get-Sha256 -Path $f.Live) -ceq $expected) 'the picked release was not installed'
 }
 
 # --- Refusals and consent before any downtime -------------------------------

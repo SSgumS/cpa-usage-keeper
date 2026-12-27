@@ -1009,6 +1009,55 @@ param([pscustomobject] $VerifiedPackage)
         $chosen = Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0
         Expect ($chosen -ceq 'v2.9.0-coworker-beta05') 'a retry after an invalid answer did not take number 2'
     }
+    Check 'release picker: only the newest seven are listed and an older release is chosen by typing its tag' {
+        $releases = @(1..9 | ForEach-Object { $t = 'v2.3.0-coworker-beta{0:00}' -f $_; New-FakeRelease -Tag $t -AssetNames (Get-PairNames $t) })
+        $pick = { Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 }
+        Set-PromptAnswers @('v2.3.0-coworker-beta01')
+        $output = @(& $pick 6>&1)
+        $printed = @($output | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { "$_" })
+        $listed = @($printed | Where-Object { $_ -match '\A  \[\d+\] ' })
+        Expect ($listed.Count -eq 7) "listed $($listed.Count) releases"
+        Expect ($listed[6] -match 'beta03\z') "the seventh entry was $($listed[6])"
+        Expect ([bool]($printed -match '2 older .*v2\.3\.0-coworker-beta02')) "no line about older releases: $($printed -join ' | ')"
+        Expect (@($output)[-1] -ceq 'v2.3.0-coworker-beta01') "typed tag chose $(@($output)[-1])"
+        # Number 8 would be beta02, so the accepted answer is another release.
+        Set-PromptAnswers @('8', 'v2.3.0-coworker-beta99', 'v2.3.0-coworker-beta01')
+        $chosen = & $pick
+        Expect ($chosen -ceq 'v2.3.0-coworker-beta01') "after an unlisted number and an unknown tag chose $chosen"
+    }
+    Check 'release picker: seven or fewer releases print no line about older ones' {
+        $releases = @(1..7 | ForEach-Object { $t = 'v2.3.0-coworker-beta{0:00}' -f $_; New-FakeRelease -Tag $t -AssetNames (Get-PairNames $t) })
+        Set-PromptAnswers @('')
+        $printed = @(Resolve-CoworkerGitHubTag -ReleaseLister (New-FakeLister -Releases $releases) -Prompt $scriptedPrompt -Language 'en' -RetryDelaySeconds 0 6>&1 | ForEach-Object { "$_" })
+        Expect (-not ($printed -match 'older')) "printed: $($printed -join ' | ')"
+    }
+    Check 'local releases: only the newest seven are listed and an older saved release is chosen by typing its tag' {
+        $zips = @(1..9 | ForEach-Object { 'cpa-usage-keeper_v2.3.0-coworker-beta{0:00}_windows_amd64.zip' -f $_ })
+        $folder = New-SelectionFolder -Name 'selection-nine' -ZipNames $zips -ChecksumRows @()
+        Set-PromptAnswers @('v2.3.0-coworker-beta01')
+        $output = @(Select-CoworkerLocalRelease -Location $folder -Language 'en' -Prompt $scriptedPrompt 6>&1)
+        $printed = @($output | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { "$_" })
+        Expect (@($printed | Where-Object { $_ -match '\A  \[\d+\] ' }).Count -eq 7) "printed: $($printed -join ' | ')"
+        Expect ([bool]($printed -match '2 older .*v2\.3\.0-coworker-beta02')) 'no line about older releases'
+        Expect (@($output)[-1].Tag -ceq 'v2.3.0-coworker-beta01') "typed tag chose $(@($output)[-1].Tag)"
+        # A number past the listed seven is not a choice.
+        Set-PromptAnswers @('8', '7')
+        $chosen = Select-CoworkerLocalRelease -Location $folder -Language 'en' -Prompt $scriptedPrompt
+        Expect ($chosen.Tag -ceq 'v2.3.0-coworker-beta03') "number 7 chose $($chosen.Tag)"
+    }
+    Check 'local releases: two saved copies of one version count once toward the seven' {
+        $zips = @(1..8 | ForEach-Object { 'cpa-usage-keeper_v2.3.0-coworker-beta{0:00}_windows_amd64.zip' -f $_ })
+        $folder = New-SelectionFolder -Name 'selection-duplicate-tag' -ZipNames $zips -ChecksumRows @()
+        $copy = Join-Path $folder 'v2.3.0-coworker-beta08'
+        New-Item -ItemType Directory -Path $copy | Out-Null
+        [IO.File]::WriteAllText((Join-Path $copy $zips[7]), 'x')
+        Set-PromptAnswers @('8')
+        $output = @(Select-CoworkerLocalRelease -Location $folder -Language 'en' -Prompt $scriptedPrompt 6>&1)
+        $printed = @($output | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { "$_" })
+        Expect (@($printed | Where-Object { $_ -match '\A  \[\d+\] ' }).Count -eq 8) "both copies and six older versions expected: $($printed -join ' | ')"
+        Expect ([bool]($printed -match '1 older .*v2\.3\.0-coworker-beta01')) "older line was wrong: $($printed -join ' | ')"
+        Expect (@($output)[-1].Tag -ceq 'v2.3.0-coworker-beta02') "number 8 chose $(@($output)[-1].Tag)"
+    }
     Check 'release picker: a release list delivered as one nested array is flattened, as Invoke-RestMethod delivers it' {
         $releases = @(
             (New-FakeRelease -Tag 'v2.2.3-coworker-beta01' -AssetNames (Get-PairNames 'v2.2.3-coworker-beta01'))

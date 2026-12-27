@@ -631,6 +631,7 @@ $script:KeeperReleaseDownloadBase = "https://github.com/SSgumS/cpa-usage-keeper/
 # supplies a release tag to Update-CreditManagerDll.ps1 when a DLL must be
 # downloaded (see Resolve-CreditManagerRelease).
 $script:CreditManagerReleaseRepoBase = 'https://github.com/SSgumS/credit-manager/releases/download'
+$script:CreditManagerReleaseListUrl = 'https://api.github.com/repos/SSgumS/credit-manager/releases?per_page=100'
 
 # Operator-supplied Credit Manager release tag -> trusted asset coordinates.
 # Accepts stable and prerelease semver tags with a leading 'v' only; anything

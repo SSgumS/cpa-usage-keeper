@@ -65,6 +65,8 @@ $script:ManagerPricingModelPattern = '\A[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}\z'
 $script:ManagerLoginPlaceholder = 'replace-with-your-login-password'
 $script:ManagerMaxPromptAttempts = 3
 $script:ManagerMaxScopeAttempts = 5
+# The plugin release picker numbers only this many of the newest releases; an older one is named by its tag.
+$script:ManagerReleaseListLimit = 7
 $script:ManagerSupportedLanguages = @('fa', 'en')
 $script:ManagerUninstallScriptName = 'Uninstall-CoworkerKeeper.ps1'
 $script:ManagerRolledBackPrefix = 'Upgrade rolled back:'
@@ -453,6 +455,12 @@ $script:CoworkerTextCatalog = @{
     'plugin.legacyDeclarationKept' = @{ fa = 'پاک‌کردن فایل قدیمی مسیر DLL ممکن نشد ({0}); تغییر DLL انجام شده است.'; en = 'The old saved DLL path file could not be removed ({0}); the DLL change itself was applied.' }
     'plugin.tagInvalid'         = @{ fa = 'برچسب نسخه نامعتبر است: {0}'; en = 'Invalid release tag: {0}' }
     'plugin.legacyDeclarationRemoved' = @{ fa = 'فایل قدیمی اعلام مسیر DLL پاک شد؛ مسیر اکنون در هر اجرا یافته می‌شود.'; en = 'The old saved-DLL-path file was removed; the path is now resolved on every run.' }
+    'plugin.releaseList'    = @{ fa = 'نسخه‌های Credit Manager (جدیدترین اول):'; en = 'Credit Manager releases, newest first:' }
+    'plugin.releaseOlder'   = @{ fa = '  {0} نسخهٔ قدیمی‌تر در فهرست نیست. برای استفاده، برچسب آن را تایپ کنید، مثلاً {1}.'; en = '  {0} older release(s) are not listed. To use one, type its tag, for example {1}.' }
+    'plugin.releasePick'    = @{ fa = 'شماره یا برچسب نسخه را وارد کنید، یا c برای لغو. Enter = 1 (جدیدترین)'; en = 'Enter a number or a release tag, or c to cancel. Enter = 1 (the newest)' }
+    'plugin.releaseInvalid' = @{ fa = 'این ورودی شمارهٔ فهرست یا برچسب یک نسخهٔ موجود نیست.'; en = 'That is not a number from the list or an available release tag.' }
+    'plugin.releaseNoList'  = @{ fa = 'فهرست نسخه‌ها از GitHub خوانده نشد ({0}). برچسب نسخه را تایپ کنید.'; en = 'The release list could not be read from GitHub ({0}). Type the release tag instead.' }
+    'plugin.releaseEmpty'   = @{ fa = 'GitHub هیچ نسخهٔ قابل استفاده‌ای فهرست نکرد. برچسب نسخه را تایپ کنید.'; en = 'GitHub lists no usable release. Type the release tag instead.' }
     'plugin.tagPrompt'      = @{ fa = 'برچسب نسخهٔ Credit Manager (مثلاً v1.10.2)'; en = 'Credit Manager release tag (for example v1.10.2)' }
     'plugin.candidateLine'  = @{ fa = '  نسخهٔ آماده‌شده (sha256): {0}'; en = '  Staged candidate (sha256): {0}' }
     'plugin.liveLine'       = @{ fa = '  DLL فعال (sha256): {0}'; en = '  Live DLL (sha256): {0}' }
@@ -3360,6 +3368,60 @@ function Read-CoworkerReleaseTag {
     throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'prompt.noValue'))
 }
 
+function Invoke-CoworkerCreditReleaseListRequest {
+    return Invoke-RestMethod -Uri $script:CreditManagerReleaseListUrl -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'CoworkerDeploymentManager' } -TimeoutSec 30 -ErrorAction Stop
+}
+
+# Tags of the published releases that carry both the Windows ZIP and checksums.txt, newest version first.
+# Drafts are dropped; prereleases count, and a stable release sorts above its own prereleases.
+function Get-CoworkerCreditReleaseTags {
+    # Invoke-RestMethod hands a JSON array back as one object, so the list can arrive nested one level deep.
+    $releases = @(foreach ($item in @(Invoke-CoworkerCreditReleaseListRequest)) { foreach ($release in @($item)) { $release } })
+    $tags = @(foreach ($release in $releases) {
+            if ($null -eq $release -or $release.draft -eq $true) { continue }
+            try { $resolved = Resolve-CreditManagerRelease -Version ([string]$release.tag_name) }
+            catch { continue }
+            $names = @(@($release.assets) | ForEach-Object { [string]$_.name })
+            if (@($names | Where-Object { $_ -ceq $resolved.AssetName }).Count -ne 1) { continue }
+            if (@($names | Where-Object { $_ -ceq 'checksums.txt' }).Count -ne 1) { continue }
+            $resolved.Version
+        })
+    # Digit runs are padded so beta10 sorts above beta9.
+    $pad = { param([string] $Text) [regex]::Replace($Text, '[0-9]+', { param($digits) $digits.Value.PadLeft(20, '0') }) }
+    return @($tags | Sort-Object -Descending -Property `
+        @{ Expression = { & $pad ($_ -split '-', 2)[0] } },
+        @{ Expression = { -not $_.Contains('-') } },
+        @{ Expression = { & $pad $_ } })
+}
+
+# Numbers the newest releases; any listed or older release can be named by its tag. Without a list from
+# GitHub the operator types the tag.
+function Read-CoworkerCreditRelease {
+    try { $tags = @(Get-CoworkerCreditReleaseTags) }
+    catch {
+        Write-CoworkerText -Key 'plugin.releaseNoList' -Arguments @((Get-CoworkerSanitizedText -Text $_.Exception.Message)) -Color 'Yellow'
+        return (Read-CoworkerReleaseTag)
+    }
+    if ($tags.Count -eq 0) {
+        Write-CoworkerText -Key 'plugin.releaseEmpty' -Color 'Yellow'
+        return (Read-CoworkerReleaseTag)
+    }
+    $shown = [Math]::Min($tags.Count, $script:ManagerReleaseListLimit)
+    Write-CoworkerText -Key 'plugin.releaseList'
+    for ($index = 0; $index -lt $shown; $index++) { Write-Host "  [$($index + 1)] $($tags[$index])" }
+    if ($tags.Count -gt $shown) { Write-CoworkerText -Key 'plugin.releaseOlder' -Arguments @(($tags.Count - $shown), $tags[$shown]) }
+    for ($attempt = 1; $attempt -le $script:ManagerMaxPromptAttempts; $attempt++) {
+        $answer = (Read-CoworkerLine -Prompt (Get-CoworkerText -Key 'plugin.releasePick')).Trim()
+        if ($answer -eq '') { return (Resolve-CreditManagerRelease -Version $tags[0]) }
+        if ($answer -cmatch '\A[0-9]{1,4}\z' -and [int]$answer -ge 1 -and [int]$answer -le $shown) {
+            return (Resolve-CreditManagerRelease -Version $tags[[int]$answer - 1])
+        }
+        if ($answer -cin $tags) { return (Resolve-CreditManagerRelease -Version $answer) }
+        Write-CoworkerText -Key 'plugin.releaseInvalid' -Color 'Yellow'
+    }
+    throw [System.OperationCanceledException]::new((Get-CoworkerText -Key 'prompt.noValue'))
+}
+
 function Read-CoworkerCreditKey {
     Write-CoworkerText -Key 'plugin.keyPurpose'
     return (Read-CoworkerSecret -Prompt (Get-CoworkerText -Key 'secret.keyPrompt'))
@@ -3768,7 +3830,7 @@ function Invoke-CoworkerCreditUpdate {
     $key = Read-CoworkerCreditKey
     $paths = Resolve-CoworkerCreditTarget -ManagementKey $key -Generation $Generation -AllowMissing -WillCreate
     Assert-CoworkerCreditNoOpenAttempt -Paths $paths
-    $release = Read-CoworkerReleaseTag
+    $release = Read-CoworkerCreditRelease
     $operation = if ($paths.Exists) { 'update' } else { 'create' }
 
     $stage = New-CoworkerCreditStage -Release $release

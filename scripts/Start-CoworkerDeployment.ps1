@@ -15,7 +15,8 @@
 
     Source modes:
       1  downloads the ZIP and checksums.txt from the official GitHub release, after
-         listing the compatible releases and choosing one by number (newest first).
+         listing the newest seven compatible releases; choose one by number, or type the tag
+         of an older one.
       2  uses a local release with no network. Without -PackagePath or -ChecksumPath the launcher
          asks for a location; Enter offers the saved-release folder ProgramData\CoworkerKeeperDeployment\releases,
          and a folder or ZIP can be typed instead. A folder lists its release ZIPs and its <tag> subfolders
@@ -53,8 +54,8 @@
 
 .PARAMETER PackagePath
     Local release ZIP (cpa-usage-keeper_<tag>_windows_amd64.zip), or a folder of releases: release ZIPs
-    directly inside it and <tag> subfolders with the ZIP and checksums.txt. A folder is listed newest first
-    and a number picks one; the location question is not asked. Selects the local mode. Without this or
+    directly inside it and <tag> subfolders with the ZIP and checksums.txt. A folder lists its newest seven
+    versions; a number picks one and a tag reaches an older one. The location question is not asked. Selects the local mode. Without this or
     -ChecksumPath the local location defaults to ProgramData\CoworkerKeeperDeployment\releases.
 
 .PARAMETER ChecksumPath
@@ -115,6 +116,8 @@ $script:GitHubDownloadHeaders = @{ 'User-Agent' = 'CoworkerDeploymentLauncher' }
 $script:ReleaseTagPattern = '^v2\.(?<minor>0|[1-9][0-9]{0,5})\.(?<patch>0|[1-9][0-9]{0,5})-coworker-beta(?<beta>0[1-9]|[1-9][0-9])\z'
 # Local-mode listings take at most this many rounds of choices, so a run of refusals ends.
 $script:LocalChoiceRounds = 3
+# A picker numbers only this many of the newest releases; an older one is named by its tag.
+$script:ReleaseListLimit = 7
 # Minor, patch and beta number of the oldest supported release, v2.2.3-coworker-beta01.
 $script:ReleaseFloor = @(2, 3, 1)
 
@@ -140,7 +143,8 @@ $script:Messages = @{
         SavedReasonVerifyFailed     = 'it could not be verified: {0}'
         Staging          = 'Staging: creates a private administrator-only folder under ProgramData and copies the ZIP into it. Staging changes nothing on this host beyond that folder; the folder is deleted when the launcher exits. The original ZIP is not modified.'
         ZipPrompt         = 'Enter the full path of the release ZIP (cpa-usage-keeper_<tag>_windows_amd64.zip) from the approved source'
-        ZipChoice         = 'Several release ZIPs were found. Enter a number from the list, or the full path. Enter = 1 (the newest)'
+        ZipChoice         = 'Several release ZIPs were found. Enter a number from the list, a release tag, or the full path. Enter = 1 (the newest)'
+        ReleaseOlder      = '  {0} older release(s) are not listed. To use one, type its tag, for example {1}.'
         ChecksumPrompt    = 'Enter the full path of the trusted checksums.txt from the approved release source. It is a separate file: sitting next to the ZIP does not make it trusted'
         ChecksumSibling   = 'A checksums.txt was found beside the ZIP: {0}. A file beside the ZIP is not trusted by itself. Type YES only if you obtained this list from the approved release source; press Enter to choose another file'
         NotFound          = 'File not found. Try again, or press Ctrl+C to stop.'
@@ -149,8 +153,8 @@ $script:Messages = @{
         SourceInvalid     = 'Enter 1 for the GitHub download or 2 for local files. No source was chosen, so nothing was changed.'
         MixedParameters   = '-ReleaseTag cannot be combined with -PackagePath or -ChecksumPath. Choose one source mode.'
         LocationsRecordInvalid = 'The locations record {0} is malformed or incomplete. Restore it, or delete it only if no Coworker Keeper is installed.'
-        ReleasePicker     = 'Choose the release by number (newest first), or type q to cancel. Enter = 1 (the newest)'
-        ReleaseInvalid    = 'That is not a number from the list. Attempt {0} of 3.'
+        ReleasePicker     = 'Choose the release by number (newest first) or type its tag, or type q to cancel. Enter = 1 (the newest)'
+        ReleaseInvalid    = 'That is not a number from the list or an available release tag. Attempt {0} of 3.'
         ReleaseChoiceExhausted = 'No release was selected after 3 attempts. Nothing was downloaded.'
         ReleaseCancelled  = 'Release selection was cancelled. Nothing was downloaded.'
         ReleaseNone       = 'No compatible coworker release is listed on GitHub. A release needs a non-draft tag v2.M.P-coworker-betaNN (v2.2.3-coworker-beta01 or newer) with both the ZIP and checksums.txt. Use local mode instead: choose 2, or pass -PackagePath and -ChecksumPath with files from the approved release.'
@@ -182,7 +186,8 @@ $script:Messages = @{
         SavedReasonVerifyFailed     = 'بسته ذخیره‌شده تأیید نشد: {0}'
         Staging           = 'آماده‌سازی: یک پوشه خصوصی فقط برای مدیران زیر ProgramData ساخته و یک کپی از ZIP داخل آن گذاشته می‌شود. این مرحله جز همان پوشه چیزی روی این میزبان تغییر نمی‌دهد؛ پوشه هنگام خروج حذف می‌شود و ZIP اصلی تغییر نمی‌کند.'
         ZipPrompt         = 'مسیر کامل ZIP انتشار (cpa-usage-keeper_<tag>_windows_amd64.zip) را از منبع تأییدشده وارد کنید'
-        ZipChoice         = 'چند ZIP انتشار پیدا شد. شماره یکی از فهرست را وارد کنید یا مسیر کامل را تایپ کنید. Enter = 1 (جدیدترین)'
+        ZipChoice         = 'چند ZIP انتشار پیدا شد. شماره یکی از فهرست، برچسب نسخه یا مسیر کامل را وارد کنید. Enter = 1 (جدیدترین)'
+        ReleaseOlder      = '  {0} نسخهٔ قدیمی‌تر در فهرست نیست. برای استفاده، برچسب آن را تایپ کنید، مثلاً {1}.'
         ChecksumPrompt    = 'مسیر کامل checksums.txt مورد اعتماد را از منبع تأییدشده انتشار وارد کنید. این فایل جداگانه است و نزدیک بودنش به ZIP آن را مورد اعتماد نمی‌کند'
         ChecksumSibling   = 'checksums.txt کنار ZIP پیدا شد: {0}. فایلی که کنار ZIP باشد به‌تنهایی قابل اعتماد نیست. فقط اگر این فهرست را از منبع تأییدشده انتشار گرفته‌اید YES تایپ کنید؛ برای انتخاب فایل دیگر Enter بزنید'
         NotFound          = 'فایل پیدا نشد. دوباره تلاش کنید یا Ctrl+C را بزنید.'
@@ -191,8 +196,8 @@ $script:Messages = @{
         SourceInvalid     = 'فقط 1 (دانلود از GitHub) یا 2 (فایل‌های محلی) پذیرفته می‌شود. منبعی انتخاب نشد و چیزی تغییر نکرد.'
         MixedParameters   = '-ReleaseTag را نمی‌توان با -PackagePath یا -ChecksumPath ترکیب کرد. فقط یک حالت منبع انتخاب کنید.'
         LocationsRecordInvalid = 'فایل مکان‌های ثبت‌شده {0} ناقص یا نامعتبر است. آن را بازیابی کنید، یا فقط در صورتی حذف کنید که هیچ Coworker Keeper نصب نباشد.'
-        ReleasePicker     = 'نسخه را با شماره انتخاب کنید (جدیدترین اول) یا q را برای لغو تایپ کنید. Enter = 1 (جدیدترین)'
-        ReleaseInvalid    = 'این شماره در فهرست نیست. تلاش {0} از 3.'
+        ReleasePicker     = 'نسخه را با شماره (جدیدترین اول) یا برچسب آن انتخاب کنید، یا q را برای لغو تایپ کنید. Enter = 1 (جدیدترین)'
+        ReleaseInvalid    = 'این ورودی شمارهٔ فهرست یا برچسب یک نسخهٔ موجود نیست. تلاش {0} از 3.'
         ReleaseChoiceExhausted = 'پس از 3 تلاش نسخه‌ای انتخاب نشد. چیزی دانلود نشد.'
         ReleaseCancelled  = 'انتخاب نسخه لغو شد. چیزی دانلود نشد.'
         ReleaseNone       = 'هیچ نسخه سازگار کوورکر در GitHub فهرست نشده است. هر نسخه باید برچسب غیرپیش‌نویس v2.M.P-coworker-betaNN (از v2.2.3-coworker-beta01 یا جدیدتر) داشته باشد و هر دو فایل ZIP و checksums.txt را داشته باشد. به حالت محلی بروید: 2 را انتخاب کنید، یا -PackagePath و -ChecksumPath را با فایل‌های نسخه تأییدشده بدهید.'
@@ -335,6 +340,7 @@ function Read-CoworkerLocationPath {
         [Parameter(Mandatory)] [scriptblock] $Prompt,
         [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language,
         [string[]] $Choices = @(),
+        [hashtable] $Names = @{},
         [string] $DefaultPath = '',
         [switch] $FileOnly
     )
@@ -348,6 +354,7 @@ function Read-CoworkerLocationPath {
             $index = [int] $answer
             if ($index -ge 1 -and $index -le $Choices.Count) { return [IO.Path]::GetFullPath($Choices[$index - 1]) }
         }
+        if ($Names.ContainsKey($answer)) { return [IO.Path]::GetFullPath($Names[$answer]) }
         if (Test-Path -LiteralPath $answer -PathType Leaf) { return [IO.Path]::GetFullPath($answer) }
         if (-not $FileOnly -and (Test-Path -LiteralPath $answer -PathType Container)) { return [IO.Path]::GetFullPath($answer) }
         Write-Host (Get-CoworkerMessage -Language $Language -Key 'NotFound') -ForegroundColor Yellow
@@ -466,11 +473,21 @@ function Select-CoworkerLocalRelease {
             continue
         }
         Write-Host (Get-CoworkerMessage -Language $Language -Key 'LocalPick' -Arguments @($current))
-        for ($index = 0; $index -lt $options.Count; $index++) {
-            Write-Host "  [$($index + 1)] $($options[$index].Tag) ($($options[$index].Origin)) $($options[$index].ZipPath)"
+        # The limit counts versions: every saved copy of a listed version is numbered.
+        $tags = @($options | ForEach-Object { $_.Tag } | Select-Object -Unique)
+        $listedTags = @($tags | Select-Object -First $script:ReleaseListLimit)
+        $shown = @($options | Where-Object { $listedTags -ccontains $_.Tag })
+        for ($index = 0; $index -lt $shown.Count; $index++) {
+            Write-Host "  [$($index + 1)] $($shown[$index].Tag) ($($shown[$index].Origin)) $($shown[$index].ZipPath)"
         }
+        if ($tags.Count -gt $listedTags.Count) {
+            Write-Host (Get-CoworkerMessage -Language $Language -Key 'ReleaseOlder' -Arguments @(($tags.Count - $listedTags.Count), $tags[$listedTags.Count]))
+        }
+        # A tag can name both a direct ZIP and a version folder; the one listed first wins.
+        $byTag = @{}
+        foreach ($option in $options) { if (-not $byTag.ContainsKey($option.Tag)) { $byTag[$option.Tag] = $option.ZipPath } }
         $answer = Read-CoworkerLocationPath -Question (Get-CoworkerMessage -Language $Language -Key 'ZipChoice') -Prompt $Prompt -Language $Language `
-            -Choices @($options | ForEach-Object { $_.ZipPath }) -DefaultPath $options[0].ZipPath
+            -Choices @($shown | ForEach-Object { $_.ZipPath }) -Names $byTag -DefaultPath $options[0].ZipPath
         $chosen = @($options | Where-Object { $_.ZipPath -ceq $answer })
         if ($chosen.Count -eq 1) { return $chosen[0] }
         $current = $answer
@@ -658,8 +675,12 @@ function Read-CoworkerReleaseChoice {
         [Parameter(Mandatory)] [scriptblock] $Prompt,
         [Parameter(Mandatory)] [ValidateSet('fa', 'en')] [string] $Language
     )
-    for ($index = 0; $index -lt $Candidates.Count; $index++) {
+    $shown = [Math]::Min($Candidates.Count, $script:ReleaseListLimit)
+    for ($index = 0; $index -lt $shown; $index++) {
         Write-Host "  [$($index + 1)] $($Candidates[$index].Tag)"
+    }
+    if ($Candidates.Count -gt $shown) {
+        Write-Host (Get-CoworkerMessage -Language $Language -Key 'ReleaseOlder' -Arguments @(($Candidates.Count - $shown), $Candidates[$shown].Tag))
     }
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $answer = ([string] (& $Prompt (Get-CoworkerMessage -Language $Language -Key 'ReleasePicker'))).Trim()
@@ -667,8 +688,10 @@ function Read-CoworkerReleaseChoice {
         if ($answer.Length -eq 0) { return $Candidates[0] }
         if ($answer -cmatch '^[0-9]{1,4}\z') {
             $number = [int] $answer
-            if ($number -ge 1 -and $number -le $Candidates.Count) { return $Candidates[$number - 1] }
+            if ($number -ge 1 -and $number -le $shown) { return $Candidates[$number - 1] }
         }
+        $named = @($Candidates | Where-Object { $_.Tag -ceq $answer })
+        if ($named.Count -gt 0) { return $named[0] }
         if ($attempt -lt 3) {
             Write-Host (Get-CoworkerMessage -Language $Language -Key 'ReleaseInvalid' -Arguments @($attempt)) -ForegroundColor Yellow
         }

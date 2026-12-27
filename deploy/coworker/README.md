@@ -46,7 +46,9 @@ recovery set and current installs remain upgradeable.
     it is not a draft, its tag is `v2.M.P-coworker-betaNN` (NN 01 to 99) at or
     above `v2.2.3-coworker-beta01`, and it carries exactly one
     `cpa-usage-keeper_<tag>_windows_amd64.zip` and one `checksums.txt`. Releases are
-    numbered newest first by numeric M, P and NN. The picker gives three tries,
+    ordered newest first by numeric M, P and NN. Only the newest seven are
+    numbered; a line says how many older releases exist, and any listed release
+    can be chosen by typing its tag. The picker gives three tries,
     Enter picks number 1 (the newest), and `q` cancels. Historical `v2.2.3-coworker-beta01` needs no launcher
     asset, so use the launcher from an approved checkout for it.
   - **Download addresses.** Only the fixed
@@ -333,7 +335,8 @@ recovery set and current installs remain upgradeable.
   children are skipped and never followed). Tags the GitHub picker would hide
   (malformed, below the floor) are not listed and are counted (`LocalHidden`); the
   floor applies to a direct ZIP as well. One entry is picked automatically,
-  several give a numbered list or accept another path. A missing or empty default
+  several give a numbered list of the newest seven, with a count of the older
+  ones, and accept a number, a release tag or another path. A missing or empty default
   asks for a path instead of failing. `-PackagePath` accepts a file or a folder
   (a folder skips the location question); `-SearchDirectory` is an internal
   parameter whose default is the releases root. Checksum source: an explicit
@@ -724,6 +727,15 @@ settle after recovery.
   reused before every capture only when it already has exactly that DACL. An existing directory with any other DACL, or a link or reparse point, is refused for manual review and never rewritten; the operation stops before any binary or database replacement. After a committed upgrade only the newest
   manifest-valid recovery point is kept, and stale `.capturing-*` remnants
   are removed.
+- **Plugin release choice.** Guided plugin maintenance lists the releases of
+  `SSgumS/credit-manager` from
+  `https://api.github.com/repos/SSgumS/credit-manager/releases?per_page=100`:
+  not a draft, a semver tag, exactly one
+  `credit-manager_<version>_windows_amd64.zip` and one `checksums.txt`;
+  prereleases count. They are ordered by version, the newest seven are numbered,
+  Enter takes the newest, and an older one is chosen by typing its tag (three
+  tries, `c` cancels). When the list cannot be read or is empty, the tag is typed.
+  `Update-CreditManagerDll.ps1` takes only `-CreditManagerVersion`.
 - **Plugin target resolution.** Plugin maintenance resolves the DLL on every run and stores no target for later runs (the swap and attempt records name the path only until the operation closes). Order: ask the running CPA (`GET /v8/management/plugins`, then `/v0/management/plugins`, with the management key asked once up front and reused for the pricing check); a relative or escaped path counts only when it exists on disk, and a matching `artifact_sha256` marks it verified. Next, derive it from CPA's service, process and `config.yaml`. Last, ask the operator for this run only. A `credit-manager-v*.dll` sitting in either CPA folder (`windows\amd64` or the plugins root; CPA prefers it), and a root-level file that the `windows\amd64` one shadows, draw a warning, because CPA keeps loading its own file. A missing folder is created by the swap when `-CreateTarget` is given and is warned about then. Only a file name other than `credit-manager.dll` is refused, along with a missing file unless the swap creates it. A 401 or 403 from CPA stops the run before any downtime. On Windows CPA loads a shadow copy of the DLL, so an unlocked source file does not prove CPA stopped; only the process and service check does.
 - **CM DLL trust records.** `Update-CreditManagerDll.ps1` keeps three records.
   Earlier betas also kept `credit-manager-active-path.txt` in `<app root>`, a saved
