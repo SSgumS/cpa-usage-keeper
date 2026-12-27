@@ -32,7 +32,7 @@
 param(
     [string] $ExpectedVersion,
     # Optional: also prove this model gets a well-formed pricing answer
-    # (explicit free passes; denied/disabled/unpriced and bootstrap
+    # (explicit free passes; denied/disabled/unpriced and policy
     # allowed-zero pass with a warning; malformed answers fail).
     [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.:/@+-]{0,255}\z')]
     [string] $PricingModel,

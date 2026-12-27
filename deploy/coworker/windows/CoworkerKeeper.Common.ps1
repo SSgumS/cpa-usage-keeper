@@ -754,12 +754,6 @@ function Test-CreditManagerEffectivePricing {
     if ($status -ceq 'default_priced' -and $allZero) {
         $warnings.Add("Model $Model has no pricing rule and the unknown-model policy default price is ZERO for every rate. Usage will be recorded as free; set a non-zero default or explicit rules if that is not intended.")
     }
-    # A fresh Credit Manager seeds a free match-all rule that serves every model
-    # as an ordinary 'priced' item; the rule id is the only distinguishing mark.
-    # Intentional free rules carry their own ids and pass without a warning.
-    if ($status -ceq 'priced' -and $item.rule_id -ceq 'bootstrap-all-models' -and $allZero) {
-        $warnings.Add("Model $Model is served by the seeded bootstrap-all-models rule (free match-all). Every model is priced at ZERO until real pricing rules replace it; usage will be recorded as free.")
-    }
     return [pscustomobject]@{ Ok = $true; Failure = $null; Warnings = @($warnings) }
 }
 

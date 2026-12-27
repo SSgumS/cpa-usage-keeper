@@ -124,17 +124,12 @@ Check 'bootstrap/policy allowed_zero passes WITH a warning' {
     Expect $r.Ok $r.Failure
     Expect ($r.Warnings.Count -eq 1 -and $r.Warnings[0] -match 'ZERO') 'missing bootstrap warning'
 }
-Check 'fresh Credit Manager bootstrap-all-models (priced, zero) passes WITH its own warning' {
+# The catch-all answers any name without its own rule, but billing then follows the serving model.
+Check 'bootstrap-all-models (priced, zero) passes with no warning' {
     $r = Test-Envelope @(New-Item1 -RuleId 'bootstrap-all-models' -Price $zeroRates)
-    Expect $r.Ok $r.Failure
-    Expect ($r.Warnings.Count -eq 1 -and $r.Warnings[0] -match 'bootstrap-all-models') "warnings: $($r.Warnings -join '|')"
-    Expect ($r.Warnings[0] -notmatch 'unknown-model policy') 'bootstrap warning must be distinct from the policy warning'
+    Expect ($r.Ok -and $r.Warnings.Count -eq 0) "ok=$($r.Ok) $($r.Failure) warnings: $($r.Warnings -join '|')"
 }
-Check 'bootstrap rule id with a non-zero price (operator edited it) does not warn' {
-    $r = Test-Envelope @(New-Item1 -RuleId 'bootstrap-all-models' -Price $paidRates)
-    Expect ($r.Ok -and $r.Warnings.Count -eq 0) "warnings: $($r.Warnings -join '|')"
-}
-Check 'per_image dimension: zero accepted, non-zero blocks bootstrap warning, per_image billing mode passes' {
+Check 'per_image dimension: zero accepted, per_image billing mode passes' {
     $price = With-Field $zeroRates @{ per_image = 40000; billing_mode = 'per_image' }
     $r = Test-Envelope @(New-Item1 -RuleId 'bootstrap-all-models' -Price $price)
     Expect ($r.Ok -and $r.Warnings.Count -eq 0) "ok=$($r.Ok) $($r.Failure) warnings: $($r.Warnings -join '|')"
@@ -325,10 +320,10 @@ try {
         $g = Invoke-Gate
         Expect ($g.Exit -eq 0 -and $g.Output -match 'WARN') "exit=$($g.Exit) $($g.Output)"
     }
-    Check 'gate: real fresh-CM bootstrap-all-models (priced, zero) warns distinctly and passes' {
+    Check 'gate: bootstrap-all-models (priced, zero) passes with no warning' {
         Set-Response -Body (Wire @(New-Item1 -RuleId 'bootstrap-all-models' -Price $zeroRates))
         $g = Invoke-Gate
-        Expect ($g.Exit -eq 0 -and $g.Output -match 'WARN' -and $g.Output -match 'bootstrap-all-models') "exit=$($g.Exit) $($g.Output)"
+        Expect ($g.Exit -eq 0 -and $g.Output -notmatch 'WARN') "exit=$($g.Exit) $($g.Output)"
     }
     Check 'gate: default_priced all-zero passes with a warning' {
         Set-Response -Body (Wire @(New-Item1 -Status 'default_priced' -RuleId $null -Price $zeroRates))

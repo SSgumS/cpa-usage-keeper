@@ -10,7 +10,7 @@
     integer micro-USD rates (a missing rate is never treated as free). A
     well-formed denied, disabled or unpriced answer passes with a warning
     (usage is recorded as unknown cost); explicit free pricing passes, and
-    bootstrap/policy-allowed zero pricing passes with a warning. Malformed
+    policy-allowed zero pricing passes with a warning. Malformed
     answers and an unreachable or failing endpoint fail. Exits 1 on failure
     and 0 on success.
 #>
