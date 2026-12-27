@@ -206,69 +206,36 @@ func TestDeriveUnicodeValue(t *testing.T) {
 	}
 }
 
-func TestYamlPluginsDirBlock(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.yaml")
-	os.WriteFile(p, []byte("plugins:\n  dir: /live/plugins\nport: 8317\n"), 0o600)
-	code, out, _ := runHelper(t, []string{"yaml-plugins-dir", "--file", p}, "")
-	if code != 0 {
-		t.Fatalf("exit %d", code)
-	}
-	var r struct {
-		Dir string `json:"dir"`
-	}
-	json.Unmarshal([]byte(out), &r)
-	if r.Dir != "/live/plugins" {
-		t.Errorf("dir = %q", r.Dir)
-	}
-}
-
-func TestYamlPluginsDirFlowAndComma(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.yaml")
-	// Single-quoted YAML scalar: backslashes are literal, and a comma inside
-	// flow mapping is exactly the case the regex parser mangled.
-	os.WriteFile(p, []byte(`plugins: {dir: 'C:\weird,path\plugins'}`+"\n"), 0o600)
-	code, out, _ := runHelper(t, []string{"yaml-plugins-dir", "--file", p}, "")
-	if code != 0 {
-		t.Fatalf("exit %d", code)
-	}
-	var r struct {
-		Dir string `json:"dir"`
-	}
-	json.Unmarshal([]byte(out), &r)
-	if r.Dir != `C:\weird,path\plugins` {
-		t.Errorf("dir = %q", r.Dir)
-	}
-}
-
-func TestYamlPluginsDirNestedDecoyIgnored(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.yaml")
-	os.WriteFile(p, []byte("server:\n  dir: /decoy\nplugins:\n  dir: /real\n"), 0o600)
-	code, out, _ := runHelper(t, []string{"yaml-plugins-dir", "--file", p}, "")
-	if code != 0 {
-		t.Fatalf("exit %d", code)
-	}
-	var r struct {
-		Dir string `json:"dir"`
-	}
-	json.Unmarshal([]byte(out), &r)
-	if r.Dir != "/real" {
-		t.Errorf("dir = %q", r.Dir)
-	}
-}
-
-func TestYamlPluginsDirAbsent(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "config.yaml")
-	os.WriteFile(p, []byte("port: 8317\n"), 0o600)
-	code, out, _ := runHelper(t, []string{"yaml-plugins-dir", "--file", p}, "")
-	if code != 0 {
-		t.Fatalf("exit %d", code)
-	}
-	var r struct {
-		Dir string `json:"dir"`
-	}
-	json.Unmarshal([]byte(out), &r)
-	if r.Dir != "" {
-		t.Errorf("want empty dir, got %q", r.Dir)
+func TestYamlPluginsDir(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{"block", "plugins:\n  dir: /live/plugins\nport: 8317\n", "/live/plugins"},
+		// Single-quoted YAML scalar: backslashes are literal, and a comma inside
+		// flow mapping is exactly the case the regex parser mangled.
+		{"flow and comma", `plugins: {dir: 'C:\weird,path\plugins'}` + "\n", `C:\weird,path\plugins`},
+		{"nested decoy ignored", "server:\n  dir: /decoy\nplugins:\n  dir: /real\n", "/real"},
+		{"absent", "port: 8317\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			os.WriteFile(p, []byte(tc.config), 0o600)
+			code, out, _ := runHelper(t, []string{"yaml-plugins-dir", "--file", p}, "")
+			if code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			var r struct {
+				Dir string `json:"dir"`
+			}
+			if err := json.Unmarshal([]byte(out), &r); err != nil {
+				t.Fatalf("bad json: %v", err)
+			}
+			if r.Dir != tc.want {
+				t.Errorf("dir = %q, want %q", r.Dir, tc.want)
+			}
+		})
 	}
 }
 
