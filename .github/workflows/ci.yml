@@ -125,6 +125,10 @@ jobs:
     if: ${{ needs.changes.outputs.backend == 'true' || needs.changes.outputs.other == 'true' }}
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 20
+    # Test databases are throwaway, and SQLite disk flushes dominate the run time on slow runners.
+    # Never set this for a shipped binary. -O2 -g are Go's defaults, which setting the variable replaces.
+    env:
+      CGO_CFLAGS: -O2 -g -DSQLITE_NO_SYNC
     strategy:
       fail-fast: false
       matrix:

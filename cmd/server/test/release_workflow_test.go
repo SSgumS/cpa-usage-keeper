@@ -1,6 +1,7 @@
 package test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path"
@@ -656,4 +657,66 @@ func TestGateWiringMatchesJobResults(t *testing.T) {
 			"DARWIN_RESULT":  "${{ needs.binary-release-darwin.result }}",
 			"WINDOWS_RESULT": "${{ needs.binary-release-windows.result }}",
 		})
+}
+
+// The CI backend job builds SQLite without disk flushes because its test databases are thrown away.
+// A shipped binary built that way could lose data, so no other file that can feed a build may name the switch.
+func TestSQLiteNoSyncStaysInTheCIBackendJob(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	const ciWorkflow = ".github/workflows/ci.yml"
+	// Only what git would commit: ignored local data, logs and nested checkouts are not build inputs.
+	list := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	list.Dir = root
+	output, err := list.Output()
+	if err != nil {
+		t.Fatalf("git ls-files (this test needs a git checkout): %v", err)
+	}
+	sawCIWorkflow := false
+	for _, file := range strings.Split(string(output), "\x00") {
+		name := path.Base(file)
+		if file == "" || strings.HasPrefix(name, ".env") || strings.HasSuffix(name, ".md") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		onDisk := filepath.Join(root, filepath.FromSlash(file))
+		info, err := os.Lstat(onDisk)
+		// A tracked file may be deleted in the working tree; links and nested repositories are not read.
+		if os.IsNotExist(err) || (err == nil && !info.Mode().IsRegular()) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := os.ReadFile(onDisk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file == ciWorkflow {
+			sawCIWorkflow = true
+			content = workflowWithoutJob(t, content, "backend")
+		}
+		if bytes.Contains(content, []byte("SQLITE_NO_SYNC")) {
+			t.Errorf("%s contains SQLITE_NO_SYNC; only the backend job of ci.yml may", file)
+		}
+	}
+	if !sawCIWorkflow {
+		t.Fatalf("git ls-files did not list %s, so nothing was checked", ciWorkflow)
+	}
+}
+
+func workflowWithoutJob(t *testing.T, content []byte, jobID string) []byte {
+	t.Helper()
+	var workflow map[string]any
+	if err := yaml.Unmarshal(content, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	jobs, ok := workflow["jobs"].(map[string]any)
+	if !ok || jobs[jobID] == nil {
+		t.Fatalf("workflow has no %s job", jobID)
+	}
+	delete(jobs, jobID)
+	rest, err := yaml.Marshal(workflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rest
 }
